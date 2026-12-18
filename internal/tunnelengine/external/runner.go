@@ -50,6 +50,10 @@ type ProcessRunner struct {
 }
 
 func StartProcessRunner(parent context.Context, dataDir, enginesDir string, cfg agenthub.SyncTunnelItem, sink StatsSink) (*ProcessRunner, error) {
+	return StartProcessRunnerWithOptions(parent, dataDir, enginesDir, cfg, sink, nil)
+}
+
+func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir string, cfg agenthub.SyncTunnelItem, sink StatsSink, installOpts *InstallOptions) (*ProcessRunner, error) {
 	ctx, cancel := context.WithCancel(parent)
 	r := &ProcessRunner{
 		cfg:        cfg,
@@ -61,7 +65,7 @@ func StartProcessRunner(parent context.Context, dataDir, enginesDir string, cfg 
 		httpClient: &http.Client{Timeout: 2 * time.Second},
 	}
 
-	binPath, err := EnsureEngineBinary(ctx, r.enginesDir, cfg.Engine, nil)
+	binPath, err := EnsureEngineBinary(ctx, r.enginesDir, cfg.Engine, installOpts)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("ensure %s binary: %w", cfg.Engine, err)

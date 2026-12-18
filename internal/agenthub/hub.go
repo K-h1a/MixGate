@@ -85,6 +85,7 @@ type Hub struct {
 	httpClient     *http.Client
 	checksumCache  map[string]checksumCacheEntry
 	updateTrackers map[int64]*nodeUpdateTracker
+	artifactCache  *ArtifactCache
 }
 
 func NewHub(store *database.Store, ca *pki.CA) *Hub {
@@ -106,9 +107,10 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 		monitorStopCh:     make(chan struct{}),
 		monitorStopped:    make(chan struct{}),
 		releaseBaseURL:    selfupdate.DefaultReleaseBaseURL,
-		httpClient:        &http.Client{Timeout: 20 * time.Second},
+		httpClient:        selfupdate.NewStreamingHTTPClient(nil),
 		checksumCache:     make(map[string]checksumCacheEntry),
 		updateTrackers:    make(map[int64]*nodeUpdateTracker),
+		artifactCache:     NewArtifactCache(DefaultArtifactCacheDir),
 	}
 }
 
@@ -204,7 +206,22 @@ func (h *Hub) SetNodeXrayVersion(ctx context.Context, nodeID int64, targetVersio
 	if c.role == models.NodeRoleMixel {
 		return errors.New("xray version control is only supported on node_mix VPN nodes")
 	}
-	raw, err := json.Marshal(SetXrayVersionPayload{Version: strings.TrimSpace(targetVersion)})
+	ver := strings.TrimSpace(targetVersion)
+	if ver == "" {
+		ver = "latest"
+	}
+	arch := c.arch
+	if arch == "" {
+		arch = "amd64"
+	}
+	mappedArch, aErr := selfupdate.MapArch(arch)
+	if aErr != nil {
+		mappedArch = "amd64"
+	}
+	raw, err := json.Marshal(SetXrayVersionPayload{
+		Version:           ver,
+		MasterArtifactURL: fmt.Sprintf("/agent/artifacts/xray/%s/%s", ver, mappedArch),
+	})
 	if err != nil {
 		return err
 	}
@@ -301,10 +318,15 @@ func (h *Hub) TriggerNodeUpdate(ctx context.Context, nodeID int64, force bool) e
 		return fmt.Errorf("checksum missing for %s in release %s", assetName, targetVersion)
 	}
 
+	mappedArch, err := selfupdate.MapArch(arch)
+	if err != nil {
+		mappedArch = "amd64"
+	}
 	raw, err := json.Marshal(SelfUpdatePayload{
-		TargetVersion:  targetVersion,
-		ExpectedSHA256: expectedSHA,
-		Force:          force,
+		TargetVersion:     targetVersion,
+		ExpectedSHA256:    expectedSHA,
+		MasterArtifactURL: fmt.Sprintf("/agent/artifacts/%s/%s/%s", binaryName, targetVersion, mappedArch),
+		Force:             force,
 	})
 	if err != nil {
 		return err
@@ -431,6 +453,7 @@ func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/agent/ws", h.handleAgentWS)
 	mux.HandleFunc("/agent/version", h.handleAgentVersion)
+	mux.HandleFunc("GET /agent/artifacts/{kind}/{version}/{arch}", h.handleAgentArtifact)
 	return mux
 }
 
@@ -747,10 +770,24 @@ func (h *Hub) InstallEngineOnNode(ctx context.Context, nodeID int64, engine, tar
 		h.probeMu.Unlock()
 	}()
 
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	ver := strings.TrimSpace(targetVersion)
+	if ver == "" {
+		ver = "latest"
+	}
+	arch := c.arch
+	if arch == "" {
+		arch = "amd64"
+	}
+	mappedArch, aErr := selfupdate.MapArch(arch)
+	if aErr != nil {
+		mappedArch = "amd64"
+	}
 	raw, err := json.Marshal(InstallEngineRequestPayload{
-		RequestID: reqID,
-		Engine:    strings.ToLower(strings.TrimSpace(engine)),
-		Version:   strings.TrimSpace(targetVersion),
+		RequestID:         reqID,
+		Engine:            eng,
+		Version:           ver,
+		MasterArtifactURL: fmt.Sprintf("/agent/artifacts/%s/%s/%s", eng, ver, mappedArch),
 	})
 	if err != nil {
 		return InstallEngineResponsePayload{}, err
@@ -763,7 +800,7 @@ func (h *Hub) InstallEngineOnNode(ctx context.Context, nodeID int64, engine, tar
 		return InstallEngineResponsePayload{}, err
 	}
 
-	timer := time.NewTimer(180 * time.Second)
+	timer := time.NewTimer(660 * time.Second)
 	defer timer.Stop()
 
 	select {

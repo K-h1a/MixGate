@@ -3,17 +3,20 @@ package xray
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/selfupdate"
 )
 
 type EngineStatus struct {
@@ -52,10 +55,12 @@ type clientMeta struct {
 }
 
 type Manager struct {
-	binaryPath  string
-	engineAlias string
-	configPath  string
-	apiPort     int
+	binaryPath      string
+	engineAlias     string
+	configPath      string
+	apiPort         int
+	masterBaseURL   string
+	masterTLSConfig *tls.Config
 
 	mu             sync.Mutex
 	cmd            *exec.Cmd
@@ -765,16 +770,59 @@ func (m *Manager) BinaryVersion() string {
 	return DetectBinaryVersion(bin)
 }
 
+func (m *Manager) SetMasterRelay(baseURL string, tlsCfg *tls.Config) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.masterBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if tlsCfg != nil {
+		m.masterTLSConfig = tlsCfg.Clone()
+	} else {
+		m.masterTLSConfig = nil
+	}
+}
+
 func (m *Manager) InstallVersion(ctx context.Context, targetVersion string) (string, error) {
+	return m.InstallVersionWithRelay(ctx, targetVersion, "")
+}
+
+func (m *Manager) InstallVersionWithRelay(ctx context.Context, targetVersion, masterArtifactURL string) (string, error) {
 	m.mu.Lock()
 	alias := m.engineAlias
 	binPath := m.binaryPath
+	baseURL := m.masterBaseURL
+	tlsCfg := m.masterTLSConfig
 	m.mu.Unlock()
 
 	if binPath == "" {
 		binPath = StealthBinaryPath(alias)
 	}
-	installedPath, err := InstallXrayVersionLinux(ctx, targetVersion, binPath)
+	var opts *InstallOptions
+	if baseURL != "" {
+		ver := strings.TrimSpace(targetVersion)
+		if ver == "" {
+			ver = "latest"
+		}
+		mappedArch, aErr := selfupdate.MapArch(runtime.GOARCH)
+		if aErr != nil {
+			mappedArch = "amd64"
+		}
+		fullMasterURL := strings.TrimSpace(masterArtifactURL)
+		if fullMasterURL == "" {
+			fullMasterURL = fmt.Sprintf("%s/agent/artifacts/xray/%s/%s", baseURL, ver, mappedArch)
+		} else if !strings.HasPrefix(fullMasterURL, "https://") && !strings.HasPrefix(fullMasterURL, "http://") {
+			if !strings.HasPrefix(fullMasterURL, "/") {
+				fullMasterURL = "/" + fullMasterURL
+			}
+			fullMasterURL = baseURL + fullMasterURL
+		}
+		opts = &InstallOptions{
+			MasterArtifactURL: fullMasterURL,
+		}
+		if tlsCfg != nil {
+			opts.MasterHTTPClient = selfupdate.NewStreamingHTTPClient(tlsCfg)
+		}
+	}
+	installedPath, err := InstallXrayVersionWithOptions(ctx, targetVersion, binPath, opts)
 	if err != nil {
 		return "", err
 	}

@@ -2,12 +2,15 @@ package tunnelengine
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +19,7 @@ import (
 
 	"mixgate/internal/agenthub"
 	"mixgate/internal/models"
+	"mixgate/internal/selfupdate"
 	"mixgate/internal/tunnelengine/external"
 )
 
@@ -180,9 +184,11 @@ type managedTunnel struct {
 }
 
 type Manager struct {
-	dataDir       string
-	enginesDir    string
-	probeInterval time.Duration
+	dataDir         string
+	enginesDir      string
+	probeInterval   time.Duration
+	masterBaseURL   string
+	masterTLSConfig *tls.Config
 
 	mu      sync.RWMutex
 	active  map[int64]*managedTunnel
@@ -210,15 +216,72 @@ func (m *Manager) SetEnginesDir(dir string) {
 	}
 }
 
+func (m *Manager) SetMasterRelay(baseURL string, tlsCfg *tls.Config) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.masterBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if tlsCfg != nil {
+		m.masterTLSConfig = tlsCfg.Clone()
+	} else {
+		m.masterTLSConfig = nil
+	}
+}
+
+func (m *Manager) resolveRelayInstallOptions(engine, targetVer, artifactPath string, force bool) *external.InstallOptions {
+	m.mu.RLock()
+	baseURL := m.masterBaseURL
+	tlsCfg := m.masterTLSConfig
+	m.mu.RUnlock()
+
+	opts := &external.InstallOptions{
+		EnginesDir: m.enginesDir,
+		Force:      force,
+	}
+	if baseURL == "" {
+		return opts
+	}
+
+	var masterURL string
+	p := strings.TrimSpace(artifactPath)
+	if strings.HasPrefix(p, "https://") || strings.HasPrefix(p, "http://") {
+		masterURL = p
+	} else if p != "" {
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		masterURL = baseURL + p
+	} else {
+		ver := strings.TrimSpace(targetVer)
+		if ver == "" {
+			ver = "latest"
+		}
+		mappedArch, err := selfupdate.MapArch(runtime.GOARCH)
+		if err != nil {
+			mappedArch = "amd64"
+		}
+		masterURL = fmt.Sprintf("%s/agent/artifacts/%s/%s/%s", baseURL, strings.ToLower(strings.TrimSpace(engine)), ver, mappedArch)
+	}
+
+	var masterClient *http.Client
+	if tlsCfg != nil {
+		masterClient = selfupdate.NewStreamingHTTPClient(tlsCfg)
+	}
+	opts.MasterArtifactURL = masterURL
+	opts.MasterHTTPClient = masterClient
+	return opts
+}
+
 func (m *Manager) DetectEngines() map[string]models.TunnelEngineInfo {
 	return external.DetectInstalledEngines(m.enginesDir)
 }
 
 func (m *Manager) InstallEngine(ctx context.Context, engine, targetVer string) (models.TunnelEngineInfo, error) {
-	return external.InstallEngine(ctx, m.enginesDir, engine, targetVer, &external.InstallOptions{
-		EnginesDir: m.enginesDir,
-		Force:      true,
-	})
+	return m.InstallEngineWithRelay(ctx, engine, targetVer, "")
+}
+
+func (m *Manager) InstallEngineWithRelay(ctx context.Context, engine, targetVer, masterArtifactURL string) (models.TunnelEngineInfo, error) {
+	opts := m.resolveRelayInstallOptions(engine, targetVer, masterArtifactURL, true)
+	return external.InstallEngine(ctx, m.enginesDir, engine, targetVer, opts)
 }
 
 func (m *Manager) SetProbeInterval(d time.Duration) {
@@ -446,7 +509,8 @@ func (m *Manager) StopAll() {
 func (m *Manager) startTunnelRunner(ctx context.Context, cfg agenthub.SyncTunnelItem, stats *tunnelRuntimeStats) (tunnelRunner, error) {
 	eng := NormalizeEngine(cfg.Engine)
 	if eng != "native" {
-		r, err := external.StartProcessRunner(ctx, m.dataDir, m.enginesDir, cfg, stats)
+		opts := m.resolveRelayInstallOptions(eng, "latest", "", false)
+		r, err := external.StartProcessRunnerWithOptions(ctx, m.dataDir, m.enginesDir, cfg, stats, opts)
 		if err != nil {
 			return nil, err
 		}

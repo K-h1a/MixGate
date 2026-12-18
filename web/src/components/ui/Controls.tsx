@@ -109,7 +109,7 @@ export function SegmentedControl<T extends string = string>({
   return (
     <div
       className={cn(
-        'glass-pill inline-flex flex-wrap items-center gap-1 rounded-full p-1',
+        'glass-pill inline-flex flex-wrap items-center gap-0.5 rounded-full p-[3px]',
         className,
       )}
     >
@@ -121,9 +121,9 @@ export function SegmentedControl<T extends string = string>({
             type="button"
             onClick={() => onChange(opt.value)}
             className={cn(
-              'rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-200 ease-apple',
+              'rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-200 ease-apple active:scale-[0.98]',
               active
-                ? 'bg-accent text-white shadow-[0_4px_14px_rgba(10,132,255,0.32),inset_0_1px_0_rgba(255,255,255,0.25)]'
+                ? 'bg-accent bg-accent-lit text-white shadow-[0_4px_14px_-2px_rgba(10,132,255,0.45),inset_0_1px_0_rgba(255,255,255,0.3)]'
                 : 'text-inkMuted hover:bg-subtle hover:text-ink',
             )}
           >

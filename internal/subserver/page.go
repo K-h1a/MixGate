@@ -1,6 +1,7 @@
 package subserver
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -36,6 +37,7 @@ type pageView struct {
 	Theme        string
 	ThemeCSS     template.CSS
 	BaseCSS      template.CSS
+	BackdropHTML template.HTML
 	Script       template.JS
 	Brand        string
 	ClientName   string
@@ -50,8 +52,10 @@ type pageView struct {
 	RemainLabel  string
 	DaysLabel    string
 	ExpiryLabel  string
+	ExpiryUnix   int64
 	Devices      int
 	UsedPercent  string
+	RingOffset   string
 	BarHot       bool
 	Unlimited    bool
 	SubURL       string
@@ -101,6 +105,9 @@ func itemKind(item models.ExportedConfigItem) string {
 		}
 		return "remote"
 	case strings.HasSuffix(lowerFile, ".conf"):
+		if strings.EqualFold(item.Protocol, "amneziawg") || strings.Contains(lowerFile, "awg") || strings.Contains(strings.ToLower(item.Label), "amnezia") {
+			return "amneziawg"
+		}
 		return "wireguard"
 	case strings.HasSuffix(lowerFile, ".ovpn"):
 		return "openvpn"
@@ -126,7 +133,9 @@ func itemKind(item models.ExportedConfigItem) string {
 func kindLabel(kind string) string {
 	switch kind {
 	case "wireguard":
-		return "WireGuard / AmneziaWG"
+		return "WireGuard"
+	case "amneziawg":
+		return "AmneziaWG"
 	case "openvpn":
 		return "OpenVPN"
 	case "mtproto":
@@ -153,21 +162,21 @@ func isSafeSupportURL(raw string) bool {
 	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "tg://")
 }
 
-func (s *Server) buildPageView(r *http.Request, client *models.Client, view ViewSettings) pageView {
+func buildPageViewFromData(subURL string, client *models.Client, items []models.ExportedConfigItem, view ViewSettings) pageView {
 	now := time.Now().UTC()
 	status := client.Status(now)
-	base := BaseURL(r.Context(), s.store, s.cfg)
-	subURL := base + "/sub/" + url.PathEscape(client.SubToken)
 	brand := view.BrandTitle
 	if brand == "" {
 		brand = "MixGate"
 	}
+	normTheme := NormalizeTheme(view.Theme)
 
 	pv := pageView{
 		Nonce:        newNonce(),
-		Theme:        view.Theme,
-		ThemeCSS:     template.CSS(themeCSS(view.Theme)),
+		Theme:        normTheme,
+		ThemeCSS:     template.CSS(themeCSS(normTheme)),
 		BaseCSS:      template.CSS(baseCSS),
+		BackdropHTML: template.HTML(themeBackdropHTML(normTheme)),
 		Script:       template.JS(pageJS),
 		Brand:        brand,
 		ClientName:   client.EmailOrName,
@@ -185,18 +194,25 @@ func (s *Server) buildPageView(r *http.Request, client *models.Client, view View
 
 	pv.Unlimited = client.TrafficLimitBytes <= 0
 	pv.UsedLabel = FormatBytes(client.TrafficUsedBytes)
+	pct := 0.0
 	if pv.Unlimited {
 		pv.TotalLabel = "Unlimited"
 		pv.RemainLabel = "Unlimited"
 		pv.UsedPercent = "0"
+		pv.RingOffset = "283"
 	} else {
 		pv.TotalLabel = FormatBytes(client.TrafficLimitBytes)
 		pv.RemainLabel = FormatBytes(client.RemainingBytes())
-		pct := float64(client.TrafficUsedBytes) / float64(client.TrafficLimitBytes) * 100
+		pct = float64(client.TrafficUsedBytes) / float64(client.TrafficLimitBytes) * 100
 		if pct > 100 {
 			pct = 100
 		}
+		if pct < 0 {
+			pct = 0
+		}
 		pv.UsedPercent = fmt.Sprintf("%.1f", pct)
+		offset := 283.0 * (1.0 - pct/100.0)
+		pv.RingOffset = fmt.Sprintf("%.1f", offset)
 		pv.BarHot = pct >= 90
 	}
 
@@ -212,6 +228,7 @@ func (s *Server) buildPageView(r *http.Request, client *models.Client, view View
 		pv.DaysLabel = fmt.Sprintf("%d", days)
 		if client.ExpiryTime != nil {
 			pv.ExpiryLabel = client.ExpiryTime.UTC().Format("2006-01-02 15:04 UTC")
+			pv.ExpiryUnix = client.ExpiryTime.UTC().Unix()
 		}
 	}
 
@@ -220,20 +237,8 @@ func (s *Server) buildPageView(r *http.Request, client *models.Client, view View
 		pv.HasSubQR = true
 	}
 
-	name := url.PathEscape(client.EmailOrName)
-	pv.DeepLinks = []AppLink{
-		{Name: "Hiddify", URL: template.URL("hiddify://import/" + subURL + "#" + name)},
-		{Name: "v2rayNG", URL: template.URL("v2rayng://install-config?url=" + url.QueryEscape(subURL) + "#" + name)},
-		{Name: "Streisand", URL: template.URL("streisand://import/" + subURL)},
-		{Name: "Clash", URL: template.URL("clash://install-config?url=" + url.QueryEscape(subURL))},
-	}
-
-	for _, os := range DownloadHub() {
-		pv.Hub = append(pv.Hub, hubView{Key: os.Key, Label: os.Label, Apps: os.Apps})
-	}
-
+	var firstWGDownloadURL, firstAWGDownloadURL string
 	if pv.Serveable {
-		items := s.exportItems(r, client)
 		wgIndex := 0
 		for i, item := range items {
 			kind := itemKind(item)
@@ -250,7 +255,17 @@ func (s *Server) buildPageView(r *http.Request, client *models.Client, view View
 			}
 			switch {
 			case isWireGuardItem(item):
-				card.DownloadURL = fmt.Sprintf("%s/wg/%d.conf", subURL, wgIndex)
+				dl := fmt.Sprintf("%s/wg/%d.conf", subURL, wgIndex)
+				card.DownloadURL = dl
+				if kind == "amneziawg" {
+					if firstAWGDownloadURL == "" {
+						firstAWGDownloadURL = dl
+					}
+				} else {
+					if firstWGDownloadURL == "" {
+						firstWGDownloadURL = dl
+					}
+				}
 				wgIndex++
 				if qr, ok := QRSVG(item.Content); ok {
 					card.QR, card.HasQR = qr, true
@@ -276,11 +291,74 @@ func (s *Server) buildPageView(r *http.Request, client *models.Client, view View
 			pv.Cards = append(pv.Cards, card)
 		}
 	}
+
+	name := url.PathEscape(client.EmailOrName)
+	wgHref := firstWGDownloadURL
+	if wgHref == "" {
+		wgHref = "#download-apps"
+	}
+	awgHref := firstAWGDownloadURL
+	if awgHref == "" {
+		awgHref = wgHref
+	}
+
+	pv.DeepLinks = []AppLink{
+		{Name: "V2rayNG", URL: template.URL("v2rayng://install-config?url=" + url.QueryEscape(subURL) + "#" + name)},
+		{Name: "Streisand", URL: template.URL("streisand://import/" + subURL)},
+		{Name: "Hiddify", URL: template.URL("hiddify://import/" + subURL + "#" + name)},
+		{Name: "Happ", URL: template.URL("happ://add/" + subURL)},
+		{Name: "Clash", URL: template.URL("clash://install-config?url=" + url.QueryEscape(subURL))},
+		{Name: "WireGuard", URL: template.URL(wgHref)},
+		{Name: "AmneziaWG", URL: template.URL(awgHref)},
+	}
+
+	for _, os := range DownloadHub() {
+		pv.Hub = append(pv.Hub, hubView{Key: os.Key, Label: os.Label, Apps: os.Apps})
+	}
 	return pv
 }
 
+func (s *Server) buildPageView(r *http.Request, client *models.Client, view ViewSettings) pageView {
+	base := BaseURL(r.Context(), s.store, s.cfg)
+	subURL := base + "/sub/" + url.PathEscape(client.SubToken)
+	var items []models.ExportedConfigItem
+	if serveable(client.Status(time.Now().UTC())) {
+		items = s.exportItems(r, client)
+	}
+	return buildPageViewFromData(subURL, client, items, view)
+}
+
+func renderBuiltinHTML(pv pageView) (string, error) {
+	var buf bytes.Buffer
+	if err := pageTemplate.Execute(&buf, pv); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
 func (s *Server) renderPage(w http.ResponseWriter, r *http.Request, client *models.Client, view ViewSettings) {
-	pv := s.buildPageView(r, client, view)
+	base := BaseURL(r.Context(), s.store, s.cfg)
+	subURL := base + "/sub/" + url.PathEscape(client.SubToken)
+	var items []models.ExportedConfigItem
+	if serveable(client.Status(time.Now().UTC())) {
+		items = s.exportItems(r, client)
+	}
+
+	if view.CustomTemplateEnabled && strings.TrimSpace(view.CustomTemplateHTML) != "" {
+		lang := detectRequestLang(r)
+		data := BuildCustomTemplateData(client, items, subURL, view, lang)
+		rendered, err := RenderCustomTemplate(view.CustomTemplateHTML, data)
+		if err == nil {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Security-Policy", "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data: https:; frame-ancestors 'none'")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(rendered))
+			return
+		}
+	}
+
+	pv := buildPageViewFromData(subURL, client, items, view)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", fmt.Sprintf(
@@ -288,6 +366,16 @@ func (s *Server) renderPage(w http.ResponseWriter, r *http.Request, client *mode
 		pv.Nonce, pv.Nonce))
 	w.WriteHeader(http.StatusOK)
 	_ = pageTemplate.Execute(w, pv)
+}
+
+func detectRequestLang(r *http.Request) string {
+	if q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lang"))); q == "fa" || q == "en" {
+		return q
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept-Language")), "fa") {
+		return "fa"
+	}
+	return "en"
 }
 
 var pageTemplate = template.Must(template.New("page").Parse(pageHTML))
@@ -299,9 +387,13 @@ const pageHTML = `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Brand}} · {{.ClientName}}</title>
-<style nonce="{{.Nonce}}">{{.BaseCSS}}{{.ThemeCSS}}</style>
+<style nonce="{{.Nonce}}">{{.BaseCSS}}{{.ThemeCSS}}
+.ring-fill{--ring-offset:{{.RingOffset}}}
+.meter-bar{--pct:{{.UsedPercent}}%}
+</style>
 </head>
 <body data-theme="{{.Theme}}">
+{{.BackdropHTML}}
 <div class="wrap">
 <div class="top">
 <div class="brand"><span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z"/><path d="M9 12l2 2 4-4"/></svg></span><span>{{.Brand}}</span></div>
@@ -312,35 +404,45 @@ const pageHTML = `<!doctype html>
 </div>
 {{if .Announcement}}<div class="notice">{{.Announcement}}</div>{{end}}
 <div class="card">
-<div class="hero">
-<div class="name">{{.ClientName}}</div>
+<div class="hero-grid">
+<div class="hero-left">
+<div class="hero-head">
+<div class="hero-name">{{.ClientName}}</div>
 <span class="badge {{.Status}}"><i></i><span data-i18n="status.{{.Status}}">{{.StatusLabel}}</span></span>
 </div>
+{{if .ExpiryUnix}}<div class="countdown-pill" id="mg-countdown" data-expire-unix="{{.ExpiryUnix}}">{{.ExpiryLabel}}</div>{{end}}
 {{if .OnHold}}<p data-i18n="onhold.note" class="kpi l">Subscription time starts on your first connection.</p>{{end}}
 {{if not .Serveable}}<p data-i18n="inactive">This subscription is not active, so configs are hidden.</p>{{end}}
-<div class="meter"><svg viewBox="0 0 100 2" preserveAspectRatio="none"><rect class="track" width="100" height="2"/><rect class="bar{{if .BarHot}} hot{{end}}" width="{{.UsedPercent}}" height="2"/></svg></div>
+<div class="meter"><div class="meter-track"><div class="meter-bar{{if .BarHot}} hot{{end}}"></div></div></div>
+</div>
+<div class="ring-box" aria-label="Traffic usage">
+<svg viewBox="0 0 100 100"><circle class="ring-track" cx="50" cy="50" r="45"/><circle class="ring-fill{{if .BarHot}} hot{{end}}" cx="50" cy="50" r="45"/></svg>
+<div class="ring-center"><span class="ring-pct">{{if .Unlimited}}∞{{else}}{{.UsedPercent}}%{{end}}</span><span class="ring-sub" data-i18n="used_label">Used</span></div>
+</div>
+</div>
 </div>
 <div class="card">
 <div class="kpis">
 <div class="kpi"><div class="l" data-i18n="kpi.total">Total Traffic</div><div class="v">{{if .Unlimited}}<span data-i18n="unlimited">Unlimited</span>{{else}}{{.TotalLabel}}{{end}}</div></div>
 <div class="kpi"><div class="l" data-i18n="kpi.used">Used Traffic</div><div class="v">{{.UsedLabel}}</div></div>
 <div class="kpi"><div class="l" data-i18n="kpi.remaining">Remaining Traffic</div><div class="v">{{if .Unlimited}}<span data-i18n="unlimited">Unlimited</span>{{else}}{{.RemainLabel}}{{end}}</div></div>
-<div class="kpi"><div class="l" data-i18n="kpi.days">Remaining Days</div><div class="v">{{.DaysLabel}}</div>{{if .ExpiryLabel}}<div class="l">{{.ExpiryLabel}}</div>{{end}}</div>
+<div class="kpi"><div class="l" data-i18n="kpi.days">Remaining Days</div><div class="v">{{.DaysLabel}}</div>{{if .ExpiryLabel}}<div class="s">{{.ExpiryLabel}}</div>{{end}}</div>
 <div class="kpi"><div class="l" data-i18n="kpi.devices">Device Limit</div><div class="v">{{.Devices}}</div></div>
 </div>
 </div>
 <div class="card">
 <h2 data-i18n="sub.title">Subscription Link</h2>
 <div class="row">
-{{if .HasSubQR}}<div class="qr">{{.SubQR}}</div>{{end}}
+{{if .HasSubQR}}<div class="qr" id="qr-master" data-qr-open="qr-master" data-qr-title="{{.Brand}}">{{.SubQR}}</div>{{end}}
 <div class="linkbox">
 <p class="kpi l" data-i18n="sub.hint">Import this link into your VPN app or scan the QR code.</p>
 <div class="mono" id="sub-url">{{.SubURL}}</div>
 <div class="imports">
-<button class="btn primary" type="button" data-copy="sub-url"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span data-i18n="copy">Copy</span></button>
+<button class="btn primary" type="button" data-copy="sub-url"><svg class="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="ic-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg><span data-i18n="copy">Copy</span></button>
+{{if .HasSubQR}}<button class="btn" type="button" data-qr-open="qr-master" data-qr-title="{{.Brand}}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"/></svg><span data-i18n="qr">QR</span></button>{{end}}
 </div>
 <div class="imports">
-{{range .DeepLinks}}<a class="btn small" href="{{.URL}}">{{.Name}}</a>{{end}}
+{{range .DeepLinks}}<a class="import-chip" href="{{.URL}}">{{.Name}}</a>{{end}}
 </div>
 </div>
 </div>
@@ -350,20 +452,20 @@ const pageHTML = `<!doctype html>
 <h2 data-i18n="configs.title">All Configs</h2>
 {{range .Cards}}
 <div class="cfg">
-<div class="hd"><div class="title">{{.Label}}<span class="tag">{{.KindLabel}}</span>{{if .IsRemote}}<span class="tag">{{.RemoteName}}</span>{{end}}</div>
+<div class="hd"><div class="title"><span>{{.Label}}</span><span class="tag">{{.KindLabel}}</span>{{if .IsRemote}}<span class="tag">{{.RemoteName}}</span>{{end}}</div>
 <div class="imports">
 {{if .DownloadURL}}<a class="btn small" href="{{.DownloadURL}}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg><span data-i18n="download">Download</span></a>{{end}}
 {{if .OpenURL}}<a class="btn small primary" href="{{.OpenURL}}"><span data-i18n="open">Open in Telegram</span></a>{{end}}
-{{if .Content}}<button class="btn small" type="button" data-copy="cfg-{{.Index}}"><span data-i18n="copy">Copy</span></button>{{end}}
-{{if .HasQR}}<button class="btn small" type="button" data-qr-toggle="qr-{{.Index}}"><span data-i18n="qr">QR</span></button>{{end}}
+{{if .Content}}<button class="btn small" type="button" data-copy="cfg-{{.Index}}"><svg class="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="ic-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg><span data-i18n="copy">Copy</span></button>{{end}}
+{{if .HasQR}}<button class="btn small" type="button" data-qr-open="qr-{{.Index}}" data-qr-title="{{.Label}}"><span data-i18n="qr">QR</span></button>{{end}}
 </div></div>
 <div class="mono" id="cfg-{{.Index}}">{{.Content}}</div>
-{{if .HasQR}}<div class="qr hidden" id="qr-{{.Index}}">{{.QR}}</div>{{end}}
+{{if .HasQR}}<div class="hidden" id="qr-{{.Index}}">{{.QR}}</div>{{end}}
 </div>
 {{end}}
 </div>
 {{end}}{{end}}
-<div class="card">
+<div class="card" id="download-apps">
 <h2 data-i18n="apps.title">Download Apps</h2>
 <div class="tabs" role="tablist">
 {{range .Hub}}<button class="tab" type="button" role="tab" aria-selected="false" data-os-tab="{{.Key}}">{{.Label}}</button>{{end}}
@@ -374,7 +476,14 @@ const pageHTML = `<!doctype html>
 </div>
 {{end}}
 </div>
-<div class="foot">{{.Brand}} · <a href="https://github.com/Mrzinex/MixGate" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;opacity:0.85">Powered by MixGate</a></div>
+<div class="foot">{{.Brand}} · <a href="https://github.com/Mrzinex/MixGate" target="_blank" rel="noopener noreferrer">Powered by MixGate</a></div>
+</div>
+<div class="qr-modal" id="mg-qr-modal" role="dialog" aria-modal="true">
+<div class="qr-dialog">
+<h3 id="mg-qr-title">QR Code</h3>
+<div class="qr-big" id="mg-qr-body"></div>
+<button class="btn" id="mg-qr-close" type="button"><span data-i18n="close">Close</span></button>
+</div>
 </div>
 <div class="toast" id="mg-toast" role="status" aria-live="polite"></div>
 <script nonce="{{.Nonce}}">{{.Script}}</script>

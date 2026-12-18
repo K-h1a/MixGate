@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import QRCode from 'qrcode';
 import {
@@ -7,17 +7,24 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  Code2,
   Copy,
   DatabaseBackup,
   Download,
   ExternalLink,
+  Eye,
+  FileCode2,
   Globe,
   KeyRound,
   Link2,
   Lock,
+  Monitor,
   Plus,
+  RotateCcw,
   Send,
   ShieldCheck,
+  Smartphone,
+  Sparkles,
   Trash2,
   Upload,
   Webhook,
@@ -95,10 +102,22 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [antiBanTorrent, setAntiBanTorrent] = useState(true);
   const [antiBanPorts, setAntiBanPorts] = useState(true);
 
-  const [subTheme, setSubTheme] = useState<SubTheme>('carbon_dark');
+  const [subTheme, setSubTheme] = useState<SubTheme>('liquid-glass');
   const [subBrandTitle, setSubBrandTitle] = useState('MixGate');
   const [subSupportUrl, setSubSupportUrl] = useState('');
   const [subAnnouncement, setSubAnnouncement] = useState('');
+  const [subCustomMode, setSubCustomMode] = useState(false);
+  const [customHtmlDraft, setCustomHtmlDraft] = useState('');
+  const [hasCustomSaved, setHasCustomSaved] = useState(false);
+  const [subTemplateBusy, setSubTemplateBusy] = useState(false);
+  const [subPreviewOpen, setSubPreviewOpen] = useState(false);
+  const [subPreviewTheme, setSubPreviewTheme] = useState<string>('liquid-glass');
+  const [subPreviewLang, setSubPreviewLang] = useState<'en' | 'fa'>('en');
+  const [subPreviewViewport, setSubPreviewViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [subPreviewSrcDoc, setSubPreviewSrcDoc] = useState<string | null>(null);
+  const [subPreviewNonce, setSubPreviewNonce] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
+  const subTemplateFileRef = useRef<HTMLInputElement | null>(null);
 
   const [sslMode, setSslMode] = useState<SSLMode>('none');
   const [certPath, setCertPath] = useState('');
@@ -205,6 +224,12 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     enabled: isSuper && activeTab === 'sub',
   });
 
+  const subTemplateQuery = useQuery({
+    queryKey: ['settings-sub-template'],
+    queryFn: api.getSubTemplate,
+    enabled: isSuper && activeTab === 'sub',
+  });
+
   const auditQuery = useQuery({
     queryKey: ['audit-logs', auditSearch],
     queryFn: () => api.listAuditLogs(60, 0, auditSearch),
@@ -220,14 +245,25 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     setSubPort(String(s.sub_port));
     setGlobalDns(s.global_dns);
     setPanelEnabled(s.panel_enabled);
-    const normalizedTheme: SubTheme =
-      s.sub_theme === 'emerald_glass' || s.sub_theme === 'minimal_light'
-        ? s.sub_theme
-        : 'carbon_dark';
+    const rawTheme = (s.sub_theme || '').toLowerCase();
+    const themeMap: Record<string, SubTheme> = {
+      'liquid-glass': 'liquid-glass',
+      'aurora-neon': 'aurora-neon',
+      'cyber-grid': 'cyber-grid',
+      'minimal-pearl': 'minimal-pearl',
+      'obsidian-gold': 'obsidian-gold',
+      'sunset-wave': 'sunset-wave',
+      emerald_glass: 'liquid-glass',
+      minimal_light: 'minimal-pearl',
+      carbon_dark: 'obsidian-gold',
+    };
+    const normalizedTheme: SubTheme = themeMap[rawTheme] ?? 'liquid-glass';
     setSubTheme(normalizedTheme);
     setSubBrandTitle(s.sub_brand_title || 'MixGate');
     setSubSupportUrl(s.sub_support_url || '');
     setSubAnnouncement(s.sub_announcement || '');
+    setSubCustomMode(Boolean(s.sub_custom_template_enabled));
+    setHasCustomSaved(Boolean(s.has_custom_sub_template));
     setAutoProfile(s.autoconfig_default_profile || 'hybrid_wg_reality');
     setAutoUpdateAgents(s.auto_update_agents ?? true);
     setEngineStealthAlias(s.engine_stealth_alias || 'mg-engine');
@@ -235,6 +271,14 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     setAntiBanTorrent(s.antiban_block_bittorrent ?? true);
     setAntiBanPorts(s.antiban_block_abuse_ports ?? true);
   }, [settingsQuery.data]);
+
+  useEffect(() => {
+    const tpl = subTemplateQuery.data;
+    if (!tpl) return;
+    setCustomHtmlDraft(tpl.html || '');
+    setHasCustomSaved(tpl.has_template);
+    setSubCustomMode(tpl.enabled);
+  }, [subTemplateQuery.data]);
 
   useEffect(() => {
     const ssl = sslQuery.data?.ssl;
@@ -297,6 +341,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       sub_brand_title: subBrandTitle,
       sub_support_url: subSupportUrl,
       sub_announcement: subAnnouncement,
+      sub_custom_template_enabled: subCustomMode && hasCustomSaved,
       autoconfig_default_profile: autoProfile,
       auto_update_agents: autoUpdateAgents,
       engine_stealth_alias: engineStealthAlias.trim() || 'mg-engine',
@@ -305,6 +350,196 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       antiban_block_abuse_ports: antiBanPorts,
     });
   };
+
+  const handleSubTemplateFile = async (file: File | null) => {
+    if (!file) return;
+    setFeedback(null);
+    setSubTemplateBusy(true);
+    try {
+      const text = await file.text();
+      setCustomHtmlDraft(text);
+      await api.uploadSubTemplateFile(file, true);
+      setHasCustomSaved(true);
+      setSubCustomMode(true);
+      queryClient.invalidateQueries({ queryKey: ['settings'] });
+      queryClient.invalidateQueries({ queryKey: ['settings-sub-template'] });
+      setFeedback({
+        type: 'ok',
+        text: isFa ? 'قالب HTML سفارشی با موفقیت ذخیره و فعال شد.' : 'Custom HTML template validated, saved, and enabled.',
+      });
+    } catch (err) {
+      showError(err, 'Failed to upload custom template');
+    } finally {
+      setSubTemplateBusy(false);
+    }
+  };
+
+  const handleSaveCustomHtml = async () => {
+    if (!customHtmlDraft.trim()) return;
+    setFeedback(null);
+    setSubTemplateBusy(true);
+    try {
+      await api.saveSubTemplateHTML(customHtmlDraft, true);
+      setHasCustomSaved(true);
+      setSubCustomMode(true);
+      queryClient.invalidateQueries({ queryKey: ['settings'] });
+      queryClient.invalidateQueries({ queryKey: ['settings-sub-template'] });
+      setFeedback({
+        type: 'ok',
+        text: isFa ? 'قالب HTML سفارشی با موفقیت ذخیره و فعال شد.' : 'Custom HTML template validated, saved, and enabled.',
+      });
+    } catch (err) {
+      showError(err, 'Invalid Go HTML template syntax');
+    } finally {
+      setSubTemplateBusy(false);
+    }
+  };
+
+  const handleResetSubTemplate = async () => {
+    setFeedback(null);
+    setSubTemplateBusy(true);
+    try {
+      await api.deleteSubTemplate();
+      setCustomHtmlDraft('');
+      setHasCustomSaved(false);
+      setSubCustomMode(false);
+      queryClient.invalidateQueries({ queryKey: ['settings'] });
+      queryClient.invalidateQueries({ queryKey: ['settings-sub-template'] });
+      setFeedback({
+        type: 'ok',
+        text: isFa ? 'قالب سفارشی حذف شد و به پوسته پیش‌فرض بازگشت.' : 'Custom template cleared. Reverted to built-in theme.',
+      });
+    } catch (err) {
+      showError(err, 'Failed to reset custom template');
+    } finally {
+      setSubTemplateBusy(false);
+    }
+  };
+
+  const handleDownloadStarterHtml = async () => {
+    setFeedback(null);
+    try {
+      const { blob, filename } = await api.downloadStarterSubTemplate();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showError(err, 'Failed to download starter HTML');
+    }
+  };
+
+  const openSubPreview = async (modeOrTheme: string, useDraft = false) => {
+    setFeedback(null);
+    const preferredLang: 'en' | 'fa' = isFa ? 'fa' : 'en';
+    setSubPreviewLang(preferredLang);
+    setSubPreviewTheme(modeOrTheme);
+    setSubPreviewSrcDoc(null);
+    if (useDraft && customHtmlDraft.trim()) {
+      try {
+        const rendered = await api.renderDraftSubTemplatePreview(customHtmlDraft, preferredLang);
+        setSubPreviewSrcDoc(rendered);
+      } catch (err) {
+        showError(err, 'Failed to render custom HTML preview');
+        return;
+      }
+    }
+    setSubPreviewNonce((n) => n + 1);
+    setSubPreviewOpen(true);
+  };
+
+  const SUB_THEMES: {
+    id: SubTheme;
+    nameEn: string;
+    nameFa: string;
+    descEn: string;
+    descFa: string;
+    swatch: string;
+    dot: string;
+    badge: string;
+  }[] = [
+    {
+      id: 'liquid-glass',
+      nameEn: 'Liquid Glass',
+      nameFa: 'شیشه مایع (Liquid Glass)',
+      descEn: 'Apple glassmorphism cards over drifting aurora mesh orbs',
+      descFa: 'کارت‌های شیشه‌ای اپل روی گوی‌های نورانی متحرک',
+      swatch: 'bg-gradient-to-br from-slate-950 via-sky-950 to-indigo-950 text-sky-50 border-sky-400/35',
+      dot: 'bg-sky-400',
+      badge: 'Glass',
+    },
+    {
+      id: 'aurora-neon',
+      nameEn: 'Aurora Neon',
+      nameFa: 'شفق نئونی (Aurora Neon)',
+      descEn: 'Deep midnight with animated northern lights ribbons & neon ring',
+      descFa: 'پس‌زمینه شب عمیق با امواج شفق قطبی و حلقه نئونی',
+      swatch: 'bg-gradient-to-br from-slate-950 via-cyan-950 to-fuchsia-950 text-cyan-50 border-cyan-400/35',
+      dot: 'bg-cyan-400',
+      badge: 'Neon',
+    },
+    {
+      id: 'cyber-grid',
+      nameEn: 'Cyber Grid',
+      nameFa: 'شبکه سایبری (Cyber Grid)',
+      descEn: 'Animated 3D perspective grid + tactical radar telemetry UI',
+      descFa: 'شبکه سه‌بعدی متحرک با رادار تله‌متری تاکتیکی',
+      swatch: 'bg-gradient-to-br from-zinc-950 via-emerald-950 to-teal-950 text-emerald-50 border-emerald-400/35',
+      dot: 'bg-emerald-400',
+      badge: 'HUD',
+    },
+    {
+      id: 'minimal-pearl',
+      nameEn: 'Minimal Pearl',
+      nameFa: 'مروارید مینیمال (Minimal Pearl)',
+      descEn: 'Clean Apple/Linear light mode with floating frosted cards',
+      descFa: 'حالت روشن و شفاف مینیمال با کارت‌های مات شناور',
+      swatch: 'bg-gradient-to-br from-white via-slate-50 to-blue-50 text-slate-900 border-slate-300',
+      dot: 'bg-blue-600',
+      badge: 'Light',
+    },
+    {
+      id: 'obsidian-gold',
+      nameEn: 'Obsidian Gold',
+      nameFa: 'ابسیدین طلایی (Obsidian Gold)',
+      descEn: 'Luxury dark obsidian with animated metallic gold shimmer',
+      descFa: 'مشکی لوکس ابسیدین با درخشش طلایی متالیک متحرک',
+      swatch: 'bg-gradient-to-br from-zinc-950 via-stone-950 to-amber-950/60 text-amber-50 border-amber-400/40',
+      dot: 'bg-amber-400',
+      badge: 'Luxury',
+    },
+    {
+      id: 'sunset-wave',
+      nameEn: 'Sunset Wave',
+      nameFa: 'موج غروب (Sunset Wave)',
+      descEn: 'Warm animated SVG liquid waves with coral-violet glass cards',
+      descFa: 'امواج مایع SVG گرم با کارت‌های شیشه‌ای مرجانی-بنفش',
+      swatch: 'bg-gradient-to-br from-purple-950 via-rose-950 to-orange-950/70 text-rose-50 border-rose-400/35',
+      dot: 'bg-rose-400',
+      badge: 'Waves',
+    },
+  ];
+
+  const TEMPLATE_VARS = [
+    '{{.Username}}',
+    '{{.Status}}',
+    '{{.TrafficUsed}}',
+    '{{.TrafficLimit}}',
+    '{{.TrafficRemaining}}',
+    '{{.TrafficPercent}}',
+    '{{.UploadBytes}}',
+    '{{.DownloadBytes}}',
+    '{{.ExpiryDate}}',
+    '{{.DaysLeft}}',
+    '{{.SubURL}}',
+    '{{.PanelTitle}}',
+    '{{.Lang}}',
+    '{{.Dir}}',
+    '{{.Configs}}',
+    '{{.ConfigsJSON}}',
+  ];
 
   const saveSslMutation = useMutation({
     mutationFn: api.updateSSLSettings,
@@ -788,61 +1023,245 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               </div>
             </div>
 
-            <div className="space-y-2">
-              <label className="block text-xs font-medium text-inkSecondary">
-                {t.settings.subTheme}
-              </label>
-              <Select
-                value={subTheme}
-                onChange={(v) => setSubTheme(v as SubTheme)}
-                options={[
-                  { value: 'carbon_dark', label: t.settings.themeCarbon },
-                  { value: 'emerald_glass', label: t.settings.themeEmerald },
-                  { value: 'minimal_light', label: t.settings.themeLight },
-                ]}
-              />
-              <div className="grid gap-2.5 pt-1 sm:grid-cols-3">
-                {(
-                  [
-                    {
-                      id: 'carbon_dark',
-                      name: t.settings.themeCarbon,
-                      preview: 'bg-zinc-950 text-zinc-100 border-zinc-800',
-                      dot: 'bg-emerald-500',
-                    },
-                    {
-                      id: 'emerald_glass',
-                      name: t.settings.themeEmerald,
-                      preview: 'bg-emerald-950 text-emerald-50 border-emerald-700/50',
-                      dot: 'bg-teal-400',
-                    },
-                    {
-                      id: 'minimal_light',
-                      name: t.settings.themeLight,
-                      preview: 'bg-zinc-100 text-zinc-900 border-zinc-300',
-                      dot: 'bg-emerald-600',
-                    },
-                  ] as const
-                ).map((th) => (
-                  <button
-                    key={th.id}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-ink">
+                  {isFa ? 'پوسته صفحه اشتراک (۶ تم متحرک + قالب HTML سفارشی)' : 'Subscription Page Theme (6 Animated Themes + Custom HTML)'}
+                </label>
+                <div className="flex items-center gap-2">
+                  <Button
                     type="button"
-                    onClick={() => setSubTheme(th.id)}
-                    className={cn(
-                      'flex items-center justify-between rounded-lg border px-3 py-2.5 text-xs font-medium transition-all',
-                      th.preview,
-                      subTheme === th.id && 'ring-2 ring-emerald-500',
-                    )}
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => openSubPreview(subCustomMode ? 'custom' : subTheme, subCustomMode)}
                   >
-                    <span className="flex items-center gap-2">
-                      <span className={cn('h-2.5 w-2.5 rounded-full', th.dot)} />
-                      {th.name}
+                    <Eye className="h-3.5 w-3.5 text-emerald-500" />
+                    {isFa ? 'پیش‌نمایش زنده' : 'Live Preview'}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {SUB_THEMES.map((th) => {
+                  const selected = !subCustomMode && subTheme === th.id;
+                  return (
+                    <button
+                      key={th.id}
+                      type="button"
+                      onClick={() => {
+                        setSubCustomMode(false);
+                        setSubTheme(th.id);
+                      }}
+                      className={cn(
+                        'group relative flex flex-col justify-between rounded-xl border p-3.5 text-start transition-all',
+                        th.swatch,
+                        selected
+                          ? 'ring-2 ring-emerald-500 shadow-md scale-[1.01]'
+                          : 'opacity-90 hover:opacity-100 hover:scale-[1.01]',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-2 text-xs font-bold">
+                          <span className={cn('h-2.5 w-2.5 rounded-full shadow-sm', th.dot)} />
+                          {isFa ? th.nameFa : th.nameEn}
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <span className="rounded-full bg-black/20 px-2 py-0.5 text-[10px] font-semibold">
+                            {th.badge}
+                          </span>
+                          {selected && <Check className="h-4 w-4 text-emerald-400" />}
+                        </span>
+                      </div>
+                      <p className="mt-2 text-[11px] opacity-80 leading-relaxed">
+                        {isFa ? th.descFa : th.descEn}
+                      </p>
+                      <div className="mt-2.5 flex items-center justify-between text-[10px] opacity-75">
+                        <span dir="ltr" className="font-mono">{th.id}</span>
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            openSubPreview(th.id, false);
+                          }}
+                          onKeyDown={(ev) => {
+                            if (ev.key === 'Enter' || ev.key === ' ') {
+                              ev.stopPropagation();
+                              ev.preventDefault();
+                              openSubPreview(th.id, false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 underline hover:opacity-100"
+                        >
+                          <Eye className="h-3 w-3" />
+                          {isFa ? 'پیش‌نمایش' : 'Preview'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+
+                <button
+                  type="button"
+                  onClick={() => setSubCustomMode(true)}
+                  className={cn(
+                    'flex flex-col justify-between rounded-xl border border-dashed p-3.5 text-start transition-all sm:col-span-2 lg:col-span-3',
+                    subCustomMode
+                      ? 'border-emerald-500 bg-emerald-500/10 ring-2 ring-emerald-500'
+                      : 'border-hairline bg-subtle hover:border-hairlineHover',
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 text-xs font-bold text-ink">
+                      <FileCode2 className="h-4 w-4 text-emerald-500" />
+                      {isFa ? 'حالت قالب HTML سفارشی (Custom HTML Template)' : 'Custom HTML Template Mode'}
                     </span>
-                    {subTheme === th.id && <Check className="h-3.5 w-3.5 text-emerald-400" />}
-                  </button>
-                ))}
+                    <div className="flex items-center gap-2">
+                      {hasCustomSaved && (
+                        <Badge tone={subCustomMode ? 'emerald' : 'neutral'}>
+                          {subCustomMode
+                            ? isFa
+                              ? 'فعال'
+                              : 'Active'
+                            : isFa
+                              ? 'ذخیره شده'
+                              : 'Saved'}
+                        </Badge>
+                      )}
+                      {subCustomMode && <Check className="h-4 w-4 text-emerald-500" />}
+                    </div>
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-inkMuted">
+                    {isFa
+                      ? 'فایل HTML سفارشی خود را با متغیرهای Go html/template آپلود یا ویرایش کنید (حداکثر ۵۱۲ کیلوبایت، ایمن در برابر XSS).'
+                      : 'Upload or edit your own Go html/template subscription page (max 512 KB, XSS auto-escaped).'}
+                  </p>
+                </button>
               </div>
             </div>
+
+            {subCustomMode && (
+              <div className="space-y-3.5 rounded-xl border border-emerald-500/30 bg-subtle/70 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+                    <Code2 className="h-4 w-4 text-emerald-500" />
+                    {isFa ? 'آپلود و ویرایشگر قالب HTML سفارشی' : 'Custom HTML Template Upload & Editor'}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button type="button" size="sm" variant="secondary" onClick={handleDownloadStarterHtml}>
+                      <Download className="h-3.5 w-3.5" />
+                      {isFa ? 'دانلود فایل نمونه (Starter HTML)' : 'Download Starter HTML'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={!customHtmlDraft.trim() && !hasCustomSaved}
+                      onClick={() => openSubPreview('custom', Boolean(customHtmlDraft.trim()))}
+                    >
+                      <Eye className="h-3.5 w-3.5 text-emerald-500" />
+                      {isFa ? 'پیش‌نمایش زنده' : 'Live Preview'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      disabled={subTemplateBusy}
+                      onClick={handleResetSubTemplate}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      {isFa ? 'بازگشت به پوسته پیش‌فرض' : 'Reset to Built-in Theme'}
+                    </Button>
+                  </div>
+                </div>
+
+                <div
+                  onDragOver={(ev) => {
+                    ev.preventDefault();
+                    setDragActive(true);
+                  }}
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(ev) => {
+                    ev.preventDefault();
+                    setDragActive(false);
+                    const f = ev.dataTransfer.files?.[0] ?? null;
+                    handleSubTemplateFile(f);
+                  }}
+                  onClick={() => subTemplateFileRef.current?.click()}
+                  className={cn(
+                    'flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed p-5 text-center transition-colors',
+                    dragActive
+                      ? 'border-emerald-500 bg-emerald-500/10'
+                      : 'border-hairline bg-surface hover:border-emerald-500/60',
+                  )}
+                >
+                  <input
+                    ref={subTemplateFileRef}
+                    type="file"
+                    accept=".html,.htm,.tmpl,text/html"
+                    className="hidden"
+                    onChange={(ev) => {
+                      const f = ev.target.files?.[0] ?? null;
+                      handleSubTemplateFile(f);
+                      ev.target.value = '';
+                    }}
+                  />
+                  <Upload className="h-5 w-5 text-emerald-500" />
+                  <div className="text-xs font-medium text-ink">
+                    {isFa
+                      ? 'فایل .html را اینجا بکشید و رها کنید یا کلیک کنید'
+                      : 'Drag & drop an .html template file here, or click to browse'}
+                  </div>
+                  <div className="text-[11px] text-inkMuted">
+                    {isFa
+                      ? 'حداکثر ۵۱۲ کیلوبایت · اعتبارسنجی خودکار سینتکس Go html/template قبل از ذخیره'
+                      : 'Max 512 KB · Automatically validates Go html/template syntax before saving'}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-inkMuted">
+                    <span>{isFa ? 'متغیرهای قابل استفاده در قالب (برای کپی کلیک کنید):' : 'Available template variables (click to copy):'}</span>
+                    <span dir="ltr" className="font-mono">
+                      {(new Blob([customHtmlDraft]).size / 1024).toFixed(1)} KB / 512 KB
+                    </span>
+                  </div>
+                  <div dir="ltr" className="flex flex-wrap gap-1.5">
+                    {TEMPLATE_VARS.map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => handleCopy(`tplvar-${v}`, v)}
+                        className="rounded-md border border-hairline bg-surface px-2 py-0.5 font-mono text-[10px] text-inkSecondary hover:border-emerald-500 hover:text-emerald-600 dark:hover:text-emerald-400"
+                      >
+                        {copiedId === `tplvar-${v}` ? '✓ ' + v : v}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <textarea
+                  dir="ltr"
+                  rows={12}
+                  value={customHtmlDraft}
+                  onChange={(e) => setCustomHtmlDraft(e.target.value)}
+                  placeholder="<!doctype html><html><body><h1>{{.PanelTitle}} - {{.Username}}</h1></body></html>"
+                  className="w-full rounded-xl border border-hairline bg-surface p-3 font-mono text-xs text-ink focus:border-emerald-500 focus:outline-none"
+                />
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="primary"
+                    disabled={subTemplateBusy || !customHtmlDraft.trim()}
+                    onClick={handleSaveCustomHtml}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {isFa ? 'اعتبارسنجی و ذخیره قالب سفارشی' : 'Validate & Save Custom HTML'}
+                  </Button>
+                </div>
+              </div>
+            )}
 
             <div className="grid gap-3.5 md:grid-cols-2">
               <div>
@@ -880,17 +1299,28 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              {previewSubUrl && (
-                <a
-                  href={previewSubUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-hairline bg-subtle px-3 py-1.5 text-xs font-medium text-ink hover:border-hairlineHover"
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => openSubPreview(subCustomMode ? 'custom' : subTheme, subCustomMode)}
                 >
-                  <ExternalLink className="h-3.5 w-3.5 text-emerald-500" />
-                  {t.settings.livePreview}
-                </a>
-              )}
+                  <Eye className="h-3.5 w-3.5 text-emerald-500" />
+                  {isFa ? 'پیش‌نمایش داخل پنل' : 'Preview in Panel'}
+                </Button>
+                {previewSubUrl && (
+                  <a
+                    href={previewSubUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-hairline bg-subtle px-3 py-1.5 text-xs font-medium text-ink hover:border-hairlineHover"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-emerald-500" />
+                    {t.settings.livePreview}
+                  </a>
+                )}
+              </div>
               <Button type="submit" disabled={saveSettingsMutation.isPending}>
                 {t.settings.saveSettings}
               </Button>
@@ -2008,6 +2438,96 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               values={whEvents}
               onChange={setWhEvents}
               options={availableEvents.map((ev) => ({ value: ev, label: ev }))}
+            />
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={subPreviewOpen}
+        title={
+          isFa
+            ? `پیش‌نمایش زنده صفحه اشتراک (${subPreviewTheme})`
+            : `Live Subscription Page Preview (${subPreviewTheme})`
+        }
+        onClose={() => setSubPreviewOpen(false)}
+        size="lg"
+      >
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {SUB_THEMES.map((th) => (
+                <Button
+                  key={th.id}
+                  type="button"
+                  size="sm"
+                  variant={subPreviewTheme === th.id ? 'primary' : 'secondary'}
+                  onClick={() => {
+                    setSubPreviewSrcDoc(null);
+                    setSubPreviewTheme(th.id);
+                    setSubPreviewNonce((n) => n + 1);
+                  }}
+                >
+                  {isFa ? th.nameFa.split(' ')[0] : th.nameEn}
+                </Button>
+              ))}
+              {(hasCustomSaved || customHtmlDraft.trim()) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={subPreviewTheme === 'custom' ? 'primary' : 'secondary'}
+                  onClick={() => openSubPreview('custom', Boolean(customHtmlDraft.trim()))}
+                >
+                  {isFa ? 'سفارشی' : 'Custom'}
+                </Button>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant={subPreviewViewport === 'desktop' ? 'primary' : 'secondary'}
+                onClick={() => setSubPreviewViewport('desktop')}
+              >
+                <Monitor className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={subPreviewViewport === 'mobile' ? 'primary' : 'secondary'}
+                onClick={() => setSubPreviewViewport('mobile')}
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  const next = subPreviewLang === 'en' ? 'fa' : 'en';
+                  setSubPreviewLang(next);
+                  setSubPreviewNonce((n) => n + 1);
+                }}
+              >
+                {subPreviewLang === 'en' ? 'FA' : 'EN'}
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex justify-center rounded-xl border border-hairline bg-subtle p-2">
+            <iframe
+              key={`${subPreviewTheme}-${subPreviewLang}-${subPreviewNonce}`}
+              title="Subscription Page Preview"
+              src={
+                subPreviewSrcDoc
+                  ? undefined
+                  : `${api.getSubTemplatePreviewUrl(subPreviewTheme, subPreviewLang)}&_t=${subPreviewNonce}`
+              }
+              srcDoc={subPreviewSrcDoc ?? undefined}
+              className={cn(
+                'h-[540px] rounded-lg border border-hairline bg-black transition-all',
+                subPreviewViewport === 'mobile' ? 'w-[390px]' : 'w-full',
+              )}
             />
           </div>
         </div>

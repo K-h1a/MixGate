@@ -1,6 +1,9 @@
 package api
 
 import (
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,22 +15,23 @@ import (
 )
 
 type updateSettingsRequest struct {
-	PanelDomain            string  `json:"panel_domain"`
-	SubDomain              string  `json:"sub_domain"`
-	PanelPort              int     `json:"panel_port"`
-	SubPort                int     `json:"sub_port"`
-	GlobalDNS              string  `json:"global_dns"`
-	PanelEnabled           bool    `json:"panel_enabled"`
-	SubTheme               string  `json:"sub_theme"`
-	SubBrandTitle          *string `json:"sub_brand_title"`
-	SubSupportURL          *string `json:"sub_support_url"`
-	SubAnnouncement        *string `json:"sub_announcement"`
-	AutoConfigProfile      *string `json:"autoconfig_default_profile"`
-	AutoUpdateAgents       *bool   `json:"auto_update_agents"`
-	EngineStealthAlias     *string `json:"engine_stealth_alias"`
-	AntiBanBlockPrivate    *bool   `json:"antiban_block_private"`
-	AntiBanBlockBitTorrent *bool   `json:"antiban_block_bittorrent"`
-	AntiBanBlockAbusePorts *bool   `json:"antiban_block_abuse_ports"`
+	PanelDomain              string  `json:"panel_domain"`
+	SubDomain                string  `json:"sub_domain"`
+	PanelPort                int     `json:"panel_port"`
+	SubPort                  int     `json:"sub_port"`
+	GlobalDNS                string  `json:"global_dns"`
+	PanelEnabled             bool    `json:"panel_enabled"`
+	SubTheme                 string  `json:"sub_theme"`
+	SubBrandTitle            *string `json:"sub_brand_title"`
+	SubSupportURL            *string `json:"sub_support_url"`
+	SubAnnouncement          *string `json:"sub_announcement"`
+	SubCustomTemplateEnabled *bool   `json:"sub_custom_template_enabled"`
+	AutoConfigProfile        *string `json:"autoconfig_default_profile"`
+	AutoUpdateAgents         *bool   `json:"auto_update_agents"`
+	EngineStealthAlias       *string `json:"engine_stealth_alias"`
+	AntiBanBlockPrivate      *bool   `json:"antiban_block_private"`
+	AntiBanBlockBitTorrent   *bool   `json:"antiban_block_bittorrent"`
+	AntiBanBlockAbusePorts   *bool   `json:"antiban_block_abuse_ports"`
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -39,10 +43,13 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	subPortStr := s.store.GetSettingOrDefault(ctx, "sub_port", strconv.Itoa(s.cfg.SubPort))
 	globalDNS := s.store.GetSettingOrDefault(ctx, "global_dns", "1.1.1.1, 8.8.8.8")
 	panelEnabledStr := s.store.GetSettingOrDefault(ctx, "panel_enabled", "true")
-	subTheme := subserver.NormalizeTheme(s.store.GetSettingOrDefault(ctx, "sub_theme", subserver.ThemeCarbonDark))
+	subTheme := subserver.NormalizeTheme(s.store.GetSettingOrDefault(ctx, "sub_theme", subserver.ThemeLiquidGlass))
 	subBrand := s.store.GetSettingOrDefault(ctx, "sub_brand_title", "MixGate")
 	subSupport := s.store.GetSettingOrDefault(ctx, "sub_support_url", "")
 	subAnnouncement := s.store.GetSettingOrDefault(ctx, "sub_announcement", "")
+	customHTML := s.store.GetSettingOrDefault(ctx, subserver.SettingCustomTemplateHTML, "")
+	hasCustomTemplate := strings.TrimSpace(customHTML) != ""
+	customTemplateEnabled := hasCustomTemplate && strings.EqualFold(s.store.GetSettingOrDefault(ctx, subserver.SettingCustomTemplateEnabled, "false"), "true")
 	autoProfile := s.store.GetSettingOrDefault(ctx, "autoconfig_default_profile", "balanced")
 	autoUpdateAgents := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "auto_update_agents", "true"), "false")
 	engineAlias := xray.ValidateEngineAlias(s.store.GetSettingOrDefault(ctx, "engine_stealth_alias", xray.DefaultStealthAlias))
@@ -64,24 +71,26 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	effectiveURL := subserver.ResolveSubURL(subDomain, panelDomain, s.cfg.PublicIP, subPort, useTLS)
 
 	settings := models.PanelSettings{
-		PanelDomain:            panelDomain,
-		SubDomain:              subDomain,
-		EffectiveSubHost:       effectiveHost,
-		EffectiveSubURL:        effectiveURL,
-		PanelPort:              panelPort,
-		SubPort:                subPort,
-		GlobalDNS:              globalDNS,
-		PanelEnabled:           panelEnabledStr != "false",
-		SubTheme:               subTheme,
-		SubBrandTitle:          subBrand,
-		SubSupportURL:          subSupport,
-		SubAnnouncement:        subAnnouncement,
-		AutoConfigProfile:      autoProfile,
-		AutoUpdateAgents:       autoUpdateAgents,
-		EngineStealthAlias:     engineAlias,
-		AntiBanBlockPrivate:    antiBanPrivate,
-		AntiBanBlockBitTorrent: antiBanTorrent,
-		AntiBanBlockAbusePorts: antiBanPorts,
+		PanelDomain:              panelDomain,
+		SubDomain:                subDomain,
+		EffectiveSubHost:         effectiveHost,
+		EffectiveSubURL:          effectiveURL,
+		PanelPort:                panelPort,
+		SubPort:                  subPort,
+		GlobalDNS:                globalDNS,
+		PanelEnabled:             panelEnabledStr != "false",
+		SubTheme:                 subTheme,
+		SubBrandTitle:            subBrand,
+		SubSupportURL:            subSupport,
+		SubAnnouncement:          subAnnouncement,
+		SubCustomTemplateEnabled: customTemplateEnabled,
+		HasCustomSubTemplate:     hasCustomTemplate,
+		AutoConfigProfile:        autoProfile,
+		AutoUpdateAgents:         autoUpdateAgents,
+		EngineStealthAlias:       engineAlias,
+		AntiBanBlockPrivate:      antiBanPrivate,
+		AntiBanBlockBitTorrent:   antiBanTorrent,
+		AntiBanBlockAbusePorts:   antiBanPorts,
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -129,6 +138,18 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.SubAnnouncement != nil {
 		updates["sub_announcement"] = strings.TrimSpace(*req.SubAnnouncement)
+	}
+	if req.SubCustomTemplateEnabled != nil {
+		if *req.SubCustomTemplateEnabled {
+			existing := strings.TrimSpace(s.store.GetSettingOrDefault(ctx, subserver.SettingCustomTemplateHTML, ""))
+			if existing == "" {
+				writeError(w, http.StatusBadRequest, "upload or save a custom HTML template before enabling custom template mode")
+				return
+			}
+			updates[subserver.SettingCustomTemplateEnabled] = "true"
+		} else {
+			updates[subserver.SettingCustomTemplateEnabled] = "false"
+		}
 	}
 	if req.AutoConfigProfile != nil {
 		prof := strings.TrimSpace(*req.AutoConfigProfile)
@@ -178,6 +199,181 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.handleGetSettings(w, r)
+}
+
+func (s *Server) handleGetSubTemplate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rawHTML := s.store.GetSettingOrDefault(ctx, subserver.SettingCustomTemplateHTML, "")
+	hasTemplate := strings.TrimSpace(rawHTML) != ""
+	enabled := hasTemplate && strings.EqualFold(s.store.GetSettingOrDefault(ctx, subserver.SettingCustomTemplateEnabled, "false"), "true")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":      enabled,
+		"has_template": hasTemplate,
+		"html":         rawHTML,
+		"size_bytes":   len(rawHTML),
+		"max_bytes":    subserver.MaxCustomTemplateBytes,
+	})
+}
+
+func (s *Server) handleUploadSubTemplate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+
+	var rawHTML string
+	enableAfterSave := true
+
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		if err := r.ParseMultipartForm(subserver.MaxCustomTemplateBytes + (64 << 10)); err != nil {
+			writeError(w, http.StatusBadRequest, "failed to parse multipart upload: "+err.Error())
+			return
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "template file field 'file' is required")
+			return
+		}
+		defer file.Close()
+		if header != nil && header.Filename != "" {
+			lowerName := strings.ToLower(strings.TrimSpace(header.Filename))
+			if !strings.HasSuffix(lowerName, ".html") && !strings.HasSuffix(lowerName, ".htm") && !strings.HasSuffix(lowerName, ".tmpl") {
+				writeError(w, http.StatusBadRequest, "only .html, .htm, or .tmpl files are supported")
+				return
+			}
+		}
+		data, err := io.ReadAll(io.LimitReader(file, subserver.MaxCustomTemplateBytes+1))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed to read uploaded file: "+err.Error())
+			return
+		}
+		if len(data) > subserver.MaxCustomTemplateBytes {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("template file exceeds maximum size of %d KB", subserver.MaxCustomTemplateBytes/1024))
+			return
+		}
+		rawHTML = string(data)
+		if rawEnable := strings.TrimSpace(r.FormValue("enabled")); rawEnable != "" {
+			enableAfterSave = !strings.EqualFold(rawEnable, "false")
+		}
+	} else {
+		var req struct {
+			HTML    string `json:"html"`
+			Enabled *bool  `json:"enabled"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, subserver.MaxCustomTemplateBytes+(64<<10)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid custom template payload: "+err.Error())
+			return
+		}
+		rawHTML = req.HTML
+		if req.Enabled != nil {
+			enableAfterSave = *req.Enabled
+		}
+	}
+
+	if _, err := subserver.ValidateCustomTemplate(rawHTML); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := s.store.SetSetting(ctx, subserver.SettingCustomTemplateHTML, rawHTML, false); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to store custom template")
+		return
+	}
+	if err := s.store.SetSetting(ctx, subserver.SettingCustomTemplateEnabled, strconv.FormatBool(enableAfterSave), false); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update custom template flag")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                      "saved",
+		"enabled":                     enableAfterSave,
+		"sub_custom_template_enabled": enableAfterSave,
+		"size_bytes":                  len(rawHTML),
+	})
+}
+
+func (s *Server) handleDeleteSubTemplate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := s.store.SetSetting(ctx, subserver.SettingCustomTemplateEnabled, "false", false); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to disable custom template")
+		return
+	}
+	if err := s.store.SetSetting(ctx, subserver.SettingCustomTemplateHTML, "", false); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to clear custom template")
+		return
+	}
+	curTheme := subserver.NormalizeTheme(s.store.GetSettingOrDefault(ctx, "sub_theme", subserver.ThemeLiquidGlass))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":                      "reset",
+		"sub_theme":                   curTheme,
+		"sub_custom_template_enabled": false,
+	})
+}
+
+func (s *Server) handleDownloadStarterSubTemplate(w http.ResponseWriter, r *http.Request) {
+	starter := subserver.StarterTemplateHTML()
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="mixgate-sub-starter.html"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(starter))
+}
+
+func (s *Server) handlePreviewSubTemplate(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	view := subserver.LoadViewSettings(ctx, s.store)
+	themeParam := strings.TrimSpace(r.URL.Query().Get("theme"))
+	lang := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lang")))
+	if lang != "fa" {
+		lang = "en"
+	}
+
+	if r.Method == http.MethodPost {
+		var req struct {
+			Theme string `json:"theme"`
+			HTML  string `json:"html"`
+			Lang  string `json:"lang"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, subserver.MaxCustomTemplateBytes+(64<<10)))
+		if err := dec.Decode(&req); err == nil {
+			if strings.TrimSpace(req.Theme) != "" {
+				themeParam = strings.TrimSpace(req.Theme)
+			}
+			if strings.TrimSpace(req.HTML) != "" {
+				if _, vErr := subserver.ValidateCustomTemplate(req.HTML); vErr != nil {
+					writeError(w, http.StatusBadRequest, vErr.Error())
+					return
+				}
+				view.CustomTemplateHTML = req.HTML
+				themeParam = "custom"
+			}
+			if strings.EqualFold(req.Lang, "fa") {
+				lang = "fa"
+			}
+		}
+	}
+
+	if themeParam == "" {
+		if view.CustomTemplateEnabled {
+			themeParam = "custom"
+		} else {
+			themeParam = view.Theme
+		}
+	}
+
+	baseURL := subserver.BaseURL(ctx, s.store, s.cfg)
+	htmlDoc, err := subserver.RenderPreviewHTML(themeParam, view, baseURL, lang)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "preview render failed: "+err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+	w.Header().Set("Content-Security-Policy", "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data: https:; frame-ancestors 'self'")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(htmlDoc))
 }
 
 func (s *Server) handleRestartPanel(w http.ResponseWriter, r *http.Request) {

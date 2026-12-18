@@ -4,16 +4,19 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,8 +29,14 @@ const (
 	StatusRestarting  = "restarting"
 	StatusFailed      = "failed"
 
-	maxBinarySizeBytes = 256 << 20
-	maxMenuSizeBytes   = 2 << 20
+	DefaultStreamTimeout   = 10 * time.Minute
+	DefaultStallTimeout    = 45 * time.Second
+	DefaultRetryAttempts   = 3
+	DefaultRetryBaseDelay  = 2 * time.Second
+	DefaultDialTimeout     = 20 * time.Second
+	DefaultHeaderTimeout   = 30 * time.Second
+	maxBinarySizeBytes     = 256 << 20
+	maxMenuSizeBytes       = 2 << 20
 )
 
 var (
@@ -40,6 +49,236 @@ var (
 		"mixel":          "mixel_menu.sh",
 	}
 )
+
+func NewStreamingHTTPClient(tlsCfg *tls.Config) *http.Client {
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   DefaultDialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: DefaultHeaderTimeout,
+		ExpectContinueTimeout: 2 * time.Second,
+	}
+	if tlsCfg != nil {
+		tr.TLSClientConfig = tlsCfg.Clone()
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   0,
+	}
+}
+
+type stallDetectReader struct {
+	rc       io.ReadCloser
+	timeout  time.Duration
+	stalled  atomic.Bool
+	cancelFn context.CancelFunc
+}
+
+func (s *stallDetectReader) Read(p []byte) (int, error) {
+	if s.timeout <= 0 {
+		return s.rc.Read(p)
+	}
+	timer := time.AfterFunc(s.timeout, func() {
+		s.stalled.Store(true)
+		if s.cancelFn != nil {
+			s.cancelFn()
+		}
+		_ = s.rc.Close()
+	})
+	n, err := s.rc.Read(p)
+	timer.Stop()
+	if s.stalled.Load() {
+		return n, fmt.Errorf("download stalled with no data for %s", s.timeout)
+	}
+	return n, err
+}
+
+type DownloadOptions struct {
+	URL            string
+	Client         *http.Client
+	DestDir        string
+	TempPattern    string
+	MaxBytes       int64
+	ExpectedSHA256 string
+	UserAgent      string
+	StreamTimeout  time.Duration
+	StallTimeout   time.Duration
+	MaxRetries     int
+	RetryBaseDelay time.Duration
+	CheckResponse  func(*http.Response) error
+}
+
+type DownloadResult struct {
+	TempPath  string
+	Written   int64
+	SHA256Hex string
+	Headers   http.Header
+}
+
+func DownloadToTempFileWithRetry(ctx context.Context, opts DownloadOptions) (*DownloadResult, error) {
+	if strings.TrimSpace(opts.URL) == "" {
+		return nil, errors.New("download url is required")
+	}
+	client := opts.Client
+	if client == nil {
+		client = NewStreamingHTTPClient(nil)
+	}
+	streamTimeout := opts.StreamTimeout
+	if streamTimeout <= 0 {
+		streamTimeout = DefaultStreamTimeout
+	}
+	stallTimeout := opts.StallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = DefaultStallTimeout
+	}
+	maxRetries := opts.MaxRetries
+	if maxRetries <= 0 {
+		maxRetries = DefaultRetryAttempts
+	}
+	retryBase := opts.RetryBaseDelay
+	if retryBase <= 0 {
+		retryBase = DefaultRetryBaseDelay
+	}
+	maxBytes := opts.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = maxBinarySizeBytes
+	}
+	ua := strings.TrimSpace(opts.UserAgent)
+	if ua == "" {
+		ua = "MixGate-Updater/0.4.1"
+	}
+	tempPattern := strings.TrimSpace(opts.TempPattern)
+	if tempPattern == "" {
+		tempPattern = ".mixgate-dl-*.tmp"
+	}
+
+	var expectedSHA string
+	if strings.TrimSpace(opts.ExpectedSHA256) != "" {
+		var err error
+		expectedSHA, err = ValidateSHA256(opts.ExpectedSHA256)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		res, retryable, err := downloadAttempt(ctx, client, opts.URL, opts.DestDir, tempPattern, maxBytes, expectedSHA, ua, streamTimeout, stallTimeout, opts.CheckResponse)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		if !retryable || attempt == maxRetries {
+			break
+		}
+
+		backoff := retryBase * time.Duration(1<<(attempt-1))
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, lastErr
+}
+
+func downloadAttempt(
+	parent context.Context,
+	client *http.Client,
+	dlURL string,
+	destDir string,
+	tempPattern string,
+	maxBytes int64,
+	expectedSHA string,
+	userAgent string,
+	streamTimeout time.Duration,
+	stallTimeout time.Duration,
+	checkResp func(*http.Response) error,
+) (*DownloadResult, bool, error) {
+	reqCtx, cancel := context.WithTimeout(parent, streamTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, true, fmt.Errorf("download request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500
+		return nil, retryable, fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+	if checkResp != nil {
+		if err := checkResp(resp); err != nil {
+			return nil, false, err
+		}
+	}
+
+	tmpFile, err := os.CreateTemp(destDir, tempPattern)
+	if err != nil {
+		return nil, false, fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	reader := &stallDetectReader{
+		rc:       resp.Body,
+		timeout:  stallTimeout,
+		cancelFn: cancel,
+	}
+	hasher := sha256.New()
+	limited := io.LimitReader(reader, maxBytes+1)
+	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
+	closeErr := tmpFile.Close()
+	if copyErr != nil {
+		return nil, true, fmt.Errorf("stream download body: %w", copyErr)
+	}
+	if closeErr != nil {
+		return nil, false, fmt.Errorf("close temp file: %w", closeErr)
+	}
+	if written == 0 || written > maxBytes {
+		return nil, true, fmt.Errorf("downloaded payload size invalid (%d bytes)", written)
+	}
+	if resp.ContentLength > 0 && written != resp.ContentLength {
+		return nil, true, fmt.Errorf("incomplete download: got %d of %d bytes", written, resp.ContentLength)
+	}
+
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if expectedSHA != "" && actualSHA != expectedSHA {
+		return nil, false, fmt.Errorf("sha256 mismatch: expected %s got %s", expectedSHA, actualSHA)
+	}
+
+	cleanup = false
+	return &DownloadResult{
+		TempPath:  tmpPath,
+		Written:   written,
+		SHA256Hex: actualSHA,
+		Headers:   resp.Header.Clone(),
+	}, false, nil
+}
 
 func IsReleaseVersion(v string) bool {
 	trimmed := strings.TrimSpace(v)
@@ -143,42 +382,73 @@ func FetchChecksums(ctx context.Context, client *http.Client, baseURL, targetVer
 		return nil, err
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = NewStreamingHTTPClient(nil)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 1; attempt <= DefaultRetryAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dlURL, nil)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "MixGate-Updater/0.4.1")
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = fmt.Errorf("fetch checksums: %w", err)
+			if attempt < DefaultRetryAttempts {
+				time.Sleep(time.Duration(attempt) * time.Second)
+			}
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		cancel()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("fetch checksums status %d", resp.StatusCode)
+			if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+				if attempt < DefaultRetryAttempts {
+					time.Sleep(time.Duration(attempt) * time.Second)
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		if readErr != nil {
+			lastErr = fmt.Errorf("read checksums: %w", readErr)
+			if attempt < DefaultRetryAttempts {
+				time.Sleep(time.Duration(attempt) * time.Second)
+			}
+			continue
+		}
+		parsed := ParseChecksums(string(body))
+		if len(parsed) == 0 {
+			return nil, errors.New("checksums.txt contained no valid entries")
+		}
+		return parsed, nil
 	}
-	req.Header.Set("User-Agent", "MixGate-Updater/0.3.0")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch checksums: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch checksums status %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read checksums: %w", err)
-	}
-	parsed := ParseChecksums(string(body))
-	if len(parsed) == 0 {
-		return nil, errors.New("checksums.txt contained no valid entries")
-	}
-	return parsed, nil
+	return nil, lastErr
 }
 
 type UpdateOptions struct {
-	BinaryName     string
-	TargetVersion  string
-	ExpectedSHA256 string
-	ExecutablePath string
-	MenuScriptPath string
-	ReleaseBaseURL string
-	GOARCH         string
-	HTTPClient     *http.Client
-	OnStatus       func(status string, msg string)
+	BinaryName        string
+	TargetVersion     string
+	ExpectedSHA256    string
+	ExecutablePath    string
+	MenuScriptPath    string
+	ReleaseBaseURL    string
+	MasterArtifactURL string
+	MasterHTTPClient  *http.Client
+	GOARCH            string
+	HTTPClient        *http.Client
+	StreamTimeout     time.Duration
+	StallTimeout      time.Duration
+	RetryBaseDelay    time.Duration
+	OnStatus          func(status string, msg string)
 }
 
 func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
@@ -206,7 +476,7 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 	if baseURL == "" {
 		baseURL = DefaultReleaseBaseURL
 	}
-	dlURL, err := BuildDownloadURL(baseURL, opts.TargetVersion, opts.BinaryName, goarch)
+	directURL, err := BuildDownloadURL(baseURL, opts.TargetVersion, opts.BinaryName, goarch)
 	if err != nil {
 		report(StatusFailed, err.Error())
 		return err
@@ -227,37 +497,62 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 180 * time.Second}
-	}
-
-	report(StatusDownloading, fmt.Sprintf("downloading %s %s", opts.BinaryName, opts.TargetVersion))
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		report(StatusFailed, err.Error())
-		return err
-	}
-	req.Header.Set("User-Agent", "MixGate-Updater/0.3.0")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		report(StatusFailed, "download failed: "+err.Error())
-		return fmt.Errorf("download binary: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("download binary returned HTTP %d", resp.StatusCode)
-		report(StatusFailed, err.Error())
-		return err
+		client = NewStreamingHTTPClient(nil)
 	}
 
 	exeDir := filepath.Dir(exePath)
-	tmpFile, err := os.CreateTemp(exeDir, "."+opts.BinaryName+"-update-*.tmp")
-	if err != nil {
-		report(StatusFailed, "create temp binary: "+err.Error())
-		return fmt.Errorf("create temp binary: %w", err)
+	report(StatusDownloading, fmt.Sprintf("downloading %s %s", opts.BinaryName, opts.TargetVersion))
+
+	var dlRes *DownloadResult
+	var masterErr error
+	masterURL := strings.TrimSpace(opts.MasterArtifactURL)
+	if masterURL != "" {
+		masterClient := opts.MasterHTTPClient
+		if masterClient == nil {
+			masterClient = client
+		}
+		dlRes, masterErr = DownloadToTempFileWithRetry(ctx, DownloadOptions{
+			URL:            masterURL,
+			Client:         masterClient,
+			DestDir:        exeDir,
+			TempPattern:    "." + opts.BinaryName + "-update-*.tmp",
+			MaxBytes:       maxBinarySizeBytes,
+			ExpectedSHA256: expectedSum,
+			UserAgent:      "MixGate-Updater/0.4.1",
+			StreamTimeout:  opts.StreamTimeout,
+			StallTimeout:   opts.StallTimeout,
+			MaxRetries:     DefaultRetryAttempts,
+			RetryBaseDelay: opts.RetryBaseDelay,
+		})
 	}
-	tmpPath := tmpFile.Name()
+
+	if dlRes == nil {
+		var directErr error
+		dlRes, directErr = DownloadToTempFileWithRetry(ctx, DownloadOptions{
+			URL:            directURL,
+			Client:         client,
+			DestDir:        exeDir,
+			TempPattern:    "." + opts.BinaryName + "-update-*.tmp",
+			MaxBytes:       maxBinarySizeBytes,
+			ExpectedSHA256: expectedSum,
+			UserAgent:      "MixGate-Updater/0.4.1",
+			StreamTimeout:  opts.StreamTimeout,
+			StallTimeout:   opts.StallTimeout,
+			MaxRetries:     DefaultRetryAttempts,
+			RetryBaseDelay: opts.RetryBaseDelay,
+		})
+		if directErr != nil {
+			if masterErr != nil {
+				combined := fmt.Errorf("master relay failed (%v); direct download failed: %w", masterErr, directErr)
+				report(StatusFailed, "download failed: "+combined.Error())
+				return combined
+			}
+			report(StatusFailed, "download failed: "+directErr.Error())
+			return fmt.Errorf("download binary: %w", directErr)
+		}
+	}
+
+	tmpPath := dlRes.TempPath
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
@@ -265,26 +560,9 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 		}
 	}()
 
-	hasher := sha256.New()
-	limited := io.LimitReader(resp.Body, maxBinarySizeBytes+1)
-	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
-	if closeErr := tmpFile.Close(); err == nil && closeErr != nil {
-		err = closeErr
-	}
-	if err != nil {
-		report(StatusFailed, "write binary: "+err.Error())
-		return fmt.Errorf("write downloaded binary: %w", err)
-	}
-	if written == 0 || written > maxBinarySizeBytes {
-		err = fmt.Errorf("downloaded binary size invalid (%d bytes)", written)
-		report(StatusFailed, err.Error())
-		return err
-	}
-
 	report(StatusVerifying, "verifying SHA-256 checksum")
-	actualSum := hex.EncodeToString(hasher.Sum(nil))
-	if actualSum != expectedSum {
-		err = fmt.Errorf("sha256 mismatch: expected %s got %s", expectedSum, actualSum)
+	if dlRes.SHA256Hex != expectedSum {
+		err = fmt.Errorf("sha256 mismatch: expected %s got %s", expectedSum, dlRes.SHA256Hex)
 		report(StatusFailed, err.Error())
 		return err
 	}
@@ -322,11 +600,13 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 }
 
 func updateMenuScript(ctx context.Context, client *http.Client, menuURL, menuPath string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, menuURL, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, menuURL, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "MixGate-Updater/0.3.0")
+	req.Header.Set("User-Agent", "MixGate-Updater/0.4.1")
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

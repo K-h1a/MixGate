@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -205,15 +206,23 @@ func NewAgent(dataDir string) (*Agent, error) {
 		return nil, fmt.Errorf("init mTLS client config: %w", err)
 	}
 
+	xrayMgr := xray.NewManager(dataDir, xray.StealthBinaryPath(xray.DefaultStealthAlias), 10085)
+	tunMgr := tunnelengine.NewManager(dataDir)
+	if strings.TrimSpace(cfg.MasterHost) != "" && cfg.ControlPort > 0 {
+		masterControlBase := fmt.Sprintf("https://%s", net.JoinHostPort(strings.TrimSpace(cfg.MasterHost), fmt.Sprintf("%d", cfg.ControlPort)))
+		xrayMgr.SetMasterRelay(masterControlBase, tlsCfg)
+		tunMgr.SetMasterRelay(masterControlBase, tlsCfg)
+	}
+
 	return &Agent{
 		dataDir:        dataDir,
 		cfg:            &cfg,
 		tlsConfig:      tlsCfg,
 		wgMgr:          wg.NewManager(nil),
-		xrayMgr:        xray.NewManager(dataDir, xray.StealthBinaryPath(xray.DefaultStealthAlias), 10085),
+		xrayMgr:        xrayMgr,
 		mtMgr:          mtproto.NewManager(),
 		classicMgr:     classicvpn.NewManager(dataDir, nil),
-		tunnelMgr:      tunnelengine.NewManager(dataDir),
+		tunnelMgr:      tunMgr,
 		telemetry:      telemetry.NewCollector(),
 		releaseBaseURL: selfupdate.DefaultReleaseBaseURL,
 		exitFn:         os.Exit,
@@ -457,7 +466,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 				continue
 			}
 			go func(req agenthub.InstallEngineRequestPayload) {
-				info, err := a.tunnelMgr.InstallEngine(ctx, req.Engine, req.Version)
+				info, err := a.tunnelMgr.InstallEngineWithRelay(ctx, req.Engine, req.Version, req.MasterArtifactURL)
 				resp := agenthub.InstallEngineResponsePayload{
 					RequestID: req.RequestID,
 					Engine:    req.Engine,
@@ -548,10 +557,10 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			if err := json.Unmarshal(env.Payload, &xrayReq); err != nil {
 				continue
 			}
-			go func(seq int64, targetVer string) {
-				verCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+			go func(seq int64, targetVer, masterArtifactURL string) {
+				verCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 				defer cancel()
-				installedVer, err := a.xrayMgr.InstallVersion(verCtx, targetVer)
+				installedVer, err := a.xrayMgr.InstallVersionWithRelay(verCtx, targetVer, masterArtifactURL)
 				ack := agenthub.SyncAckPayload{
 					Version: seq,
 					Success: err == nil,
@@ -570,7 +579,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 					Payload: ackRaw,
 				})
 				_ = sendEnvelope(a.buildHeartbeatEnvelope())
-			}(env.Seq, xrayReq.Version)
+			}(env.Seq, xrayReq.Version, xrayReq.MasterArtifactURL)
 		}
 	}
 }
@@ -606,13 +615,21 @@ func (a *Agent) handleSelfUpdate(ctx context.Context, req agenthub.SelfUpdatePay
 		})
 	}
 
+	masterArtifactURL := a.resolveMasterArtifactURL("node_mix", req.TargetVersion, req.MasterArtifactURL)
+	var masterClient *http.Client
+	if masterArtifactURL != "" && a.tlsConfig != nil {
+		masterClient = selfupdate.NewStreamingHTTPClient(a.tlsConfig)
+	}
+
 	err := selfupdate.ApplyUpdate(ctx, selfupdate.UpdateOptions{
-		BinaryName:     "node_mix",
-		TargetVersion:  req.TargetVersion,
-		ExpectedSHA256: req.ExpectedSHA256,
-		MenuScriptPath: "/usr/local/bin/node_mix",
-		ReleaseBaseURL: a.releaseBaseURL,
-		OnStatus:       reportStatus,
+		BinaryName:        "node_mix",
+		TargetVersion:     req.TargetVersion,
+		ExpectedSHA256:    req.ExpectedSHA256,
+		MenuScriptPath:    "/usr/local/bin/node_mix",
+		ReleaseBaseURL:    a.releaseBaseURL,
+		MasterArtifactURL: masterArtifactURL,
+		MasterHTTPClient:  masterClient,
+		OnStatus:          reportStatus,
 	})
 	if err != nil {
 		a.recordError("self-update: " + err.Error())
@@ -623,6 +640,28 @@ func (a *Agent) handleSelfUpdate(ctx context.Context, req agenthub.SelfUpdatePay
 	if a.exitFn != nil {
 		a.exitFn(0)
 	}
+}
+
+func (a *Agent) resolveMasterArtifactURL(binaryName, targetVersion, providedPath string) string {
+	p := strings.TrimSpace(providedPath)
+	if strings.HasPrefix(p, "https://") || strings.HasPrefix(p, "http://") {
+		return p
+	}
+	if a.cfg == nil || strings.TrimSpace(a.cfg.MasterHost) == "" || a.cfg.ControlPort <= 0 {
+		return ""
+	}
+	base := fmt.Sprintf("https://%s", net.JoinHostPort(strings.TrimSpace(a.cfg.MasterHost), fmt.Sprintf("%d", a.cfg.ControlPort)))
+	if p != "" {
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		return base + p
+	}
+	mappedArch, err := selfupdate.MapArch(runtime.GOARCH)
+	if err != nil {
+		mappedArch = "amd64"
+	}
+	return fmt.Sprintf("%s/agent/artifacts/%s/%s/%s", base, binaryName, strings.TrimSpace(targetVersion), mappedArch)
 }
 
 func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {

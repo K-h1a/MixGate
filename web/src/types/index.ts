@@ -42,6 +42,8 @@ export interface PanelSettings {
   sub_brand_title: string;
   sub_support_url: string;
   sub_announcement: string;
+  sub_custom_template_enabled?: boolean;
+  has_custom_sub_template?: boolean;
   autoconfig_default_profile: string;
   auto_update_agents: boolean;
   engine_stealth_alias: string;
@@ -714,7 +716,21 @@ export interface UnifiedRemoteClient {
   enabled: boolean;
 }
 
-export type SubTheme = 'carbon_dark' | 'emerald_glass' | 'minimal_light';
+export type SubTheme =
+  | 'liquid-glass'
+  | 'aurora-neon'
+  | 'cyber-grid'
+  | 'minimal-pearl'
+  | 'obsidian-gold'
+  | 'sunset-wave';
+
+export interface SubTemplateState {
+  enabled: boolean;
+  has_template: boolean;
+  html: string;
+  size_bytes: number;
+  max_bytes: number;
+}
 
 export type SSLMode = 'none' | 'custom' | 'upload' | 'acme';
 

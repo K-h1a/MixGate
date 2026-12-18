@@ -99,6 +99,7 @@ func (s *Server) SetControlPlane(ca *pki.CA, hub *agenthub.Hub) {
 	s.hub = hub
 	if hub != nil {
 		hub.SetEventBus(s.events)
+		s.configureArtifactCache(hub)
 	}
 }
 
@@ -185,6 +186,12 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /api/settings", protected(s.handleGetSettings))
 	mux.Handle("PUT /api/settings", superOnly(s.handleUpdateSettings))
+	mux.Handle("GET /api/settings/sub-template", superOnly(s.handleGetSubTemplate))
+	mux.Handle("POST /api/settings/sub-template", superOnly(s.handleUploadSubTemplate))
+	mux.Handle("DELETE /api/settings/sub-template", superOnly(s.handleDeleteSubTemplate))
+	mux.Handle("GET /api/settings/sub-template/starter", superOnly(s.handleDownloadStarterSubTemplate))
+	mux.Handle("GET /api/settings/sub-template/preview", superOnly(s.handlePreviewSubTemplate))
+	mux.Handle("POST /api/settings/sub-template/preview", superOnly(s.handlePreviewSubTemplate))
 	mux.Handle("GET /api/settings/ssl", superOnly(s.handleGetSSLSettings))
 	mux.Handle("PUT /api/settings/ssl", superOnly(s.handleUpdateSSLSettings))
 	mux.Handle("POST /api/settings/ssl/upload", superOnly(s.handleUploadSSLCert))
@@ -195,6 +202,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/settings/telegram/backup-now", superOnly(s.handleTelegramSendBackup))
 	mux.Handle("GET /api/system/releases", superOnly(s.handleGetSystemReleases))
 	mux.Handle("POST /api/system/panel-version", superOnly(s.handleChangePanelVersion))
+	mux.Handle("GET /api/system/artifact-cache", superOnly(s.handleListArtifactCache))
+	mux.Handle("DELETE /api/system/artifact-cache", superOnly(s.handleClearArtifactCache))
 	mux.Handle("GET /api/settings/notifications", superOnly(s.handleListNotifications))
 	mux.Handle("GET /api/settings/backup", superOnly(s.handleGetBackupInfo))
 	mux.Handle("PUT /api/settings/backup/passphrase", superOnly(s.handleUpdateBackupPassphrase))

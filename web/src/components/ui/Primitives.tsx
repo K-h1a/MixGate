@@ -15,22 +15,22 @@ export function Button({
 }: ButtonProps) {
   const variants = {
     primary:
-      'bg-accent hover:bg-accentHover text-white border border-white/20 shadow-[0_6px_18px_rgba(10,132,255,0.28),inset_0_1px_0_rgba(255,255,255,0.28)] active:scale-[0.98]',
+      'bg-accent bg-accent-lit hover:bg-accentHover text-white border border-white/20 shadow-[0_6px_18px_-4px_rgba(10,132,255,0.45),inset_0_1px_0_rgba(255,255,255,0.32)] active:scale-[0.98]',
     secondary:
-      'glass-pill hover:bg-elevated text-ink border-hairline hover:border-hairlineHover active:scale-[0.98]',
+      'glass-pill hover:bg-elevated text-ink hover:border-hairlineHover active:scale-[0.98]',
     danger:
-      'bg-[#ff3b30] dark:bg-[#ff453a] hover:opacity-90 text-white border border-white/20 shadow-[0_6px_16px_rgba(255,59,48,0.26),inset_0_1px_0_rgba(255,255,255,0.24)] active:scale-[0.98]',
+      'bg-[#ff3b30] dark:bg-[#ff453a] bg-accent-lit hover:opacity-90 text-white border border-white/20 shadow-[0_6px_16px_rgba(255,59,48,0.26),inset_0_1px_0_rgba(255,255,255,0.24)] active:scale-[0.98]',
     ghost:
       'bg-transparent hover:bg-subtle text-inkMuted hover:text-ink border border-transparent active:scale-[0.98]',
   };
   const sizes = {
-    sm: 'px-3 py-1.5 text-xs',
-    md: 'px-4 py-2 text-sm',
+    sm: 'h-8 px-3.5 text-xs',
+    md: 'h-9 px-4 text-[13px]',
   };
   return (
     <button
       className={cn(
-        'inline-flex items-center justify-center gap-1.5 rounded-full font-medium transition-all duration-200 ease-apple disabled:opacity-45 disabled:cursor-not-allowed',
+        'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-full font-medium tracking-tight transition-all duration-200 ease-apple disabled:opacity-45 disabled:cursor-not-allowed',
         variants[variant],
         sizes[size],
         className,
@@ -44,7 +44,7 @@ export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
   return (
     <div
       className={cn(
-        'glass-card rounded-[22px]',
+        'glass-card rounded-[20px]',
         className,
       )}
       {...props}
@@ -56,7 +56,7 @@ export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInp
   return (
     <input
       className={cn(
-        'w-full rounded-[14px] border border-hairline bg-subtle px-3.5 py-2 text-sm text-ink placeholder:text-inkMuted transition-all duration-200 ease-apple hover:border-hairlineHover focus:border-accent focus:bg-elevated focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:opacity-50',
+        'w-full rounded-[12px] border border-hairline bg-inset px-3.5 py-2 text-[13px] text-ink placeholder:text-inkMuted transition-all duration-200 ease-apple hover:border-hairlineHover focus:border-accent focus:bg-elevated focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:opacity-50',
         className,
       )}
       {...props}
@@ -148,7 +148,7 @@ export function Modal({
     xl: 'max-w-4xl',
   };
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-md">
+    <div className="backdrop-fade fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[10px]">
       <div
         className={cn(
           'glass-modal flex w-full flex-col overflow-hidden rounded-[24px]',
@@ -156,9 +156,9 @@ export function Modal({
           widths[size],
         )}
       >
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline px-6 py-4">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-divider px-6 py-4">
           <div className="flex min-w-0 items-center gap-2.5">
-            <h3 className="truncate text-[15px] font-semibold tracking-tight text-ink">{title}</h3>
+            <h3 className="truncate text-[16px] font-semibold tracking-[-0.02em] text-ink">{title}</h3>
             {headerExtra}
           </div>
           <button
@@ -170,7 +170,7 @@ export function Modal({
           </button>
         </div>
         {subHeader && (
-          <div className="shrink-0 border-b border-hairline">
+          <div className="shrink-0 border-b border-divider">
             {subHeader}
           </div>
         )}
@@ -178,7 +178,7 @@ export function Modal({
           {children}
         </div>
         {footer && (
-          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-hairline px-6 py-3.5">
+          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-divider px-6 py-3.5">
             {footer}
           </div>
         )}

@@ -466,24 +466,26 @@ type AuditLog struct {
 }
 
 type PanelSettings struct {
-	PanelDomain            string `json:"panel_domain"`
-	SubDomain              string `json:"sub_domain"`
-	EffectiveSubHost       string `json:"effective_sub_host"`
-	EffectiveSubURL        string `json:"effective_sub_url"`
-	PanelPort              int    `json:"panel_port"`
-	SubPort                int    `json:"sub_port"`
-	GlobalDNS              string `json:"global_dns"`
-	PanelEnabled           bool   `json:"panel_enabled"`
-	SubTheme               string `json:"sub_theme"`
-	SubBrandTitle          string `json:"sub_brand_title"`
-	SubSupportURL          string `json:"sub_support_url"`
-	SubAnnouncement        string `json:"sub_announcement"`
-	AutoConfigProfile      string `json:"autoconfig_default_profile"`
-	AutoUpdateAgents       bool   `json:"auto_update_agents"`
-	EngineStealthAlias     string `json:"engine_stealth_alias"`
-	AntiBanBlockPrivate    bool   `json:"antiban_block_private"`
-	AntiBanBlockBitTorrent bool   `json:"antiban_block_bittorrent"`
-	AntiBanBlockAbusePorts bool   `json:"antiban_block_abuse_ports"`
+	PanelDomain              string `json:"panel_domain"`
+	SubDomain                string `json:"sub_domain"`
+	EffectiveSubHost         string `json:"effective_sub_host"`
+	EffectiveSubURL          string `json:"effective_sub_url"`
+	PanelPort                int    `json:"panel_port"`
+	SubPort                  int    `json:"sub_port"`
+	GlobalDNS                string `json:"global_dns"`
+	PanelEnabled             bool   `json:"panel_enabled"`
+	SubTheme                 string `json:"sub_theme"`
+	SubBrandTitle            string `json:"sub_brand_title"`
+	SubSupportURL            string `json:"sub_support_url"`
+	SubAnnouncement          string `json:"sub_announcement"`
+	SubCustomTemplateEnabled bool   `json:"sub_custom_template_enabled"`
+	HasCustomSubTemplate     bool   `json:"has_custom_sub_template"`
+	AutoConfigProfile        string `json:"autoconfig_default_profile"`
+	AutoUpdateAgents         bool   `json:"auto_update_agents"`
+	EngineStealthAlias       string `json:"engine_stealth_alias"`
+	AntiBanBlockPrivate      bool   `json:"antiban_block_private"`
+	AntiBanBlockBitTorrent   bool   `json:"antiban_block_bittorrent"`
+	AntiBanBlockAbusePorts   bool   `json:"antiban_block_abuse_ports"`
 }
 
 const (

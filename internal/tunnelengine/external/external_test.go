@@ -6,12 +6,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"mixgate/internal/agenthub"
 )
@@ -280,6 +284,69 @@ func TestInstallerTrustedURLAndArchiveExtraction(t *testing.T) {
 		if !detected[eng].Installed {
 			t.Fatalf("expected %s detected as installed", eng)
 		}
+	}
+}
+
+func TestInstallEnginePrefersMasterRelayAndFallsBackToDirect(t *testing.T) {
+	tarPayload := buildMockTarGz(t, "backhaul", []byte("#!/bin/sh\necho backhaul v0.6.5\n"))
+	sum := sha256.Sum256(tarPayload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	var relayHits atomic.Int32
+	var directHits atomic.Int32
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relayHits.Add(1)
+		w.Header().Set("X-Artifact-SHA256", sumHex)
+		_, _ = w.Write(tarPayload)
+	}))
+	defer relaySrv.Close()
+
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		_, _ = w.Write(tarPayload)
+	}))
+	defer directSrv.Close()
+
+	engDir := t.TempDir()
+	info, err := InstallEngine(context.Background(), engDir, "backhaul", "latest", &InstallOptions{
+		EnginesDir:        engDir,
+		HTTPClient:        directSrv.Client(),
+		MasterHTTPClient:  relaySrv.Client(),
+		MasterArtifactURL: relaySrv.URL + "/agent/artifacts/backhaul/latest/amd64",
+		AllowTestBaseURL:  directSrv.URL,
+		GOARCH:            "amd64",
+		RetryBaseDelay:    10 * time.Millisecond,
+		Force:             true,
+	})
+	if err != nil || !info.Installed {
+		t.Fatalf("InstallEngine via relay failed: %v", err)
+	}
+	if relayHits.Load() != 1 || directHits.Load() != 0 {
+		t.Fatalf("expected relay=1 direct=0, got relay=%d direct=%d", relayHits.Load(), directHits.Load())
+	}
+
+	brokenRelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer brokenRelay.Close()
+
+	engDir2 := t.TempDir()
+	info2, err := InstallEngine(context.Background(), engDir2, "backhaul", "latest", &InstallOptions{
+		EnginesDir:        engDir2,
+		HTTPClient:        directSrv.Client(),
+		MasterHTTPClient:  brokenRelay.Client(),
+		MasterArtifactURL: brokenRelay.URL + "/agent/artifacts/backhaul/latest/amd64",
+		AllowTestBaseURL:  directSrv.URL,
+		GOARCH:            "amd64",
+		RetryBaseDelay:    10 * time.Millisecond,
+		Force:             true,
+	})
+	if err != nil || !info2.Installed {
+		t.Fatalf("InstallEngine fallback to direct failed: %v", err)
+	}
+	if directHits.Load() != 1 {
+		t.Fatalf("expected direct fallback hit=1, got %d", directHits.Load())
 	}
 }
 

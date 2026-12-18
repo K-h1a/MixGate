@@ -11,42 +11,78 @@ import (
 )
 
 const (
-	ThemeCarbonDark   = "carbon_dark"
-	ThemeEmeraldGlass = "emerald_glass"
-	ThemeMinimalLight = "minimal_light"
+	ThemeLiquidGlass  = "liquid-glass"
+	ThemeAuroraNeon   = "aurora-neon"
+	ThemeCyberGrid    = "cyber-grid"
+	ThemeMinimalPearl = "minimal-pearl"
+	ThemeObsidianGold = "obsidian-gold"
+	ThemeSunsetWave   = "sunset-wave"
+
+	ThemeCarbonDark   = ThemeObsidianGold
+	ThemeEmeraldGlass = ThemeLiquidGlass
+	ThemeMinimalLight = ThemeMinimalPearl
+
+	SettingCustomTemplateEnabled = "sub_custom_template_enabled"
+	SettingCustomTemplateHTML    = "sub_custom_template_html"
 )
 
+var BuiltinThemes = []string{
+	ThemeLiquidGlass,
+	ThemeAuroraNeon,
+	ThemeCyberGrid,
+	ThemeMinimalPearl,
+	ThemeObsidianGold,
+	ThemeSunsetWave,
+}
+
 var validThemes = map[string]bool{
-	ThemeCarbonDark:   true,
-	ThemeEmeraldGlass: true,
-	ThemeMinimalLight: true,
+	ThemeLiquidGlass:  true,
+	ThemeAuroraNeon:   true,
+	ThemeCyberGrid:    true,
+	ThemeMinimalPearl: true,
+	ThemeObsidianGold: true,
+	ThemeSunsetWave:   true,
 }
 
 func IsValidTheme(theme string) bool {
-	return validThemes[theme]
+	return validThemes[strings.ToLower(strings.TrimSpace(theme))]
 }
 
 func NormalizeTheme(theme string) string {
 	t := strings.ToLower(strings.TrimSpace(theme))
+	switch t {
+	case "carbon_dark", "carbon-dark":
+		return ThemeObsidianGold
+	case "emerald_glass", "emerald-glass":
+		return ThemeLiquidGlass
+	case "minimal_light", "minimal-light":
+		return ThemeMinimalPearl
+	}
 	if validThemes[t] {
 		return t
 	}
-	return ThemeCarbonDark
+	return ThemeLiquidGlass
 }
 
 type ViewSettings struct {
-	Theme        string
-	BrandTitle   string
-	SupportURL   string
-	Announcement string
+	Theme                 string
+	BrandTitle            string
+	SupportURL            string
+	Announcement          string
+	CustomTemplateEnabled bool
+	CustomTemplateHTML    string
 }
 
 func LoadViewSettings(ctx context.Context, store *database.Store) ViewSettings {
+	customEnabled := strings.EqualFold(strings.TrimSpace(store.GetSettingOrDefault(ctx, SettingCustomTemplateEnabled, "false")), "true")
+	customHTML := store.GetSettingOrDefault(ctx, SettingCustomTemplateHTML, "")
 	return ViewSettings{
-		Theme:        NormalizeTheme(store.GetSettingOrDefault(ctx, "sub_theme", ThemeCarbonDark)),
-		BrandTitle:   strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_brand_title", "")),
-		SupportURL:   strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_support_url", "")),
-		Announcement: strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_announcement", "")),
+		Theme:                 NormalizeTheme(store.GetSettingOrDefault(ctx, "sub_theme", ThemeLiquidGlass)),
+		BrandTitle:            strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_brand_title", "")),
+		SupportURL:            strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_support_url", "")),
+		Announcement:          strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_announcement", "")),
+		CustomTemplateEnabled: customEnabled && strings.TrimSpace(customHTML) != "",
+		CustomTemplateHTML:    customHTML,
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"mixgate/internal/models"
+	"mixgate/internal/selfupdate"
 	"mixgate/internal/version"
 )
 
@@ -31,19 +32,24 @@ const (
 var (
 	versionTokenRe = regexp.MustCompile(`(?i)v?([0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?)`)
 	trustedHosts   = map[string]bool{
-		"github.com":                         true,
-		"api.github.com":                     true,
-		"objects.githubusercontent.com":      true,
+		"github.com":                           true,
+		"api.github.com":                       true,
+		"objects.githubusercontent.com":        true,
 		"release-assets.githubusercontent.com": true,
 	}
 )
 
 type InstallOptions struct {
-	EnginesDir       string
-	HTTPClient       *http.Client
-	GOARCH           string
-	AllowTestBaseURL string
-	Force            bool
+	EnginesDir        string
+	HTTPClient        *http.Client
+	MasterArtifactURL string
+	MasterHTTPClient  *http.Client
+	GOARCH            string
+	AllowTestBaseURL  string
+	StreamTimeout     time.Duration
+	StallTimeout      time.Duration
+	RetryBaseDelay    time.Duration
+	Force             bool
 }
 
 func ResolveEnginesDir(preferred string) string {
@@ -67,6 +73,17 @@ func EngineBinaryPath(enginesDir, engine string) string {
 	}
 }
 
+func EngineArchiveType(engine string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "backhaul", "gost":
+		return "tar.gz", nil
+	case "rathole":
+		return "zip", nil
+	default:
+		return "", fmt.Errorf("unsupported external tunnel engine: %s", engine)
+	}
+}
+
 func ValidateTrustedURL(rawURL string, allowTestBase string) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -85,25 +102,24 @@ func ValidateTrustedURL(rawURL string, allowTestBase string) error {
 }
 
 func BackhaulAssetName(goarch string) (string, error) {
-	switch goarch {
-	case "amd64":
-		return "backhaul_linux_amd64.tar.gz", nil
-	case "arm64":
-		return "backhaul_linux_arm64.tar.gz", nil
-	case "arm":
-		return "backhaul_linux_armv7.tar.gz", nil
-	default:
+	arch, err := selfupdate.MapArch(goarch)
+	if err != nil {
 		return "", fmt.Errorf("unsupported architecture for backhaul: %s", goarch)
 	}
+	return fmt.Sprintf("backhaul_linux_%s.tar.gz", arch), nil
 }
 
 func RatholeAssetName(goarch string) (string, error) {
-	switch goarch {
+	arch, err := selfupdate.MapArch(goarch)
+	if err != nil {
+		return "", fmt.Errorf("unsupported architecture for rathole: %s", goarch)
+	}
+	switch arch {
 	case "amd64":
 		return "rathole-x86_64-unknown-linux-musl.zip", nil
 	case "arm64":
 		return "rathole-aarch64-unknown-linux-musl.zip", nil
-	case "arm":
+	case "armv7":
 		return "rathole-armv7-unknown-linux-musleabihf.zip", nil
 	default:
 		return "", fmt.Errorf("unsupported architecture for rathole: %s", goarch)
@@ -115,15 +131,8 @@ func GOSTAssetName(ver, goarch string) (string, error) {
 	if cleanVer == "" || strings.EqualFold(cleanVer, "latest") {
 		cleanVer = DefaultGOSTVersion
 	}
-	var archTag string
-	switch goarch {
-	case "amd64":
-		archTag = "amd64"
-	case "arm64":
-		archTag = "arm64"
-	case "arm":
-		archTag = "armv7"
-	default:
+	archTag, err := selfupdate.MapArch(goarch)
+	if err != nil {
 		return "", fmt.Errorf("unsupported architecture for gost: %s", goarch)
 	}
 	return fmt.Sprintf("gost_%s_linux_%s.tar.gz", cleanVer, archTag), nil
@@ -141,7 +150,7 @@ func BuildEngineDownloadURL(ctx context.Context, engine, targetVer, goarch strin
 		client = opts.HTTPClient
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = selfupdate.NewStreamingHTTPClient(nil)
 	}
 
 	switch eng {
@@ -201,7 +210,7 @@ func BuildEngineDownloadURL(ctx context.Context, engine, targetVer, goarch strin
 }
 
 func resolveLatestGitHubTag(ctx context.Context, client *http.Client, repo string) (string, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://api.github.com/repos/"+repo+"/releases/latest", nil)
 	if err != nil {
@@ -217,10 +226,14 @@ func resolveLatestGitHubTag(ctx context.Context, client *http.Client, repo strin
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("github api status %d", resp.StatusCode)
 	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	if err != nil || len(raw) == 0 {
+		return "", errors.New("empty github response")
+	}
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&payload); err != nil {
+	if err := json.Unmarshal(raw, &payload); err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(payload.TagName), nil
@@ -316,70 +329,101 @@ func InstallEngine(ctx context.Context, enginesDir, engine, targetVer string, op
 	if targetPath == "" {
 		return models.TunnelEngineInfo{}, fmt.Errorf("unsupported engine %q", engine)
 	}
+	archiveType, err := EngineArchiveType(eng)
+	if err != nil {
+		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
+	}
 
 	goarch := runtime.GOARCH
 	allowTest := ""
+	masterURL := ""
 	var client *http.Client
+	var masterClient *http.Client
+	var streamTimeout, stallTimeout, retryDelay time.Duration
 	if opts != nil {
 		if opts.GOARCH != "" {
 			goarch = opts.GOARCH
 		}
 		allowTest = strings.TrimRight(strings.TrimSpace(opts.AllowTestBaseURL), "/")
+		masterURL = strings.TrimSpace(opts.MasterArtifactURL)
 		client = opts.HTTPClient
+		masterClient = opts.MasterHTTPClient
+		streamTimeout = opts.StreamTimeout
+		stallTimeout = opts.StallTimeout
+		retryDelay = opts.RetryBaseDelay
 	}
 	if client == nil {
-		client = &http.Client{
-			Timeout: 180 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return errors.New("too many redirects")
-				}
-				return ValidateTrustedURL(req.URL.String(), allowTest)
-			},
+		client = selfupdate.NewStreamingHTTPClient(nil)
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			return ValidateTrustedURL(req.URL.String(), allowTest)
 		}
 	}
 
-	dlURL, archiveType, err := BuildEngineDownloadURL(ctx, eng, targetVer, goarch, opts)
-	if err != nil {
-		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
-	}
-	if err := ValidateTrustedURL(dlURL, allowTest); err != nil {
-		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
+	var dlRes *selfupdate.DownloadResult
+	var masterErr error
+	if masterURL != "" {
+		mc := masterClient
+		if mc == nil {
+			mc = client
+		}
+		dlRes, masterErr = selfupdate.DownloadToTempFileWithRetry(ctx, selfupdate.DownloadOptions{
+			URL:            masterURL,
+			Client:         mc,
+			TempPattern:    "mixgate-eng-*." + archiveType,
+			MaxBytes:       128 << 20,
+			UserAgent:      "MixGate/" + version.Version,
+			StreamTimeout:  streamTimeout,
+			StallTimeout:   stallTimeout,
+			MaxRetries:     selfupdate.DefaultRetryAttempts,
+			RetryBaseDelay: retryDelay,
+		})
+		if dlRes != nil {
+			if hdrSHA := strings.TrimSpace(dlRes.Headers.Get("X-Artifact-SHA256")); hdrSHA != "" {
+				if cleanSHA, vErr := selfupdate.ValidateSHA256(hdrSHA); vErr == nil && dlRes.SHA256Hex != cleanSHA {
+					_ = os.Remove(dlRes.TempPath)
+					dlRes = nil
+					masterErr = fmt.Errorf("master relay sha256 mismatch: expected %s got %s", cleanSHA, dlRes.SHA256Hex)
+				}
+			}
+		}
 	}
 
-	dlCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
+	if dlRes == nil {
+		dlURL, resolvedType, urlErr := BuildEngineDownloadURL(ctx, eng, targetVer, goarch, opts)
+		if urlErr != nil {
+			return models.TunnelEngineInfo{Path: targetPath, Error: urlErr.Error()}, urlErr
+		}
+		archiveType = resolvedType
+		if err := ValidateTrustedURL(dlURL, allowTest); err != nil {
+			return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
+		}
+		var directErr error
+		dlRes, directErr = selfupdate.DownloadToTempFileWithRetry(ctx, selfupdate.DownloadOptions{
+			URL:            dlURL,
+			Client:         client,
+			TempPattern:    "mixgate-eng-*." + archiveType,
+			MaxBytes:       128 << 20,
+			UserAgent:      "MixGate/" + version.Version,
+			StreamTimeout:  streamTimeout,
+			StallTimeout:   stallTimeout,
+			MaxRetries:     selfupdate.DefaultRetryAttempts,
+			RetryBaseDelay: retryDelay,
+		})
+		if directErr != nil {
+			if masterErr != nil {
+				combined := fmt.Errorf("download %s: master relay failed (%v); direct failed: %w", eng, masterErr, directErr)
+				return models.TunnelEngineInfo{Path: targetPath, Error: combined.Error()}, combined
+			}
+			wrapped := fmt.Errorf("download %s: %w", eng, directErr)
+			return models.TunnelEngineInfo{Path: targetPath, Error: wrapped.Error()}, wrapped
+		}
 	}
-	req.Header.Set("User-Agent", "MixGate/"+version.Version)
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, fmt.Errorf("download %s: %w", eng, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("download %s returned HTTP %d", eng, resp.StatusCode)
-		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
-	}
-
-	tmpArchive, err := os.CreateTemp("", "mixgate-eng-*."+archiveType)
-	if err != nil {
-		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
-	}
-	tmpArchivePath := tmpArchive.Name()
+	tmpArchivePath := dlRes.TempPath
 	defer os.Remove(tmpArchivePath)
-
-	if _, err := io.Copy(tmpArchive, io.LimitReader(resp.Body, 128<<20)); err != nil {
-		_ = tmpArchive.Close()
-		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
-	}
-	if err := tmpArchive.Close(); err != nil {
-		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err
-	}
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return models.TunnelEngineInfo{Path: targetPath, Error: err.Error()}, err

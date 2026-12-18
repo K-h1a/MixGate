@@ -59,9 +59,10 @@ type AntiBanPolicy struct {
 }
 
 type SelfUpdatePayload struct {
-	TargetVersion  string `json:"target_version"`
-	ExpectedSHA256 string `json:"expected_sha256"`
-	Force          bool   `json:"force,omitempty"`
+	TargetVersion     string `json:"target_version"`
+	ExpectedSHA256    string `json:"expected_sha256"`
+	MasterArtifactURL string `json:"master_artifact_url,omitempty"`
+	Force             bool   `json:"force,omitempty"`
 }
 
 type UpdateStatusPayload struct {
@@ -76,13 +77,15 @@ type RestartEnginePayload struct {
 }
 
 type SetXrayVersionPayload struct {
-	Version string `json:"version"`
+	Version           string `json:"version"`
+	MasterArtifactURL string `json:"master_artifact_url,omitempty"`
 }
 
 type InstallEngineRequestPayload struct {
-	RequestID string `json:"request_id"`
-	Engine    string `json:"engine"`
-	Version   string `json:"version,omitempty"`
+	RequestID         string `json:"request_id"`
+	Engine            string `json:"engine"`
+	Version           string `json:"version,omitempty"`
+	MasterArtifactURL string `json:"master_artifact_url,omitempty"`
 }
 
 type InstallEngineResponsePayload struct {

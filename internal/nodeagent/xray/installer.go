@@ -13,6 +13,9 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"mixgate/internal/selfupdate"
+	"mixgate/internal/version"
 )
 
 const (
@@ -28,6 +31,16 @@ var (
 	xrayTagRe     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$`)
 	xrayVerOutRe  = regexp.MustCompile(`(?i)Xray\s+([0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?)`)
 )
+
+type InstallOptions struct {
+	MasterArtifactURL string
+	MasterHTTPClient  *http.Client
+	HTTPClient        *http.Client
+	GOARCH            string
+	StreamTimeout     time.Duration
+	StallTimeout      time.Duration
+	RetryBaseDelay    time.Duration
+}
 
 func ValidateXrayVersion(v string) (string, error) {
 	trimmed := strings.TrimSpace(v)
@@ -175,13 +188,17 @@ func installAliasCopy(srcPath, dstPath string) error {
 	return os.Rename(tmpPath, dstPath)
 }
 
-func xrayReleaseAssetName(goarch string) (string, error) {
-	switch goarch {
+func XrayReleaseAssetName(goarch string) (string, error) {
+	arch, err := selfupdate.MapArch(goarch)
+	if err != nil {
+		return "", fmt.Errorf("unsupported linux architecture for xray: %s", goarch)
+	}
+	switch arch {
 	case "amd64":
 		return "Xray-linux-64.zip", nil
 	case "arm64":
 		return "Xray-linux-arm64-v8a.zip", nil
-	case "arm":
+	case "armv7":
 		return "Xray-linux-arm32-v7a.zip", nil
 	default:
 		return "", fmt.Errorf("unsupported linux architecture for xray: %s", goarch)
@@ -197,7 +214,7 @@ func BuildXrayReleaseURL(targetVersion, goarch string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	asset, err := xrayReleaseAssetName(goarch)
+	asset, err := XrayReleaseAssetName(goarch)
 	if err != nil {
 		return "", err
 	}
@@ -208,45 +225,90 @@ func BuildXrayReleaseURL(targetVersion, goarch string) (string, error) {
 }
 
 func InstallXrayVersionLinux(ctx context.Context, targetVersion, targetBinPath string) (string, error) {
-	dlURL, err := BuildXrayReleaseURL(targetVersion, runtime.GOARCH)
+	return InstallXrayVersionWithOptions(ctx, targetVersion, targetBinPath, nil)
+}
+
+func InstallXrayVersionWithOptions(ctx context.Context, targetVersion, targetBinPath string, opts *InstallOptions) (string, error) {
+	goarch := runtime.GOARCH
+	masterURL := ""
+	var client, masterClient *http.Client
+	var streamTimeout, stallTimeout, retryDelay time.Duration
+	if opts != nil {
+		if opts.GOARCH != "" {
+			goarch = opts.GOARCH
+		}
+		masterURL = strings.TrimSpace(opts.MasterArtifactURL)
+		client = opts.HTTPClient
+		masterClient = opts.MasterHTTPClient
+		streamTimeout = opts.StreamTimeout
+		stallTimeout = opts.StallTimeout
+		retryDelay = opts.RetryBaseDelay
+	}
+	if client == nil {
+		client = selfupdate.NewStreamingHTTPClient(nil)
+	}
+
+	asset, err := XrayReleaseAssetName(goarch)
 	if err != nil {
 		return "", err
 	}
-	asset, _ := xrayReleaseAssetName(runtime.GOARCH)
 
-	dlCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("build xray download request: %w", err)
+	var dlRes *selfupdate.DownloadResult
+	var masterErr error
+	if masterURL != "" {
+		mc := masterClient
+		if mc == nil {
+			mc = client
+		}
+		dlRes, masterErr = selfupdate.DownloadToTempFileWithRetry(ctx, selfupdate.DownloadOptions{
+			URL:            masterURL,
+			Client:         mc,
+			TempPattern:    "mg-engine-*.zip",
+			MaxBytes:       128 << 20,
+			UserAgent:      "MixGate/" + version.Version,
+			StreamTimeout:  streamTimeout,
+			StallTimeout:   stallTimeout,
+			MaxRetries:     selfupdate.DefaultRetryAttempts,
+			RetryBaseDelay: retryDelay,
+		})
+		if dlRes != nil {
+			if hdrSHA := strings.TrimSpace(dlRes.Headers.Get("X-Artifact-SHA256")); hdrSHA != "" {
+				if cleanSHA, vErr := selfupdate.ValidateSHA256(hdrSHA); vErr == nil && dlRes.SHA256Hex != cleanSHA {
+					_ = os.Remove(dlRes.TempPath)
+					dlRes = nil
+					masterErr = fmt.Errorf("master relay sha256 mismatch: expected %s got %s", cleanSHA, dlRes.SHA256Hex)
+				}
+			}
+		}
 	}
-	req.Header.Set("User-Agent", "MixGate-node_mix/0.3.0")
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("download xray from %s: %w", dlURL, err)
+	if dlRes == nil {
+		dlURL, urlErr := BuildXrayReleaseURL(targetVersion, goarch)
+		if urlErr != nil {
+			return "", urlErr
+		}
+		var directErr error
+		dlRes, directErr = selfupdate.DownloadToTempFileWithRetry(ctx, selfupdate.DownloadOptions{
+			URL:            dlURL,
+			Client:         client,
+			TempPattern:    "mg-engine-*.zip",
+			MaxBytes:       128 << 20,
+			UserAgent:      "MixGate/" + version.Version,
+			StreamTimeout:  streamTimeout,
+			StallTimeout:   stallTimeout,
+			MaxRetries:     selfupdate.DefaultRetryAttempts,
+			RetryBaseDelay: retryDelay,
+		})
+		if directErr != nil {
+			if masterErr != nil {
+				return "", fmt.Errorf("download xray: master relay failed (%v); direct failed: %w", masterErr, directErr)
+			}
+			return "", fmt.Errorf("download xray from %s: %w", dlURL, directErr)
+		}
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download xray failed with status %d", resp.StatusCode)
-	}
-
-	tmpZip, err := os.CreateTemp("", "mg-engine-*.zip")
-	if err != nil {
-		return "", fmt.Errorf("create temp xray zip: %w", err)
-	}
-	tmpZipPath := tmpZip.Name()
+	tmpZipPath := dlRes.TempPath
 	defer os.Remove(tmpZipPath)
-
-	if _, err := io.Copy(tmpZip, io.LimitReader(resp.Body, 128<<20)); err != nil {
-		_ = tmpZip.Close()
-		return "", fmt.Errorf("save xray zip: %w", err)
-	}
-	if err := tmpZip.Close(); err != nil {
-		return "", fmt.Errorf("close xray zip: %w", err)
-	}
 
 	zr, err := zip.OpenReader(tmpZipPath)
 	if err != nil {

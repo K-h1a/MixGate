@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestSemverAndTrustedURLValidation(t *testing.T) {
@@ -140,5 +142,96 @@ func TestApplyUpdateSHA256VerificationAndAtomicSwap(t *testing.T) {
 	}
 	if len(statuses) != 3 || statuses[0] != StatusDownloading || statuses[1] != StatusVerifying || statuses[2] != StatusRestarting {
 		t.Fatalf("unexpected status transitions: %+v", statuses)
+	}
+}
+
+func TestApplyUpdateMasterRelayFirstAndStallRetry(t *testing.T) {
+	payload := []byte("#!/bin/sh\necho mixel-v0.4.1\n")
+	sumBytes := sha256.Sum256(payload)
+	validSHA := hex.EncodeToString(sumBytes[:])
+
+	var masterCalls atomic.Int32
+	var directCalls atomic.Int32
+
+	masterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := masterCalls.Add(1)
+		if n == 1 {
+			flusher, ok := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload[:4])
+			if ok {
+				flusher.Flush()
+			}
+			time.Sleep(350 * time.Millisecond)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer masterSrv.Close()
+
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer directSrv.Close()
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "mixel-bin")
+	_ = os.WriteFile(exePath, []byte("old-mixel"), 0o755)
+
+	err := ApplyUpdate(context.Background(), UpdateOptions{
+		BinaryName:        "mixel",
+		TargetVersion:     "v0.4.1",
+		ExpectedSHA256:    validSHA,
+		ExecutablePath:    exePath,
+		ReleaseBaseURL:    directSrv.URL,
+		MasterArtifactURL: masterSrv.URL + "/agent/artifacts/mixel/v0.4.1/amd64",
+		MasterHTTPClient:  masterSrv.Client(),
+		HTTPClient:        directSrv.Client(),
+		GOARCH:            "amd64",
+		StallTimeout:      120 * time.Millisecond,
+		RetryBaseDelay:    20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("expected master relay stall-retry to succeed, got: %v", err)
+	}
+	if masterCalls.Load() != 2 {
+		t.Fatalf("expected 2 master relay attempts (1 stalled + 1 success), got %d", masterCalls.Load())
+	}
+	if directCalls.Load() != 0 {
+		t.Fatalf("expected direct GitHub not to be called when master relay succeeds, got %d", directCalls.Load())
+	}
+	got, _ := os.ReadFile(exePath)
+	if string(got) != string(payload) {
+		t.Fatalf("expected updated binary from master relay, got %q", string(got))
+	}
+
+	failMaster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer failMaster.Close()
+
+	exePath2 := filepath.Join(dir, "mixel-bin-fallback")
+	_ = os.WriteFile(exePath2, []byte("old-mixel-2"), 0o755)
+	err = ApplyUpdate(context.Background(), UpdateOptions{
+		BinaryName:        "mixel",
+		TargetVersion:     "v0.4.1",
+		ExpectedSHA256:    validSHA,
+		ExecutablePath:    exePath2,
+		ReleaseBaseURL:    directSrv.URL,
+		MasterArtifactURL: failMaster.URL + "/agent/artifacts/mixel/v0.4.1/amd64",
+		MasterHTTPClient:  failMaster.Client(),
+		HTTPClient:        directSrv.Client(),
+		GOARCH:            "amd64",
+		StallTimeout:      200 * time.Millisecond,
+		RetryBaseDelay:    10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("expected fallback to direct URL when master relay fails, got: %v", err)
+	}
+	if directCalls.Load() == 0 {
+		t.Fatalf("expected direct GitHub fallback to be invoked")
 	}
 }

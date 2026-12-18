@@ -110,6 +110,9 @@ func TestHubAutoDispatchesSelfUpdateOnVersionMismatch(t *testing.T) {
 	if upPayload.TargetVersion != "v0.2.0" || upPayload.ExpectedSHA256 != expectedSHA {
 		t.Fatalf("unexpected SELF_UPDATE payload: %+v", upPayload)
 	}
+	if upPayload.MasterArtifactURL != "/agent/artifacts/node_mix/v0.2.0/amd64" {
+		t.Fatalf("expected master_artifact_url /agent/artifacts/node_mix/v0.2.0/amd64, got %q", upPayload.MasterArtifactURL)
+	}
 
 	stRaw, _ := json.Marshal(UpdateStatusPayload{
 		Status:        selfupdate.StatusRestarting,

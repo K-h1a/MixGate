@@ -40,6 +40,7 @@ import type {
   SSLCertStatus,
   SSLMode,
   SSLSettings,
+  SubTemplateState,
   SystemReleasesResponse,
   TelegramSettings,
   TestOutboundResponse,
@@ -215,6 +216,7 @@ export const api = {
     sub_brand_title?: string;
     sub_support_url?: string;
     sub_announcement?: string;
+    sub_custom_template_enabled?: boolean;
     autoconfig_default_profile?: string;
     auto_update_agents?: boolean;
     engine_stealth_alias?: string;
@@ -226,6 +228,92 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+
+  getSubTemplate: () => request<SubTemplateState>('/api/settings/sub-template'),
+
+  saveSubTemplateHTML: (html: string, enabled = true) =>
+    request<{ status: string; enabled: boolean; sub_custom_template_enabled: boolean; size_bytes: number }>(
+      '/api/settings/sub-template',
+      {
+        method: 'POST',
+        body: JSON.stringify({ html, enabled }),
+      },
+    ),
+
+  uploadSubTemplateFile: async (
+    file: File,
+    enabled = true,
+  ): Promise<{ status: string; enabled: boolean; sub_custom_template_enabled: boolean; size_bytes: number }> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('enabled', String(enabled));
+    const headers = new Headers();
+    const csrf = getCsrfToken();
+    if (csrf) {
+      headers.set('X-CSRF-Token', csrf);
+    }
+    const res = await fetch(`${getBasePath()}/api/settings/sub-template`, {
+      method: 'POST',
+      headers,
+      body: fd,
+      credentials: 'include',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new ApiError(
+        typeof data.error === 'string' ? data.error : `Template upload failed (${res.status})`,
+        res.status,
+      );
+    }
+    return data as { status: string; enabled: boolean; sub_custom_template_enabled: boolean; size_bytes: number };
+  },
+
+  deleteSubTemplate: () =>
+    request<{ status: string; sub_theme: string; sub_custom_template_enabled: boolean }>(
+      '/api/settings/sub-template',
+      { method: 'DELETE' },
+    ),
+
+  downloadStarterSubTemplate: async (): Promise<{ blob: Blob; filename: string }> => {
+    const res = await fetch(`${getBasePath()}/api/settings/sub-template/starter`, {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiError(
+        typeof data.error === 'string' ? data.error : `Starter download failed (${res.status})`,
+        res.status,
+      );
+    }
+    const blob = await res.blob();
+    return { blob, filename: 'mixgate-sub-starter.html' };
+  },
+
+  getSubTemplatePreviewUrl: (theme: string, lang = 'en') =>
+    `${getBasePath()}/api/settings/sub-template/preview?theme=${encodeURIComponent(theme)}&lang=${encodeURIComponent(lang)}`,
+
+  renderDraftSubTemplatePreview: async (html: string, lang = 'en'): Promise<string> => {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    const csrf = getCsrfToken();
+    if (csrf) {
+      headers.set('X-CSRF-Token', csrf);
+    }
+    const res = await fetch(`${getBasePath()}/api/settings/sub-template/preview`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ theme: 'custom', html, lang }),
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiError(
+        typeof data.error === 'string' ? data.error : `Preview render failed (${res.status})`,
+        res.status,
+      );
+    }
+    return res.text();
+  },
 
   restartPanel: () =>
     request<{ status: string }>('/api/settings/restart-panel', {

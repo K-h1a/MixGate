@@ -127,7 +127,7 @@ func run() error {
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      12 * time.Minute,
 		IdleTimeout:       120 * time.Second,
 	}
 
