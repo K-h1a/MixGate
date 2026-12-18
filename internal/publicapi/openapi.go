@@ -516,7 +516,7 @@ func BuildOpenAPISpec() map[string]any {
 					"properties": map[string]any{
 						"inbound_id":           map[string]any{"type": "integer", "format": "int64", "example": 1},
 						"name":                 map[string]any{"type": "string", "example": "tg_user_1042"},
-						"traffic_limit_bytes":  map[string]any{"type": "integer", "format": "int64", "example": 53687091200, "description": "0 means unlimited"},
+						"traffic_limit_bytes":  map[string]any{"type": "integer", "format": "int64", "example": int64(53687091200), "description": "0 means unlimited"},
 						"expiry_time":          map[string]any{"type": "string", "format": "date-time", "example": "2027-01-20T00:00:00Z"},
 						"on_hold":              map[string]any{"type": "boolean", "default": false},
 						"on_hold_duration_sec": map[string]any{"type": "integer", "format": "int64", "example": 2592000},
@@ -615,7 +615,7 @@ func BuildOpenAPISpec() map[string]any {
 						"password":            map[string]any{"type": "string", "example": "StrongResellerPass!23"},
 						"custom_path":         map[string]any{"type": "string", "example": "/reseller-bot"},
 						"permissions":         map[string]any{"$ref": "#/components/schemas/AdminPermissions"},
-						"traffic_limit_bytes": map[string]any{"type": "integer", "format": "int64", "example": 1099511627776},
+						"traffic_limit_bytes": map[string]any{"type": "integer", "format": "int64", "example": int64(1099511627776)},
 						"max_clients":         map[string]any{"type": "integer", "format": "int64", "example": 100},
 						"expires_at":          map[string]any{"type": "string", "format": "date-time"},
 						"enabled":             map[string]any{"type": "boolean", "default": true},
