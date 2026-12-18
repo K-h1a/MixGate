@@ -1,79 +1,92 @@
-# CLI & Operations Reference
+# CLI & Operations
 
-MixGate installs interactive CLI management tools alongside systemd services for all three binaries: `mix` (Master), `node_mix` (VPN Node), and `mixel` (Iran Relay).
+MixGate installs interactive terminal menus and systemd services for all three binaries: `mix` (master), `node_mix` (exit node), and `mixel` (relay).
 
----
+## Master CLI (`mix` / `mixgate`)
 
-## Master Panel CLI (`mix` / `mixgate`)
+Run `mix` (or `mixgate`) on the master server to open the interactive menu:
 
-Run `mix` (or `mixgate`) on the Master server to open the interactive menu:
+1. Install / Update
+2. Change Installed Version
+3. Change Panel Port
+4. Change Sub Link Port
+5. Obtain SSL Certificate for Panel Domain
+6. Set Panel Domain
+7. Set Sub Link Domain
+8. Start / Stop Panel
+9. Debugger
+10. Uninstall Panel
 
-1. **Install / Update** — Download latest release binary from GitHub and restart service.
-2. **Change Installed Version** — Upgrade or downgrade to any tagged MixGate release.
-3. **Change Panel Port** — Rebind admin UI port and restart cleanly.
-4. **Change Sub Link Port** — Rebind isolated Subscription Server port.
-5. **Obtain SSL Certificate** — Issue/renew ACME TLS certificate for your panel or subscription domain.
-6. **Set Panel Domain** — Configure public panel hostname (synced with web settings).
-7. **Set Sub Link Domain** — Configure public subscription hostname.
-8. **Start / Stop Panel** — Control `mixgate-master.service`.
-9. **Debugger** — Inspect DB health, listening ports, systemd status, and recent logs.
-10. **Uninstall Panel** — Remove service and binaries cleanly.
+### Direct `mixgate-master` Subcommands
 
-### Non-Interactive Master Subcommands
+These subcommands can be run directly without the interactive menu:
 
 ```bash
-# Reset Super-Admin password or unlock 2FA directly from the server console
-mixgate-master reset-admin --username admin --password "NewStrongPassword!"
+# Print installed version
+mixgate-master version
 
-# Migrate an existing SQLite database to PostgreSQL (preserves all tables & encrypted secrets)
+# Print panel URL, secret path, ports, database engine, and super-admin status
+mixgate-master show-info
+
+# Run local health and port diagnostics
+mixgate-master debug-check
+
+# Reset super-admin username, password, 2FA, or login lockout bans
+mixgate-master reset-admin \
+  --username admin \
+  --password "NewStrongPassword123" \
+  --reset-2fa \
+  --clear-bans
+
+# Migrate data between SQLite and PostgreSQL (creates a safety .mgbak backup first)
 mixgate-master migrate-db \
-  --source "sqlite:///var/lib/mixgate/mixgate.db" \
-  --target "postgres://mixgate:secret@127.0.0.1:5432/mixgate?sslmode=disable"
+  --from-type sqlite \
+  --from-dsn /var/lib/mixgate/mixgate.db \
+  --to-type postgres \
+  --to-dsn "postgres://mixgate:secret@127.0.0.1:5432/mixgate?sslmode=disable"
 
-# Enroll a local node_mix directly on the same host as Master (single-server setup)
-mixgate-master enroll-local-node --name "local-node"
+# Enroll the local host as a node_mix exit server
+mixgate-master enroll-local-node \
+  --name "Local Server" \
+  --output-dir /etc/mixgate/node_mix
 ```
 
----
+Other available subcommands: `init-config`, `set-panel-port`, `set-sub-port`, `set-panel-domain`, `set-sub-domain`, and `issue-ssl`.
 
-## VPN Node CLI (`node_mix`)
+## Node CLI (`node_mix`)
 
-Run `node_mix` with no arguments on a VPN Node:
+Run `node_mix` with no arguments on an exit server:
 
-1. **Update & Sync with Master Panel Version** — Pulls the matching release tag from GitHub and restarts `node_mix.service`.
-2. **Start / Stop Node Agent** — Control the agent systemd service.
-3. **Troubleshoot / Diagnostics** — Checks mTLS certificate validity, Master Hub reachability, Linux kernel WireGuard/AmneziaWG support, `xray-core` version, and installed tunnel engines (`backhaul`, `rathole`, `gost`).
-4. **Uninstall Node Agent** — Stops service and cleans up agent state.
+1. Update & Sync with Master Panel Version
+2. Start / Stop Node Agent
+3. Troubleshoot / Diagnostics (mTLS cert, Master Hub reachability, kernel WireGuard/AmneziaWG, Xray, installed tunnel engines)
+4. Uninstall Node Agent
 
----
+## Relay CLI (`mixel`)
 
-## Iran Relay CLI (`mixel`)
+Run `mixel` with no arguments on a relay server:
 
-Run `mixel` with no arguments on an Iran Relay server:
+1. Update & Sync with Master Panel Version
+2. View Active Tunnels & Latency
+3. Troubleshoot / Diagnostics (network sysctls, open ports, binaries under `/usr/local/lib/mixgate/engines/`, logs)
+4. Uninstall Tunnel Agent
 
-1. **Update & Sync with Master Panel Version** — Syncs `mixel` binary to Master's release version.
-2. **View Active Tunnels & Latency** — Displays bound ports, tunnel engine (`native`/`backhaul`/`rathole`/`gost`), RTT, packet loss, and live counters.
-3. **Troubleshoot / Diagnostics** — Inspects kernel network sysctls, open ports, installed tunnel engine binaries under `/usr/local/lib/mixgate/engines/`, and service logs.
-4. **Uninstall Tunnel Agent** — Stops service and cleans up relay files.
-
----
-
-## Backups & Nightly Telegram Backups
+## Backups
 
 ### Manual Encrypted Backups (`.mgbak`)
-- Export via **Settings -> Backups** or `GET /api/backups/export`.
-- Backups are encrypted using `AES-256-GCM` so database snapshots can be stored safely off-server.
-- Restore via **Settings -> Backups** or `POST /api/backups/restore`.
+
+- Export from **Settings -> Backups** or `GET /api/backups/export`.
+- Restore from **Settings -> Backups** or `POST /api/backups/restore`.
+- Archive contents are encrypted with `AES-256-GCM`.
 
 ### Scheduled Nightly Telegram Backups
+
 1. Open **Settings -> Telegram Bot**.
-2. Enter your Bot Token and one or more Admin Chat IDs (optional custom Telegram API Base URL supported for restricted networks).
-3. Enable **Auto Backup**, choose your schedule time (e.g. `03:00`) and timezone (e.g. `Asia/Tehran` or `UTC`).
-4. Click **Send Backup Now** (`POST /api/settings/telegram/backup-now`) to verify instant delivery of an encrypted `.mgbak` archive to your Telegram chat.
+2. Set the Bot Token and one or more Admin Chat IDs. If Telegram is unreachable directly, set a custom Telegram API Base URL.
+3. Enable **Auto Backup**, choose a daily time (for example `03:00`), and select a timezone (for example `Asia/Tehran` or `UTC`).
+4. Click **Send Backup Now** (`POST /api/settings/telegram/backup-now`) to verify delivery.
 
----
+## Upgrades & Downgrades
 
-## Upgrading & Downgrading Versions
-
-- **From the Web UI:** Open **Info** (`/info`) -> click the current version badge to browse official GitHub Releases for both **MixGate** and **Xray-core**. Select any release to upgrade or downgrade with automatic SHA-256 checksum verification.
-- **Updating Nodes & Relays:** Outdated online `node_mix` and `mixel` agents show an **Update Available** badge in **Nodes** and **Tunnels** with a one-click **Update All** button that dispatches `SELF_UPDATE` over mTLS.
+- **Master and Xray versions:** Open **Info** (`/info`) and click the version badge to list official GitHub Releases for MixGate and Xray-core. Selecting a tag upgrades or downgrades the binary after verifying its `SHA-256` checksum.
+- **Agents:** Online `node_mix` and `mixel` servers running a different version from the master show an update badge in **Nodes** and **Tunnels**, with single-node and **Update All** actions that dispatch `SELF_UPDATE` over mTLS.

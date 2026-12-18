@@ -1,58 +1,54 @@
-# Inbounds, Clients & Subscription Server Guide
+# Inbounds, Clients & Subscriptions
 
-MixGate manages four native VPN engines on `node_mix` alongside unified multi-inbound client identities and a live-derived Subscription Server.
+`node_mix` runs four VPN engines on exit servers, while `mixgate-master` tracks client identities, quotas, managed hosts, and subscription rendering.
 
----
+## Inbound Engines
 
-## Supported Inbound Engines
+### Kernel WireGuard & AmneziaWG
 
-### 1. Kernel WireGuard & AmneziaWG
-- Managed directly in the Linux kernel via `wgctrl-go` and `netlink` — zero user-space packet copies.
-- Automatically allocates unique per-client `/32` IPs from the inbound's configured CIDR subnet and generates per-client Curve25519 keypairs (private keys stored encrypted with `AES-256-GCM`).
-- **AmneziaWG** adds configurable DPI obfuscation parameters (`Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1`–`H4`) directly exported into `.conf` profiles and QR codes.
+- Interfaces and peers are configured directly in the Linux kernel via `wgctrl-go` and `netlink`.
+- Each client attached to a WireGuard or AmneziaWG inbound gets a unique `/32` IP from the inbound's CIDR subnet and a Curve25519 keypair. Private keys are stored encrypted with `AES-256-GCM`.
+- AmneziaWG adds obfuscation parameters (`Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1` through `H4`), exported directly in `.conf` files and QR codes.
 
-### 2. Xray-core Parity & REALITY Anti-Abuse Shield
-- Supports `VLESS`, `VMess`, `Trojan`, `Shadowsocks` (2022 & AEAD), `Hysteria2` (with Salamander obfuscation and port hopping), `SOCKS5`, `HTTP`, and `Dokodemo-door`.
-- Transports: `raw` (TCP), `xhttp`, `ws`, `grpc`, `httpupgrade`, `kcp` with `none`, `tls`, and `reality` security.
-- **Built-in Reality SNI Probe:** Test candidate destinations directly from the target `node_mix` server to confirm TLS 1.3 + H2/X25519 compatibility and lowest RTT before saving.
-- **REALITY Anti-Abuse Shield:** Protects REALITY inbounds from unauthorized probing and abuse while maintaining accurate per-client traffic telemetry via Xray's loopback gRPC stats API.
-- **One-Click Auto-Config:** Analyzes target node ports, MTU, fastest DNS, and Reality SNI, then provisions optimized inbounds, an optional `tcpmux` Iran tunnel, and managed hosts in one flow.
+### Xray-core
 
-### 3. MTProto v2 (`mtg/v2`)
-- Embedded pure-Go Telegram MTProto v2 proxy supporting Fake-TLS (`ee...` secrets with decoy SNI domain) and Telegram Sponsor Channel `ad_tag`.
-- Exports clickable `tg://proxy?...` deep links and QR codes directly in client exports and subscription pages.
+- Supported protocols: `VLESS`, `VMess`, `Trojan`, `Shadowsocks` (2022 and AEAD), `Hysteria2` (Salamander obfuscation and port hopping), `SOCKS5`, `HTTP`, and `Dokodemo-door`.
+- Supported transports: `raw` (TCP), `xhttp`, `ws`, `grpc`, `httpupgrade`, `kcp` with `none`, `tls`, or `reality` security.
+- **Reality SNI Probe:** Probes candidate target domains from the selected `node_mix` server to verify TLS 1.3 + H2/X25519 support and measure RTT before creating the inbound.
+- **Auto-Config:** Checks open ports, MTU, DNS latency, and Reality SNI on the selected server, then creates the inbound, an optional `tcpmux` relay tunnel, and matching managed hosts.
 
-### 4. Classic VPNs
-- Typed configuration and client profile generation for `OpenVPN` (`.ovpn`), `L2TP/IPsec`, and `IKEv2` (EAP-MSCHAPv2 / `.mobileconfig`).
+### MTProto v2 (`mtg/v2`)
 
----
+- Embedded Go MTProto proxy supporting standard 32-hex secrets, Fake-TLS `ee...` secrets with a decoy domain, and Telegram sponsor `ad_tag`.
+- Exports `tg://proxy?...` links and QR codes on client exports and subscription pages.
 
-## Live Inbound-to-Client Propagation (v0.4.0)
+### Classic VPNs
 
-In MixGate v0.4.0, client exports (`GET /api/clients/:id/export`) and subscription links (`GET /sub/:token`) **always derive inbound parameters dynamically** from the live `inbounds` table rather than reading stale per-client copies.
+- Manages configuration and client profile exports for OpenVPN (`.ovpn`), L2TP/IPsec, and IKEv2 (`.mobileconfig`).
 
-When you edit an existing inbound (`PUT /api/inbounds/:id`), MixGate executes an atomic cascade:
-1. Updates `client_inbounds.flow` for all attached clients (for example, setting `xtls-rprx-vision` for VLESS+REALITY+TCP or clearing it when switching to `gRPC`/`XHTTP`/`WS` so Xray never rejects the config).
-2. Auto-provisions any missing per-client credentials (`uuid`, `password`, or WireGuard keypair + IP) if protocol requirements changed.
-3. Re-allocates WireGuard/AmneziaWG client IPs if the inbound's `subnet` CIDR changed and an existing IP falls outside the new range.
-4. Updates linked **Managed Hosts** whose port matched the old inbound port, and updates linked **Tunnels** (`target_port` and `carry_udp`) automatically.
-5. Immediately pushes `SYNC_STATE` / `SYNC_TUNNELS` to both the target `node_mix` server and every Iran `mixel` relay tunneling to that inbound.
+## Inbound Edit Propagation
 
----
+Client exports (`GET /api/clients/:id/export`) and subscription links (`GET /sub/:token`) read inbound settings directly from the live `inbounds` table rather than cached per-client snapshots.
 
-## Multi-Inbound Clients, Groups & Smart Search
+Updating an inbound (`PUT /api/inbounds/:id`) performs a single transaction that:
 
-- **Single Client, Many Protocols:** One client identity can attach to any combination of Xray, WireGuard, AmneziaWG, MTProto, and federated remote panel inbounds under a single traffic quota, expiry date, and subscription URL.
-- **On-Hold Activation:** Set `on_hold = true` with a duration (e.g. `30 days`) so the expiry countdown starts only upon the client's first connection.
-- **Client Groups:** Organize clients into color-coded groups with optional group-level defaults and instant filtering.
-- **Smart Search & Bulk Actions:** Filter by name, UUID, note, group, status (`online`, `active`, `on_hold`, `expired`, `depleted`, `disabled`), or inbound, and apply bulk enable/disable, traffic reset, `+days` extension, or group assignment.
+1. Updates `client_inbounds.flow` for all attached clients (for example, applying `xtls-rprx-vision` on VLESS + Reality + TCP, or clearing `flow` when switching to `gRPC`, `XHTTP`, or `WS` so Xray accepts the config).
+2. Generates missing per-client credentials (`uuid`, `password`, or WireGuard keypair and IP) if the updated protocol needs them.
+3. Re-allocates client `wg_ip` addresses if a WireGuard or AmneziaWG inbound's subnet changes and an old IP falls outside the new CIDR.
+4. Updates managed hosts (`inbound_hosts`) whose port matched the old inbound port, and updates linked tunnels (`target_port` and `carry_udp`).
+5. Immediately pushes `SYNC_STATE` and `SYNC_TUNNELS` to the target `node_mix` server and any `mixel` relay tunneling to that inbound.
 
----
+## Clients, Groups & Bulk Actions
 
-## Dedicated Subscription Server
+- **Multi-inbound clients:** Attach any combination of Xray, WireGuard, AmneziaWG, MTProto, and federated remote inbounds to one client. Traffic and expiry limits apply across all attached inbounds.
+- **On-hold activation:** Enable `on_hold` with a day count so the expiry timer starts on first connection rather than at creation time.
+- **Groups:** Assign clients to named groups for filtering and organization.
+- **Search and bulk actions:** Filter clients by name, UUID, note, group, inbound, or status (`online`, `active`, `on_hold`, `expired`, `depleted`, `disabled`), then apply bulk enable/disable, traffic reset, expiry extension, or group changes.
 
-- Runs on an isolated listener and port (`sub_port`) separate from the admin panel.
-- Serves:
-  - Browser-friendly HTML subscription portal with Light/Dark themes, traffic gauge, countdown timer, QR codes, and one-click app deep-links (v2rayNG, Streisand, Hiddify, Nekobox, WireGuard, AmneziaWG, Telegram).
-  - Plain/Base64 subscription responses with standard `Subscription-Userinfo: upload=...; download=...; total=...; expire=...` headers when requested by VPN client apps.
-  - Per-inbound **Managed Hosts** overrides (Iran tunnel entry IPs, CDN domains, SNI/Host/Path/ALPN/ECH overrides) so every client immediately receives tunnel or CDN endpoints without touching the underlying inbound.
+## Managed Hosts & Subscription Server
+
+The subscription server listens on its own port (`sub_port`), separate from the admin panel.
+
+- Browser requests receive an HTML status page with traffic usage, expiry countdown, QR codes, and app links (v2rayNG, Streisand, Hiddify, Nekobox, WireGuard, AmneziaWG, Telegram).
+- VPN client app requests receive Base64/plain configuration text with standard `Subscription-Userinfo: upload=...; download=...; total=...; expire=...` headers.
+- **Managed Hosts** override the client-facing address, port, SNI, Host header, path, ALPN, or ECH settings per inbound (for example, pointing clients to an Iran relay IP or a CDN domain without changing the origin inbound).

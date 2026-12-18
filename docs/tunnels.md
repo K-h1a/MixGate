@@ -1,98 +1,93 @@
-# Multi-Engine Tunnels Guide
+# Tunnels & Engines
 
-MixGate v0.4.0 introduces a **Multi-Engine Tunnel Architecture** that orchestrates both sides of every Iran (`mixel`) <-> Foreign (`node_mix`) link automatically from a single UI under **Tunnels** (`/tunnels`).
+MixGate manages both ends of relay-to-exit tunnels from **Tunnels** (`/tunnels`). When a tunnel is created, edited, toggled, or deleted, `mixgate-master` sends `SYNC_TUNNELS` over mTLS to both the relay (`mixel`) and the exit node (`node_mix`) immediately.
 
-Whenever you create, edit, toggle, or delete a tunnel, `mixgate-master` immediately pushes `SYNC_TUNNELS` over mTLS to **both** the Iran `mixel` relay and the Foreign `node_mix` exit server.
+## Engines
 
----
+Each tunnel uses one of four engines:
 
-## Supported Tunnel Engines
-
-| Engine | Implementation | Auto-Installed From | Best For |
+| Engine | Binary | Source | Notes |
 | :--- | :--- | :--- | :--- |
-| **`native`** | MixGate built-in pure-Go engine (0 external deps) | Built-in | Instant setup, full 12-transport BackPack suite, automatic fallback, per-tunnel traffic limits, and deep diagnostics |
-| **`backhaul`** | Official `Musixal/Backhaul` binary | `https://github.com/Musixal/Backhaul/releases` | Battle-tested high-throughput reverse TCP/TCP-Mux/WS/WSS/UDP pools with native TOML config & sniffer stats |
-| **`rathole`** | Official `rathole-org/rathole` Rust binary | `https://github.com/rathole-org/rathole/releases` | Ultra-low-overhead Rust reverse tunnel with Curve25519 **Noise** encryption, TLS, and WebSocket |
-| **`gost`** | Official `go-gost/gost` v3 binary | `https://github.com/go-gost/gost/releases` | Versatile relay over `gRPC`, `HTTP/2`, `QUIC`, `KCP`, `MWSS`, `TLS`, and Prometheus metrics scraping |
+| `native` | Built-in Go | Embedded in `mixel` and `node_mix` | 12 transports, `carry_tcp` / `carry_udp`, presets, per-tunnel traffic limit, automatic fallback |
+| `backhaul` | `backhaul` | `github.com/Musixal/Backhaul` | Generates `[server]` / `[client]` TOML, loopback stats endpoint, auto self-signed PEM for `wss`/`wssmux` |
+| `rathole` | `rathole` | `github.com/rathole-org/rathole` | Rust binary; supports `tcp`, `noise` (auto Curve25519 keypair), `tls`, `ws`; separate TCP/UDP service blocks |
+| `gost` | `gost` (v3) | `github.com/go-gost/gost` | Generates YAML relay config (`relay+*` + `rtcp`/`rudp`), PSK auth, loopback Prometheus `/metrics` scraping |
 
-> **Zero-Shell Guarantee:** Official `backhaul`, `rathole`, and `gost` binaries are downloaded in pure Go from hardcoded GitHub Release URLs into `/usr/local/lib/mixgate/engines/<engine>` (`0755`), configured using structured TOML/YAML files written directly by Go, and supervised via `exec.CommandContext` with automatic crash restarts.
+External binaries are downloaded in Go from official GitHub Releases into `/usr/local/lib/mixgate/engines/<engine>` (`0755`) and supervised directly via `exec.CommandContext` with crash restart backoff.
 
-You can pre-install or update engines across all online servers in **Tunnels -> Tunnel Engines**, or let MixGate auto-install the engine the first time you assign a tunnel to it.
+You can install or update engines across online servers in **Tunnels -> Tunnel Engines**, or let agents install an engine automatically when a tunnel is assigned to it.
 
----
+## Transports
 
-## Complete Transport Comparison
+### Native Engine (`native`)
 
-### 1. Native Engine (`native` — 12 Transports)
-
-| Mode | Carrier | Direction | Supports TCP | Supports UDP | Notes |
+| Mode | Carrier | Direction | TCP | UDP | Notes |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **`tcpmux`** *(Default)* | TCP + SMUX | Reverse | Yes | Yes (`carry_udp`) | Recommended default; passes strict datacenter UDP filters |
-| **`tcp`** | Pre-warmed TCP pool + HMAC | Reverse | Yes | Yes (`carry_udp`) | Lowest CPU overhead for clean TCP links |
-| **`stealth`** | AEAD/TLS-framed TCP | Reverse | Yes | Yes (`carry_udp`) | Silently drops unauthenticated active probes |
-| **`ws`** | WebSocket (HTTP) | Reverse | Yes | Yes (`carry_udp`) | HTTP upgrade camouflage with custom path/host |
-| **`wsmux`** | WebSocket + SMUX | Reverse | Yes | Yes (`carry_udp`) | Multiplexed WebSocket |
-| **`wss`** | Secure WebSocket (TLS) | Reverse | Yes | Yes (`carry_udp`) | Auto self-signed or custom TLS cert + SNI |
-| **`wssmux`** | Secure WebSocket + SMUX | Reverse | Yes | Yes (`carry_udp`) | Encrypted multiplexed WSS |
-| **`udp`** | Raw UDP carrier | Reverse | No | Yes | Minimal framing for single UDP services |
-| **`udp_kcp`** | KCP + FEC over UDP | Reverse | Yes | Yes (`carry_udp`) | Forward Error Correction for high-packet-loss routes |
-| **`udp_quic`** | QUIC (`quic-go`) over UDP | Reverse | Yes | Yes (`carry_udp`) | Self-tuning encrypted UDP carrier with ephemeral TLS + PSK |
-| **`icmp`** | ICMP Echo (`xDi`-style) | Reverse/Direct | Yes | Yes | Emergency fallback when TCP & UDP are blocked (Linux root required) |
-| **`direct`** | Stateless Forward | Direct (Iran -> Foreign) | Yes | Yes | Direct packet/stream forwarding without reverse dialer |
+| `tcpmux` (default) | TCP + SMUX | Reverse | Yes | Yes | Recommended default; avoids datacenter UDP carrier drops |
+| `tcp` | TCP pool + HMAC | Reverse | Yes | Yes | Low overhead on clean TCP links |
+| `stealth` | AEAD/TLS-framed TCP | Reverse | Yes | Yes | Silently drops unauthenticated probes |
+| `ws` | WebSocket (HTTP) | Reverse | Yes | Yes | Custom path and host header |
+| `wsmux` | WebSocket + SMUX | Reverse | Yes | Yes | Multiplexed WebSocket |
+| `wss` | WebSocket over TLS | Reverse | Yes | Yes | Auto self-signed or custom certificate + SNI |
+| `wssmux` | WSS + SMUX | Reverse | Yes | Yes | Multiplexed WSS |
+| `udp` | Raw UDP | Reverse | No | Yes | Minimal overhead for single UDP services |
+| `udp_kcp` | KCP + FEC over UDP | Reverse | Yes | Yes | Useful on high-loss links where UDP is allowed |
+| `udp_quic` | QUIC (`quic-go`) | Reverse | Yes | Yes | Encrypted UDP carrier with ephemeral TLS + PSK |
+| `icmp` | ICMP Echo | Reverse / Direct | Yes | Yes | Fallback when TCP and UDP are blocked (Linux root required) |
+| `direct` | Direct forward | Relay -> Exit | Yes | Yes | Forwards TCP/UDP directly without a reverse dialer |
 
-**Native Engine Extras:**
-- **Performance Presets:** `balanced`, `turbo`, `aggressive`, `throughput` (auto-tunes connection pool, SMUX streams, channel buffer, heartbeat, and `TCP_NODELAY`).
-- **Automatic Fallback (`fallback_mode`):** If the primary carrier stays unreachable for more than 30 seconds, the tunnel automatically switches to your chosen fallback transport.
-- **Per-Tunnel Traffic Limit (`traffic_limit_bytes`):** Enforces a hard byte cap per tunnel (`0` = unlimited).
+Additional native engine options:
 
-### 2. Backhaul Engine (`backhaul`)
-- Supported modes: `tcp`, `tcpmux`, `ws`, `wsmux`, `wss`, `wssmux`, `udp`.
-- Generates native `[server]` TOML on Iran (`mixel`) with loopback `web_port` sniffer stats and `[client]` TOML on Foreign (`node_mix`) with `connection_pool`, `aggressive_pool`, `mux_version = 2`, and auto-generated TLS PEMs for `wss`/`wssmux`.
+- **Presets:** `balanced`, `turbo`, `aggressive`, `throughput` (adjusts pool size, mux connections, channel buffer, heartbeat interval, and `TCP_NODELAY`).
+- **Automatic fallback (`fallback_mode`):** Switches to a secondary transport if the primary carrier stays unreachable for more than 30 seconds.
+- **Traffic limit (`traffic_limit_bytes`):** Hard byte cap per tunnel (`0` = unlimited).
 
-### 3. Rathole Engine (`rathole`)
-- Supported modes: `tcp`, `noise`, `tls`, `ws` (`websocket`).
-- For `noise`, MixGate automatically generates a valid Curve25519 X25519 keypair (`local_private_key` on Iran, `remote_public_key` on Foreign).
-- Automatically generates separate `_tcp` and `_udp` service blocks when both `carry_tcp` and `carry_udp` are enabled.
+### Backhaul (`backhaul`)
 
-### 4. GOST v3 Engine (`gost`)
-- Supported modes: `relay+tcp`, `relay+tls`, `relay+ws`, `relay+wss`, `relay+mwss`, `relay+kcp`, `relay+quic`, `relay+grpc`, `relay+h2`, plus `direct`.
-- Configures mutual PSK-derived authentication, `metadata.bind: true` on Iran `mixel`, `rtcp`/`rudp` reverse listeners on Foreign `node_mix`, and a loopback Prometheus `/metrics` endpoint for live `rx_bytes`/`tx_bytes` reporting.
+Supported modes: `tcp`, `tcpmux`, `ws`, `wsmux`, `wss`, `wssmux`, `udp`.
 
----
+MixGate writes a per-tunnel `config.toml` on both servers, binds an ephemeral loopback `web_port` on the relay to read connection status and traffic counters, and generates TLS certificates automatically when `wss` or `wssmux` is selected without custom certs.
 
-## Carry TCP & Carry UDP Rules
+### Rathole (`rathole`)
 
-Always match `carry_tcp` and `carry_udp` to the forwarded inbound protocol:
+Supported modes: `tcp`, `noise`, `tls`, `ws`.
 
-| Inbound Protocol | `carry_tcp` | `carry_udp` | Recommended Carrier |
+When `noise` is selected, MixGate generates a Curve25519 X25519 keypair and distributes `local_private_key` to the relay and `remote_public_key` to the exit node. When both `carry_tcp` and `carry_udp` are enabled, MixGate emits both `<service>_tcp` and `<service>_udp` service blocks automatically.
+
+### GOST v3 (`gost`)
+
+Supported modes: `relay+tcp`, `relay+tls`, `relay+ws`, `relay+wss`, `relay+mwss`, `relay+kcp`, `relay+quic`, `relay+grpc`, `relay+h2`, and `direct`.
+
+The relay runs a `relay` service with `metadata.bind: true`, while the exit node runs `rtcp` and/or `rudp` listeners chained through that relay. A local loopback `metrics` listener exposes byte counters scraped by the agent.
+
+## Carry TCP and Carry UDP
+
+Match `carry_tcp` and `carry_udp` to the inbound protocol you are forwarding:
+
+| Inbound Protocol | `carry_tcp` | `carry_udp` | Typical Carrier |
 | :--- | :---: | :---: | :--- |
-| **VLESS / VMess / Trojan / MTProto** | `true` | `false` | `tcpmux`, `tcp`, `wssmux`, `backhaul/tcpmux`, `rathole/noise` |
-| **WireGuard / AmneziaWG / Hysteria2** | `false` | `true` | `tcpmux` (UDP-over-TCP), `udp_quic`, `udp_kcp`, `gost/relay+quic` |
-| **Shadowsocks / SOCKS5 / Mixed** | `true` | `true` | `tcpmux`, `backhaul/tcpmux`, `rathole/noise`, `gost/relay+mwss` |
+| VLESS, VMess, Trojan, MTProto | `true` | `false` | `tcpmux`, `tcp`, `wssmux`, `backhaul/tcpmux`, `rathole/noise` |
+| WireGuard, AmneziaWG, Hysteria2 | `false` | `true` | `tcpmux` (UDP-over-TCP), `udp_quic`, `udp_kcp`, `gost/relay+quic` |
+| Shadowsocks, SOCKS5, mixed | `true` | `true` | `tcpmux`, `backhaul/tcpmux`, `rathole/noise`, `gost/relay+mwss` |
 
-> **Why `tcpmux` with `carry_udp = true` is the default for WireGuard/AmneziaWG:** Many Iranian datacenters throttle or drop raw UDP between Iran and Europe. Carrying WireGuard UDP datagrams inside a `tcpmux` or `wssmux` carrier avoids UDP carrier drops while still exposing a normal UDP `listen_port` to end-user devices in Iran.
+Using `tcpmux` with `carry_udp = true` carries WireGuard or Hysteria2 UDP datagrams inside a TCP carrier between the relay and exit server, while still accepting normal UDP packets from end-user devices on the relay's `listen_port`.
 
----
+## Required Firewall Ports
 
-## Firewall Ports Checklist
-
-For every reverse tunnel, **only the Iran (`mixel`) server needs open inbound ports** — the Foreign (`node_mix`) server initiates outbound connections to Iran:
+For reverse tunnels, only the relay (`mixel`) accepts inbound connections. The exit node (`node_mix`) connects outbound to the relay.
 
 | Server | Port | Protocol | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Iran (`mixel`)** | `transport_port` | TCP (or UDP for `udp`/`udp_kcp`/`udp_quic`) | Control & carrier port dialed by Foreign `node_mix` |
-| **Iran (`mixel`)** | `listen_port` | TCP and/or UDP (per `carry_tcp`/`carry_udp`) | Public entry port that end-user VPN clients connect to |
-| **Foreign (`node_mix`)** | `target_port` | Localhost (`127.0.0.1`) | No public firewall rule required when traffic enters via reverse tunnel |
+| Relay (`mixel`) | `transport_port` | TCP (or UDP for `udp`, `udp_kcp`, `udp_quic`) | Carrier port dialed by `node_mix` |
+| Relay (`mixel`) | `listen_port` | TCP and/or UDP (per `carry_tcp` / `carry_udp`) | Public entry port for VPN clients |
+| Exit (`node_mix`) | `target_port` | Localhost (`127.0.0.1`) | Target inbound port; does not need to be public |
 
-Each tunnel card in **Tunnels** displays the exact **Required Iran Ports** badge so you can verify your UFW/iptables rules at a glance.
-
----
+Each tunnel card in the UI displays the exact required relay ports.
 
 ## Troubleshooting
 
-1. **Stuck on `Pending` / `Down`:** Expand the tunnel card to read both **Iran Listener** and **Kharej Dialer** live diagnostics:
-   - `dial tcp <iran_ip>:<transport_port>: i/o timeout` — Iran firewall or datacenter is blocking `transport_port`. Open it on Iran or switch to `tcpmux` / `wssmux` on port `443`/`8443`.
-   - `connection refused` — `mixel` is offline or another service already occupies `transport_port`.
-   - `authentication token mismatch` — Click **Save** on the tunnel to force an immediate dual-side resync of the shared PSK.
-2. **Use "Test Link":** Click **Test Link** on any tunnel card to verify end-to-end carrier reachability, measured RTT, and whether the target inbound port on `node_mix` is actively listening.
-3. **ICMP Tunnel Capability Error:** `icmp` mode requires Linux root (`CAP_NET_RAW`). Run `mixel` and `node_mix` via their default systemd root services.
+- **`dial tcp <relay_ip>:<transport_port>: i/o timeout`:** The relay firewall or upstream provider is dropping `transport_port`. Open the port on the relay or switch to `tcpmux` / `wssmux` on port `443` or `8443`.
+- **`connection refused`:** `mixel` is not running or another process is bound to `transport_port`. Check `mixel` status and port bindings (`ss -tulpn`).
+- **`authentication token mismatch`:** Re-save the tunnel in the UI to trigger an immediate PSK resync to both sides.
+- **Target port unreachable in Test Link:** The carrier between relay and exit is up, but nothing is listening on `127.0.0.1:<target_port>` on the exit node. Confirm the linked inbound is enabled and running on `node_mix`.
+- **ICMP capability error:** `icmp` mode requires Linux with `CAP_NET_RAW` (root). Ensure `mixel` and `node_mix` run under their default systemd services.

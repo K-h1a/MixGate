@@ -1,37 +1,37 @@
-# REST API & Webhooks Guide
+# REST API & Webhooks
 
-MixGate ships a complete **OpenAPI 3.1** specification (`GET /api/v1/openapi.json`) and an interactive in-panel explorer under **API Docs** (`/api-docs`) covering both:
+MixGate serves an OpenAPI 3.1 specification at `GET /api/v1/openapi.json` and includes an interactive explorer in the web panel under **API Docs** (`/api-docs`).
 
-1. **Panel Administration API (`/api/*`)** — Used by the web panel and admin scripts under the secret base path. Authenticates with `mg_session` HttpOnly cookie + `X-CSRF-Token` header on mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`).
-2. **Public Bot API v1 (`/api/v1/*`)** — Designed for Telegram sales bots, WHMCS/billing integrations, and external automation. Authenticates with `X-API-Key: mgapi_...` or `Authorization: Bearer mgapi_...`.
+There are two API surfaces:
 
----
+1. **Panel API (`/api/*`):** Mounted under the admin's secret base path. Uses the `mg_session` `HttpOnly` cookie, plus an `X-CSRF-Token` header matching the `mg_csrf` cookie on `POST`, `PUT`, `PATCH`, and `DELETE` requests.
+2. **Public Bot API v1 (`/api/v1/*`):** Mounted at the root path for sales bots, billing panels, and automation scripts. Authenticates with `X-API-Key: mgapi_...` or `Authorization: Bearer mgapi_...`.
 
-## Public Bot API v1 Authentication & Scopes
+## Bot API v1 Keys, Scopes & Limits
 
-Create scoped API keys in **Settings -> Bot API Keys**. Each key carries:
-- **Key Prefix (`mgapi_...`)** — Shown once at creation and stored hashed in the database.
-- **Scopes** — Fine-grained permissions (`info:read`, `nodes:read`, `inbounds:read`, `clients:read`, `clients:write`, `tunnels:read`, `tunnels:write`, `admins:read`).
-- **Rate Limit (`rate_limit_rpm`)** — Per-key token bucket limit (returns `429 Too Many Requests` when exceeded).
-- **Reseller Quota Inheritance** — Keys issued by a reseller admin automatically enforce that reseller's allowed nodes, allowed inbounds, max users, traffic pool, and expiry limits.
+Create keys in **Settings -> Bot API Keys**. The plaintext key (`mgapi_...`) is displayed once at creation and stored hashed in the database.
 
-### Core Bot API v1 Endpoints
+- **Scopes:** `info:read`, `nodes:read`, `inbounds:read`, `clients:read`, `clients:write`, `tunnels:read`, `tunnels:write`, `admins:read`.
+- **Rate limiting:** Configured per key via `rate_limit_rpm`. Exceeding the limit returns HTTP `429`.
+- **Reseller isolation:** Keys created by a reseller admin inherit that admin's allowed nodes, allowed inbounds, max user count, traffic pool, and expiry caps.
 
-| Method | Path | Scope | Purpose |
+### Common Bot API v1 Endpoints
+
+| Method | Path | Scope | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/info` | `info:read` | Cluster summary, active users, version |
-| `GET` | `/api/v1/nodes` | `nodes:read` | List VPN nodes & Iran relays |
-| `GET` | `/api/v1/inbounds` | `inbounds:read` | List available inbounds |
-| `GET` | `/api/v1/clients` | `clients:read` | List/filter clients |
-| `POST` | `/api/v1/clients` | `clients:write` | Provision a new multi-inbound client |
-| `GET` | `/api/v1/clients/{id}` | `clients:read` | Fetch client details & traffic usage |
-| `PATCH` | `/api/v1/clients/{id}` | `clients:write` | Update quota, expiry, status, or inbounds |
+| `GET` | `/api/v1/info` | `info:read` | Cluster summary, active user count, panel version |
+| `GET` | `/api/v1/nodes` | `nodes:read` | List VPN nodes and relay servers |
+| `GET` | `/api/v1/inbounds` | `inbounds:read` | List inbounds visible to the key owner |
+| `GET` | `/api/v1/clients` | `clients:read` | List or search clients |
+| `POST` | `/api/v1/clients` | `clients:write` | Create a client |
+| `GET` | `/api/v1/clients/{id}` | `clients:read` | Fetch client details and traffic usage |
+| `PATCH` | `/api/v1/clients/{id}` | `clients:write` | Update limits, expiry, enabled state, or attached inbounds |
 | `DELETE` | `/api/v1/clients/{id}` | `clients:write` | Delete a client |
-| `GET` | `/api/v1/clients/{id}/export` | `clients:read` | Live-derived configs & subscription URL |
-| `POST` | `/api/v1/clients/{id}/reset-traffic` | `clients:write` | Reset client traffic counters to zero |
-| `GET` | `/api/v1/tunnels` | `tunnels:read` | List multi-engine tunnels & live health |
+| `GET` | `/api/v1/clients/{id}/export` | `clients:read` | Get live client configs and subscription URL |
+| `POST` | `/api/v1/clients/{id}/reset-traffic` | `clients:write` | Reset client upload/download counters to zero |
+| `GET` | `/api/v1/tunnels` | `tunnels:read` | List tunnels and live status |
 
-### Quick Example (cURL)
+### Example: Create a Client
 
 ```bash
 curl -X POST "https://panel.example.com/api/v1/clients" \
@@ -47,17 +47,18 @@ curl -X POST "https://panel.example.com/api/v1/clients" \
   }'
 ```
 
----
+## Webhooks
 
-## HMAC-SHA256 Signed Webhooks
+Configure outgoing webhooks in **Settings -> Webhooks** to receive HTTP `POST` notifications for client lifecycle events, node online/offline transitions, tunnel status changes, and security bans.
 
-Configure outgoing webhooks in **Settings -> Webhooks** to receive real-time push notifications for events such as client creation/expiry/depletion, node online/offline, tunnel status changes, and security bans.
+Each request includes two headers:
 
-Every webhook delivery includes:
-- `X-MixGate-Event`: Event identifier (e.g. `client.depleted`, `tunnel.down`, `node.offline`).
-- `X-MixGate-Signature`: `sha256=<hex_hmac>` computed over the **exact raw request body** using your webhook signing secret (`whsec_...`).
+- `X-MixGate-Event`: Event name (for example `client.depleted`, `tunnel.down`, `node.offline`).
+- `X-MixGate-Signature`: `sha256=<hex>`, computed as HMAC-SHA256 over the raw request body using the webhook's signing secret (`whsec_...`).
 
-### Verification Example — Python (FastAPI)
+Always verify the signature against the raw body bytes using a constant-time comparison before parsing JSON.
+
+### Python (FastAPI)
 
 ```python
 import hashlib
@@ -85,7 +86,7 @@ async def mixgate_webhook(
     return {"received": x_mixgate_event, "timestamp": payload.get("timestamp")}
 ```
 
-### Verification Example — Node.js (Express)
+### Node.js (Express)
 
 ```javascript
 import crypto from "node:crypto";
@@ -111,7 +112,7 @@ app.post("/mixgate/webhook", express.raw({ type: "application/json" }), (req, re
 });
 ```
 
-### Verification Example — Go
+### Go
 
 ```go
 package main
