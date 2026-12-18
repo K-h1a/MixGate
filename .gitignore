@@ -10,9 +10,9 @@
 *.crt
 data/
 
-mixgate-master
-node_mix
-mixel
+mixgate-master/
+node_mix/
+mixel/
 *.exe
 bin/
 dist/
