@@ -24,6 +24,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
 import {
@@ -806,11 +807,10 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
   };
 
   const handleCopy = async (key: string, val: string) => {
-    try {
-      await navigator.clipboard.writeText(val);
+    const ok = await copyToClipboard(val);
+    if (ok) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(''), 2000);
-    } catch {
     }
   };
 

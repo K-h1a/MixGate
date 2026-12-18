@@ -40,7 +40,9 @@ import type {
   TOTPSetupResponse,
   TunnelItem,
   TunnelMode,
+  TunnelPreset,
   TunnelProtocol,
+  TunnelTestResponse,
   UnifiedRemoteClient,
   UnifiedRemoteInbound,
   WARPMode,
@@ -526,14 +528,23 @@ export const api = {
     foreign_node_id: number;
     inbound_id?: number | null;
     mode: TunnelMode;
-    protocol: TunnelProtocol;
+    protocol?: TunnelProtocol;
+    carry_tcp?: boolean;
+    carry_udp?: boolean;
+    preset?: TunnelPreset;
     listen_port: number;
+    target_host?: string;
     target_port: number;
     transport_port?: number;
-    mtu: number;
-    keepalive_sec: number;
+    mtu?: number;
+    keepalive_sec?: number;
+    heartbeat_sec?: number;
     mux_conns?: number;
+    connection_pool?: number;
+    channel_size?: number;
+    nodelay?: boolean;
     obfs_tls?: boolean;
+    ws_path?: string;
     enabled?: boolean;
     auto_create_host?: boolean;
   }) =>
@@ -551,13 +562,22 @@ export const api = {
       inbound_id?: number | null;
       mode?: TunnelMode;
       protocol?: TunnelProtocol;
+      carry_tcp?: boolean;
+      carry_udp?: boolean;
+      preset?: TunnelPreset;
       listen_port?: number;
+      target_host?: string;
       target_port?: number;
       transport_port?: number;
       mtu?: number;
       keepalive_sec?: number;
+      heartbeat_sec?: number;
       mux_conns?: number;
+      connection_pool?: number;
+      channel_size?: number;
+      nodelay?: boolean;
       obfs_tls?: boolean;
+      ws_path?: string;
       enabled?: boolean;
       auto_create_host?: boolean;
     },
@@ -569,6 +589,9 @@ export const api = {
 
   toggleTunnel: (id: number) =>
     request<{ enabled: boolean }>(`/api/tunnels/${id}/toggle`, { method: 'POST' }),
+
+  testTunnel: (id: number) =>
+    request<TunnelTestResponse>(`/api/tunnels/${id}/test`, { method: 'POST' }),
 
   deleteTunnel: (id: number) =>
     request<{ status: string }>(`/api/tunnels/${id}`, { method: 'DELETE' }),

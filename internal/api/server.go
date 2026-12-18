@@ -261,6 +261,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /api/tunnels/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateTunnel))
 	mux.Handle("PUT /api/tunnels/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateTunnel))
 	mux.Handle("POST /api/tunnels/{id}/toggle", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleToggleTunnel))
+	mux.Handle("POST /api/tunnels/{id}/test", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanViewStats }, s.handleTestTunnel))
 	mux.Handle("DELETE /api/tunnels/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleDeleteTunnel))
 
 	mux.Handle("POST /api/autoconfig/analyze", withPerm(func(p models.AdminPermissions) bool { return p.CanManageInbounds }, s.handleAutoConfigAnalyze))

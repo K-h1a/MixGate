@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -14,6 +15,7 @@ import (
 	"mixgate/internal/database"
 	"mixgate/internal/middleware"
 	"mixgate/internal/models"
+	"mixgate/internal/tunnelengine"
 )
 
 type tunnelPayload struct {
@@ -23,13 +25,22 @@ type tunnelPayload struct {
 	InboundID      *flexInt64 `json:"inbound_id"`
 	Mode           string     `json:"mode"`
 	Protocol       string     `json:"protocol"`
+	CarryTCP       *bool      `json:"carry_tcp"`
+	CarryUDP       *bool      `json:"carry_udp"`
+	Preset         string     `json:"preset"`
 	ListenPort     int        `json:"listen_port"`
+	TargetHost     string     `json:"target_host"`
 	TargetPort     int        `json:"target_port"`
 	TransportPort  int        `json:"transport_port"`
 	MTU            int        `json:"mtu"`
 	KeepaliveSec   int        `json:"keepalive_sec"`
+	HeartbeatSec   int        `json:"heartbeat_sec"`
 	MuxConns       int        `json:"mux_conns"`
+	ConnectionPool int        `json:"connection_pool"`
+	ChannelSize    int        `json:"channel_size"`
+	NoDelay        *bool      `json:"nodelay"`
 	ObfsTLS        *bool      `json:"obfs_tls"`
+	WSPath         string     `json:"ws_path"`
 	Enabled        *bool      `json:"enabled"`
 	AutoCreateHost bool       `json:"auto_create_host"`
 }
@@ -52,7 +63,27 @@ func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load tunnels")
 		return
 	}
+	for i := range tunnels {
+		normalizeLoadedTunnelConfig(&tunnels[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"tunnels": tunnels})
+}
+
+func normalizeLoadedTunnelConfig(t *models.Tunnel) {
+	if !t.Config.CarryTCP && !t.Config.CarryUDP {
+		switch t.Protocol {
+		case "udp":
+			t.Config.CarryUDP = true
+		case "both":
+			t.Config.CarryTCP = true
+			t.Config.CarryUDP = true
+		default:
+			t.Config.CarryTCP = true
+		}
+	}
+	if t.Config.Preset == "" {
+		t.Config.Preset = "balanced"
+	}
 }
 
 func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
@@ -105,6 +136,7 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.pushTunnelSync(r.Context(), saved.IranNodeID, saved.ForeignNodeID)
+	normalizeLoadedTunnelConfig(saved)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"tunnel":    saved,
 		"auto_host": createdHost,
@@ -186,6 +218,7 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.pushTunnelSync(r.Context(), existing.IranNodeID, existing.ForeignNodeID, saved.IranNodeID, saved.ForeignNodeID)
+	normalizeLoadedTunnelConfig(saved)
 	writeJSON(w, http.StatusOK, map[string]any{"tunnel": saved})
 }
 
@@ -221,6 +254,74 @@ func (s *Server) handleToggleTunnel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": nextEnabled})
 }
 
+func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid tunnel id")
+		return
+	}
+	tun, err := s.store.GetTunnelByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "tunnel not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
+		return
+	}
+
+	if s.hub == nil || !s.hub.IsNodeConnected(tun.IranNodeID) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"reachable":        false,
+			"target_port_open": false,
+			"latency_ms":       0,
+			"jitter_ms":        0,
+			"packet_loss":      100,
+			"error":            "Iran relay (mixel) is offline",
+			"detail":           "Iran relay (mixel) is currently offline and cannot probe this tunnel.",
+			"tunnel":           tun,
+		})
+		return
+	}
+
+	res, testErr := s.hub.TestTunnelOnNode(r.Context(), tun.IranNodeID, tun.ID, 5000)
+	if testErr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"reachable":        false,
+			"target_port_open": false,
+			"latency_ms":       0,
+			"jitter_ms":        0,
+			"packet_loss":      100,
+			"error":            testErr.Error(),
+			"detail":           testErr.Error(),
+			"tunnel":           tun,
+		})
+		return
+	}
+
+	status := tunnelengine.ClassifyHealth(res.PacketLoss, res.Reachable)
+	errText := res.Error
+	if res.Reachable && !res.TargetPortOpen && errText == "" {
+		errText = fmt.Sprintf("target port %d is not open on Kharej", tun.TargetPort)
+	}
+	_ = s.store.UpdateTunnelTelemetry(r.Context(), tun.ID, status, res.LatencyMs, res.PacketLoss, tun.RxBytes, tun.TxBytes, errText)
+	updated, _ := s.store.GetTunnelByID(r.Context(), tun.ID)
+	if updated != nil {
+		normalizeLoadedTunnelConfig(updated)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reachable":        res.Reachable,
+		"target_port_open": res.TargetPortOpen,
+		"latency_ms":       res.LatencyMs,
+		"jitter_ms":        res.JitterMs,
+		"packet_loss":      res.PacketLoss,
+		"error":            errText,
+		"detail":           res.Detail,
+		"tunnel":           updated,
+	})
+}
+
 func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -247,6 +348,78 @@ func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
 
 	s.pushTunnelSync(r.Context(), existing.IranNodeID, existing.ForeignNodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+func normalizeTunnelMode(raw string) string {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "tcp":
+		return "tcp"
+	case "tcpmux", "tcp_mux", "faketcp":
+		return "tcpmux"
+	case "ws":
+		return "ws"
+	case "wss":
+		return "wss"
+	case "wsmux":
+		return "wsmux"
+	case "wssmux":
+		return "wssmux"
+	case "stealth":
+		return "stealth"
+	case "udp_kcp", "kcp", "udp_reverse":
+		return "udp_kcp"
+	case "direct", "udp_direct":
+		return "direct"
+	default:
+		return ""
+	}
+}
+
+func isUDPInboundProto(proto string) bool {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "wireguard", "amneziawg", "hysteria2":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeTunnelPreset(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "turbo", "aggressive", "throughput", "balanced":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "balanced"
+	}
+}
+
+func defaultsForTunnelPreset(preset string) (poolSize, chanSize, muxConns int, noDelay bool, heartbeatSec int) {
+	switch normalizeTunnelPreset(preset) {
+	case "turbo":
+		return 8, 512, 4, true, 10
+	case "aggressive":
+		return 16, 1024, 6, true, 8
+	case "throughput":
+		return 8, 1024, 4, false, 25
+	default:
+		return 4, 256, 2, true, 20
+	}
+}
+
+func resolveInboundTargetHost(settingsJSON string) string {
+	if strings.TrimSpace(settingsJSON) == "" {
+		return "127.0.0.1"
+	}
+	var obj struct {
+		ListenIP string `json:"listen_ip"`
+	}
+	if err := json.Unmarshal([]byte(settingsJSON), &obj); err == nil {
+		ip := strings.TrimSpace(obj.ListenIP)
+		if ip != "" && ip != "0.0.0.0" && ip != "::" {
+			return ip
+		}
+	}
+	return "127.0.0.1"
 }
 
 func (s *Server) validateAndBuildTunnel(
@@ -293,31 +466,12 @@ func (s *Server) validateAndBuildTunnel(
 		return nil, nil, nil, http.StatusBadRequest, "foreign_node_id must be a node_mix VPN node server"
 	}
 
-	mode := strings.TrimSpace(strings.ToLower(req.Mode))
+	mode := normalizeTunnelMode(req.Mode)
 	if mode == "" && existing != nil {
-		mode = existing.Mode
+		mode = normalizeTunnelMode(existing.Mode)
 	}
-	switch mode {
-	case "udp_direct", "udp_reverse", "tcp_mux", "faketcp":
-	default:
-		return nil, nil, nil, http.StatusBadRequest, "mode must be udp_direct, udp_reverse, tcp_mux, or faketcp"
-	}
-
-	protocol := strings.TrimSpace(strings.ToLower(req.Protocol))
-	if protocol == "" {
-		if existing != nil {
-			protocol = existing.Protocol
-		} else {
-			protocol = "udp"
-		}
-	}
-	switch protocol {
-	case "udp", "tcp", "both":
-	default:
-		return nil, nil, nil, http.StatusBadRequest, "protocol must be udp, tcp, or both"
-	}
-	if mode != "udp_direct" && protocol != "udp" {
-		return nil, nil, nil, http.StatusBadRequest, fmt.Sprintf("mode %q only supports udp protocol; use udp_direct for tcp or dual-stack forwarding", mode)
+	if mode == "" {
+		return nil, nil, nil, http.StatusBadRequest, "mode must be tcp, tcpmux, ws, wss, wsmux, wssmux, stealth, udp_kcp, or direct"
 	}
 
 	var inboundID *int64
@@ -339,6 +493,49 @@ func (s *Server) validateAndBuildTunnel(
 			return nil, nil, nil, http.StatusBadRequest, "linked inbound must belong to the selected foreign node"
 		}
 		linkedInbound = inb
+	}
+
+	carryTCP := true
+	carryUDP := false
+	if existing != nil {
+		normalizeLoadedTunnelConfig(existing)
+		carryTCP = existing.Config.CarryTCP
+		carryUDP = existing.Config.CarryUDP
+	} else if linkedInbound != nil {
+		carryUDP = isUDPInboundProto(linkedInbound.Protocol)
+	}
+
+	rawProto := strings.TrimSpace(strings.ToLower(req.Protocol))
+	if rawProto != "" {
+		switch rawProto {
+		case "tcp":
+			carryTCP = true
+			carryUDP = false
+		case "udp":
+			carryTCP = false
+			carryUDP = true
+		case "both":
+			carryTCP = true
+			carryUDP = true
+		default:
+			return nil, nil, nil, http.StatusBadRequest, "protocol must be tcp, udp, or both"
+		}
+	}
+	if req.CarryTCP != nil {
+		carryTCP = *req.CarryTCP
+	}
+	if req.CarryUDP != nil {
+		carryUDP = *req.CarryUDP
+	}
+	if !carryTCP && !carryUDP {
+		carryTCP = true
+	}
+
+	protocol := "tcp"
+	if carryTCP && carryUDP {
+		protocol = "both"
+	} else if carryUDP {
+		protocol = "udp"
 	}
 
 	listenPort := req.ListenPort
@@ -392,9 +589,12 @@ func (s *Server) validateAndBuildTunnel(
 	if conflict, cErr := s.store.HasTunnelPortConflict(ctx, iranNodeID, transportPort, excludeID); cErr == nil && conflict {
 		return nil, nil, nil, http.StatusConflict, fmt.Sprintf("transport_port %d is already in use on Iran relay server", transportPort)
 	}
-	if conflict, cErr := s.store.HasTunnelPortConflict(ctx, foreignNodeID, transportPort, excludeID); cErr == nil && conflict {
-		return nil, nil, nil, http.StatusConflict, fmt.Sprintf("transport_port %d is already in use on Foreign node server", transportPort)
+
+	preset := normalizeTunnelPreset(req.Preset)
+	if strings.TrimSpace(req.Preset) == "" && existing != nil && existing.Config.Preset != "" {
+		preset = normalizeTunnelPreset(existing.Config.Preset)
 	}
+	defPool, defChan, defMux, defNoDelay, defHB := defaultsForTunnelPreset(preset)
 
 	mtu := req.MTU
 	if mtu <= 0 {
@@ -420,23 +620,79 @@ func (s *Server) validateAndBuildTunnel(
 		return nil, nil, nil, http.StatusBadRequest, "keepalive_sec must be between 5 and 300"
 	}
 
+	heartbeatSec := req.HeartbeatSec
+	if heartbeatSec <= 0 {
+		if existing != nil && existing.Config.HeartbeatSec > 0 {
+			heartbeatSec = existing.Config.HeartbeatSec
+		} else {
+			heartbeatSec = defHB
+		}
+	}
+
 	muxConns := req.MuxConns
 	if muxConns <= 0 {
 		if existing != nil && existing.Config.MuxConns > 0 {
 			muxConns = existing.Config.MuxConns
 		} else {
-			muxConns = 4
+			muxConns = defMux
 		}
 	}
 	if muxConns > 16 {
 		muxConns = 16
 	}
 
-	obfsTLS := false
+	connPool := req.ConnectionPool
+	if connPool <= 0 {
+		if existing != nil && existing.Config.ConnectionPool > 0 {
+			connPool = existing.Config.ConnectionPool
+		} else {
+			connPool = defPool
+		}
+	}
+	if connPool > 64 {
+		connPool = 64
+	}
+
+	chanSize := req.ChannelSize
+	if chanSize <= 0 {
+		if existing != nil && existing.Config.ChannelSize > 0 {
+			chanSize = existing.Config.ChannelSize
+		} else {
+			chanSize = defChan
+		}
+	}
+	if chanSize > 4096 {
+		chanSize = 4096
+	}
+
+	noDelay := defNoDelay
+	if req.NoDelay != nil {
+		noDelay = *req.NoDelay
+	} else if existing != nil && existing.Config.Preset != "" {
+		noDelay = existing.Config.NoDelay
+	}
+
+	obfsTLS := mode == "wss" || mode == "wssmux" || mode == "stealth"
 	if req.ObfsTLS != nil {
 		obfsTLS = *req.ObfsTLS
 	} else if existing != nil {
 		obfsTLS = existing.Config.ObfsTLS
+	}
+
+	wsPath := strings.TrimSpace(req.WSPath)
+	if wsPath == "" && existing != nil {
+		wsPath = existing.Config.WSPath
+	}
+
+	targetHost := strings.TrimSpace(req.TargetHost)
+	if targetHost == "" {
+		if linkedInbound != nil {
+			targetHost = resolveInboundTargetHost(linkedInbound.SettingsJSON)
+		} else if existing != nil && existing.Config.TargetHost != "" {
+			targetHost = existing.Config.TargetHost
+		} else {
+			targetHost = "127.0.0.1"
+		}
 	}
 
 	enabled := true
@@ -459,8 +715,17 @@ func (s *Server) validateAndBuildTunnel(
 		MTU:           mtu,
 		KeepaliveSec:  keepalive,
 		Config: models.TunnelConfig{
-			MuxConns: muxConns,
-			ObfsTLS:  obfsTLS,
+			MuxConns:       muxConns,
+			ObfsTLS:        obfsTLS,
+			CarryTCP:       carryTCP,
+			CarryUDP:       carryUDP,
+			Preset:         preset,
+			ConnectionPool: connPool,
+			ChannelSize:    chanSize,
+			NoDelay:        noDelay,
+			HeartbeatSec:   heartbeatSec,
+			WSPath:         wsPath,
+			TargetHost:     targetHost,
 		},
 		Enabled: enabled,
 		Status:  "pending",
@@ -469,10 +734,10 @@ func (s *Server) validateAndBuildTunnel(
 }
 
 func defaultMTUForTunnelMode(mode string) int {
-	switch mode {
-	case "udp_direct":
+	switch normalizeTunnelMode(mode) {
+	case "direct":
 		return 1420
-	case "udp_reverse":
+	case "udp_kcp":
 		return 1340
 	default:
 		return 1280

@@ -67,26 +67,39 @@ type Admin struct {
 	CreatedAt         time.Time        `json:"created_at"`
 }
 
+type NodeEngineStatus struct {
+	XrayRunning    bool   `json:"xray_running"`
+	XrayError      string `json:"xray_error,omitempty"`
+	XrayInbounds   int    `json:"xray_inbounds"`
+	WGRunning      bool   `json:"wg_running"`
+	WGInterfaces   int    `json:"wg_interfaces"`
+	WGPeers        int    `json:"wg_peers"`
+	WGError        string `json:"wg_error,omitempty"`
+	ActiveInbounds int    `json:"active_inbounds"`
+	UptimeSec      int64  `json:"uptime_sec"`
+}
+
 type Node struct {
-	ID              int64      `json:"id"`
-	NodeUUID        string     `json:"node_uuid"`
-	Name            string     `json:"name"`
-	Host            string     `json:"host"`
-	NodeRole        string     `json:"node_role"`
-	AgentVersion    string     `json:"agent_version"`
-	CertFingerprint string     `json:"cert_fingerprint"`
-	Status          string     `json:"status"`
-	CPUUsage        float64    `json:"cpu_usage"`
-	RAMUsage        float64    `json:"ram_usage"`
-	DiskUsage       float64    `json:"disk_usage"`
-	NetRxRate       int64      `json:"net_rx_rate"`
-	NetTxRate       int64      `json:"net_tx_rate"`
-	ActiveClients   int        `json:"active_clients"`
-	ActiveTunnels   int        `json:"active_tunnels"`
-	LastError       string     `json:"last_error"`
-	ErrorLogs       []string   `json:"error_logs"`
-	LastSeen        *time.Time `json:"last_seen"`
-	CreatedAt       time.Time  `json:"created_at"`
+	ID              int64            `json:"id"`
+	NodeUUID        string           `json:"node_uuid"`
+	Name            string           `json:"name"`
+	Host            string           `json:"host"`
+	NodeRole        string           `json:"node_role"`
+	AgentVersion    string           `json:"agent_version"`
+	CertFingerprint string           `json:"cert_fingerprint"`
+	Status          string           `json:"status"`
+	CPUUsage        float64          `json:"cpu_usage"`
+	RAMUsage        float64          `json:"ram_usage"`
+	DiskUsage       float64          `json:"disk_usage"`
+	NetRxRate       int64            `json:"net_rx_rate"`
+	NetTxRate       int64            `json:"net_tx_rate"`
+	ActiveClients   int              `json:"active_clients"`
+	ActiveTunnels   int              `json:"active_tunnels"`
+	EngineStatus    NodeEngineStatus `json:"engine_status"`
+	LastError       string           `json:"last_error"`
+	ErrorLogs       []string         `json:"error_logs"`
+	LastSeen        *time.Time       `json:"last_seen"`
+	CreatedAt       time.Time        `json:"created_at"`
 }
 
 type EnrollmentToken struct {
@@ -164,9 +177,18 @@ type RemoteClientBinding struct {
 }
 
 type TunnelConfig struct {
-	MuxConns   int    `json:"mux_conns"`
-	ObfsTLS    bool   `json:"obfs_tls"`
-	AutoHostID string `json:"auto_host_id,omitempty"`
+	MuxConns       int    `json:"mux_conns"`
+	ObfsTLS        bool   `json:"obfs_tls"`
+	AutoHostID     string `json:"auto_host_id,omitempty"`
+	CarryTCP       bool   `json:"carry_tcp"`
+	CarryUDP       bool   `json:"carry_udp"`
+	Preset         string `json:"preset,omitempty"`
+	ConnectionPool int    `json:"connection_pool,omitempty"`
+	ChannelSize    int    `json:"channel_size,omitempty"`
+	NoDelay        bool   `json:"nodelay"`
+	HeartbeatSec   int    `json:"heartbeat_sec,omitempty"`
+	WSPath         string `json:"ws_path,omitempty"`
+	TargetHost     string `json:"target_host,omitempty"`
 }
 
 type Tunnel struct {

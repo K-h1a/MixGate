@@ -136,9 +136,13 @@ func TestConflictAutoClearing(t *testing.T) {
 		t.Fatalf("invalid json: %v", err)
 	}
 	inb := doc["inbounds"].([]any)[1].(map[string]any)
-	rawSt := inb["streamSettings"].(map[string]any)["rawSettings"].(map[string]any)
+	streamSt := inb["streamSettings"].(map[string]any)
+	if streamSt["network"] != "tcp" {
+		t.Fatalf("expected BuildConfig network=tcp for raw transport, got %v", streamSt["network"])
+	}
+	rawSt := streamSt["tcpSettings"].(map[string]any)
 	hdr := rawSt["header"].(map[string]any)
 	if hdr["type"] != "none" {
-		t.Fatalf("expected BuildConfig raw header.type=none under reality, got %v", hdr["type"])
+		t.Fatalf("expected BuildConfig tcp header.type=none under reality, got %v", hdr["type"])
 	}
 }

@@ -50,10 +50,11 @@ type Hub struct {
 	mu    sync.RWMutex
 	conns map[int64]*agentConn
 
-	probeMu         sync.Mutex
-	probeWaiters    map[string]chan ProbeRealityResponsePayload
-	outboundWaiters map[string]chan TestOutboundResponsePayload
-	networkWaiters  map[string]chan ProbeNetworkResponsePayload
+	probeMu           sync.Mutex
+	probeWaiters      map[string]chan ProbeRealityResponsePayload
+	outboundWaiters   map[string]chan TestOutboundResponsePayload
+	networkWaiters    map[string]chan ProbeNetworkResponsePayload
+	tunnelTestWaiters map[string]chan TestTunnelResponsePayload
 
 	srv            *http.Server
 	staleTimeout   time.Duration
@@ -70,10 +71,11 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 			WriteBufferSize: 64 * 1024,
 			CheckOrigin:     func(r *http.Request) bool { return true },
 		},
-		conns:           make(map[int64]*agentConn),
-		probeWaiters:    make(map[string]chan ProbeRealityResponsePayload),
-		outboundWaiters: make(map[string]chan TestOutboundResponsePayload),
-		networkWaiters:  make(map[string]chan ProbeNetworkResponsePayload),
+		conns:             make(map[int64]*agentConn),
+		probeWaiters:      make(map[string]chan ProbeRealityResponsePayload),
+		outboundWaiters:   make(map[string]chan TestOutboundResponsePayload),
+		networkWaiters:    make(map[string]chan ProbeNetworkResponsePayload),
+		tunnelTestWaiters: make(map[string]chan TestTunnelResponsePayload),
 		staleTimeout:   30 * time.Second,
 		monitorStopCh:  make(chan struct{}),
 		monitorStopped: make(chan struct{}),
@@ -331,6 +333,60 @@ func (h *Hub) ProbeNetworkOnNode(ctx context.Context, nodeID int64, req netprobe
 	}
 }
 
+func (h *Hub) TestTunnelOnNode(ctx context.Context, nodeID, tunnelID int64, timeoutMs int) (TestTunnelResponsePayload, error) {
+	h.mu.RLock()
+	c, ok := h.conns[nodeID]
+	h.mu.RUnlock()
+	if !ok || c == nil {
+		return TestTunnelResponsePayload{}, errors.New("iran relay node is not connected")
+	}
+
+	reqID := uuid.NewString()
+	ch := make(chan TestTunnelResponsePayload, 1)
+	h.probeMu.Lock()
+	h.tunnelTestWaiters[reqID] = ch
+	h.probeMu.Unlock()
+	defer func() {
+		h.probeMu.Lock()
+		delete(h.tunnelTestWaiters, reqID)
+		h.probeMu.Unlock()
+	}()
+
+	raw, err := json.Marshal(TestTunnelRequestPayload{
+		RequestID: reqID,
+		TunnelID:  tunnelID,
+		TimeoutMs: timeoutMs,
+	})
+	if err != nil {
+		return TestTunnelResponsePayload{}, err
+	}
+	if err := c.send(Envelope{
+		Type:    TypeTestTunnel,
+		Payload: raw,
+	}); err != nil {
+		return TestTunnelResponsePayload{}, err
+	}
+
+	waitTimeout := 8 * time.Second
+	if timeoutMs > 0 {
+		cand := time.Duration(timeoutMs)*time.Millisecond + 3*time.Second
+		if cand > waitTimeout {
+			waitTimeout = cand
+		}
+	}
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
+
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-ctx.Done():
+		return TestTunnelResponsePayload{}, ctx.Err()
+	case <-timer.C:
+		return TestTunnelResponsePayload{}, errors.New("tunnel link test timed out")
+	}
+}
+
 func (h *Hub) PushSyncTunnels(ctx context.Context, nodeID int64) error {
 	h.mu.RLock()
 	c, ok := h.conns[nodeID]
@@ -374,22 +430,44 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 		if muxConns <= 0 {
 			muxConns = 4
 		}
+		carryTCP := t.Config.CarryTCP
+		carryUDP := t.Config.CarryUDP
+		if !carryTCP && !carryUDP {
+			switch t.Protocol {
+			case "udp":
+				carryUDP = true
+			case "both":
+				carryTCP = true
+				carryUDP = true
+			default:
+				carryTCP = true
+			}
+		}
 		items = append(items, SyncTunnelItem{
-			TunnelID:      t.ID,
-			Name:          t.Name,
-			Role:          role,
-			Mode:          t.Mode,
-			Protocol:      t.Protocol,
-			ListenPort:    t.ListenPort,
-			TargetPort:    t.TargetPort,
-			TransportPort: t.TransportPort,
-			PeerHost:      peerHost,
-			MTU:           t.MTU,
-			KeepaliveSec:  t.KeepaliveSec,
-			PSK:           t.PSK,
-			MuxConns:      muxConns,
-			ObfsTLS:       t.Config.ObfsTLS,
-			Enabled:       t.Enabled,
+			TunnelID:       t.ID,
+			Name:           t.Name,
+			Role:           role,
+			Mode:           t.Mode,
+			Protocol:       t.Protocol,
+			CarryTCP:       carryTCP,
+			CarryUDP:       carryUDP,
+			Preset:         t.Config.Preset,
+			ListenPort:     t.ListenPort,
+			TargetHost:     t.Config.TargetHost,
+			TargetPort:     t.TargetPort,
+			TransportPort:  t.TransportPort,
+			PeerHost:       peerHost,
+			MTU:            t.MTU,
+			KeepaliveSec:   t.KeepaliveSec,
+			HeartbeatSec:   t.Config.HeartbeatSec,
+			PSK:            t.PSK,
+			MuxConns:       muxConns,
+			ConnectionPool: t.Config.ConnectionPool,
+			ChannelSize:    t.Config.ChannelSize,
+			NoDelay:        t.Config.NoDelay,
+			ObfsTLS:        t.Config.ObfsTLS,
+			WSPath:         t.Config.WSPath,
+			Enabled:        t.Enabled,
 		})
 	}
 	return &SyncTunnelsPayload{
@@ -682,6 +760,19 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 					h.applyTunnelTelemetry(context.Background(), item)
 				}
 			}
+		case TypeTestTunnelResult:
+			var resp TestTunnelResponsePayload
+			if err := json.Unmarshal(env.Payload, &resp); err == nil && resp.RequestID != "" {
+				h.probeMu.Lock()
+				waiter, exists := h.tunnelTestWaiters[resp.RequestID]
+				h.probeMu.Unlock()
+				if exists {
+					select {
+					case waiter <- resp:
+					default:
+					}
+				}
+			}
 		}
 	}
 }
@@ -713,7 +804,7 @@ func (h *Hub) applyTunnelTelemetry(ctx context.Context, item TunnelTelemetryItem
 }
 
 func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPayload) {
-	_ = h.store.UpdateNodeTelemetry(
+	_ = h.store.UpdateNodeTelemetryFull(
 		ctx,
 		nodeID,
 		hb.AgentVersion,
@@ -723,6 +814,7 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 		hb.NetRxRate,
 		hb.NetTxRate,
 		hb.ActiveConnections,
+		hb.EngineStatus,
 		hb.Errors,
 	)
 

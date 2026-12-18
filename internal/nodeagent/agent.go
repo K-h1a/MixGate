@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/models"
 	"mixgate/internal/netprobe"
 	"mixgate/internal/nodeagent/classicvpn"
 	"mixgate/internal/nodeagent/mtproto"
@@ -164,8 +165,9 @@ type Agent struct {
 	classicMgr *classicvpn.Manager
 	tunnelMgr  *tunnelengine.Manager
 	telemetry  *telemetry.Collector
-	errMu      sync.Mutex
-	recentErrs []string
+	errMu          sync.Mutex
+	recentErrs     []string
+	activeInbounds int
 }
 
 func NewAgent(dataDir string) (*Agent, error) {
@@ -210,6 +212,11 @@ func NewAgent(dataDir string) (*Agent, error) {
 }
 
 func (a *Agent) Run(ctx context.Context) error {
+	go func() {
+		if _, err := xray.EnsureBinary(ctx, "xray"); err != nil {
+			log.Printf("node_mix startup xray check warning: %v", err)
+		}
+	}()
 	a.loadAndApplyPersistedState()
 	if err := a.tunnelMgr.LoadPersistedState(); err != nil {
 		log.Printf("graceful degradation local tunnel state warning: %v", err)
@@ -252,6 +259,16 @@ func (a *Agent) ApplySyncState(state agenthub.SyncStatePayload) error {
 			_ = os.Rename(tmpPath, statePath)
 		}
 	}
+
+	enabledInbounds := 0
+	for _, inb := range state.Inbounds {
+		if inb.Enabled {
+			enabledInbounds++
+		}
+	}
+	a.errMu.Lock()
+	a.activeInbounds = enabledInbounds
+	a.errMu.Unlock()
 
 	var errs []string
 	if err := a.wgMgr.Reconcile(state.Inbounds); err != nil {
@@ -468,6 +485,12 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		}
 	}
 
+	xraySt := a.xrayMgr.Status()
+	wgSt := a.wgMgr.Status()
+	a.errMu.Lock()
+	activeInbounds := a.activeInbounds
+	a.errMu.Unlock()
+
 	hb := agenthub.HeartbeatPayload{
 		AgentVersion:      AgentVersion,
 		CPUUsage:          snap.CPUUsage,
@@ -476,9 +499,20 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		NetRxRate:         snap.NetRxRate,
 		NetTxRate:         snap.NetTxRate,
 		ActiveConnections: activeConns,
-		PeerStats:         allStats,
-		FlappingEvents:    flaps,
-		Errors:            a.drainErrors(),
+		EngineStatus: models.NodeEngineStatus{
+			XrayRunning:    xraySt.Running,
+			XrayError:      xraySt.LastError,
+			XrayInbounds:   xraySt.ActiveInbounds,
+			WGRunning:      wgSt.Running,
+			WGInterfaces:   wgSt.Interfaces,
+			WGPeers:        wgSt.Peers,
+			WGError:        wgSt.LastError,
+			ActiveInbounds: activeInbounds,
+			UptimeSec:      snap.UptimeSec,
+		},
+		PeerStats:      allStats,
+		FlappingEvents: flaps,
+		Errors:         a.drainErrors(),
 	}
 	raw, _ := json.Marshal(hb)
 	return agenthub.Envelope{

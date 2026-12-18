@@ -484,8 +484,13 @@ func (s *Server) handleExportClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	secBadge, netBadge, warnings := inspectInboundExportMetadata(full.Inbound)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"protocol":        full.Inbound.Protocol,
+		"security":        secBadge,
+		"network":         netBadge,
+		"warnings":        warnings,
 		"configs":         full.Items,
 		"remote_bindings": full.Bindings,
 		"primary_uri":     full.PrimaryURI,
@@ -493,6 +498,41 @@ func (s *Server) handleExportClient(w http.ResponseWriter, r *http.Request) {
 		"sub_url":         subserver.SubLink(r.Context(), s.store, s.cfg, client.SubToken),
 		"sub_page_url":    subserver.SubLink(r.Context(), s.store, s.cfg, client.SubToken) + "?format=html",
 	})
+}
+
+func inspectInboundExportMetadata(inb *models.Inbound) (security string, network string, warnings []string) {
+	warnings = make([]string, 0)
+	if inb == nil {
+		return "", "", warnings
+	}
+	switch inb.Protocol {
+	case "vless", "vmess", "trojan", "shadowsocks", "hysteria2":
+		settings, _ := xray.ParseInboundSettings([]byte(inb.SettingsJSON))
+		netType := xray.NormalizeNetwork(settings.Stream.Network)
+		if netType == "raw" {
+			netType = "tcp"
+		}
+		sec := xray.NormalizeSecurity(settings.Stream.Security)
+		if inb.Protocol == "hysteria2" {
+			netType = "udp"
+			sec = "tls"
+		}
+		if sec == "reality" {
+			if strings.TrimSpace(settings.Stream.Reality.PublicKey) == "" {
+				warnings = append(warnings, "REALITY public key (pbk) is missing on this inbound; edit the inbound and regenerate REALITY keys.")
+			}
+			if len(settings.Stream.Reality.ServerNames) == 0 && strings.TrimSpace(settings.Stream.Reality.Dest) == "" {
+				warnings = append(warnings, "REALITY SNI / target dest is missing on this inbound.")
+			}
+		}
+		return sec, netType, warnings
+	case "wireguard", "amneziawg":
+		return "noise", "udp", warnings
+	case "mtproto":
+		return "faketls", "tcp", warnings
+	default:
+		return "none", "tcp", warnings
+	}
 }
 
 func detectURIProtocol(raw string) string {
@@ -594,11 +634,10 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 		return string(raw), err
 
 	case "vless", "vmess":
-		var inbSettings xray.InboundSettings
-		_ = json.Unmarshal([]byte(inb.SettingsJSON), &inbSettings)
+		inbSettings, _ := xray.ParseInboundSettings([]byte(inb.SettingsJSON))
 		flow := ""
 		if inb.Protocol == "vless" {
-			flow = xray.EffectiveFlow(inbSettings.Stream.Network, inbSettings.Flow)
+			flow = xray.EffectiveFlowWithSecurity("vless", inbSettings.Stream.Network, inbSettings.Stream.Security, inbSettings.Flow)
 		}
 		cfg := xray.ClientConfig{UUID: uuid.NewString(), Flow: flow}
 		raw, err := json.Marshal(cfg)
@@ -848,8 +887,7 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 		return items, primary, primary
 
 	case "vless":
-		var settings xray.InboundSettings
-		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		settings, _ := xray.ParseInboundSettings([]byte(inb.SettingsJSON))
 		var cc xray.ClientConfig
 		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
 
@@ -861,17 +899,19 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 		q.Set("encryption", enc)
 		applyXrayStreamQuery(q, settings.Stream)
 		applyHostOverridesToXrayQuery(q, settings.Stream, hostCfg)
-		flow := xray.EffectiveFlow(settings.Stream.Network, firstNonEmpty(cc.Flow, settings.Flow))
+		effectiveSec := q.Get("security")
+		flow := xray.EffectiveFlowWithSecurity("vless", settings.Stream.Network, effectiveSec, firstNonEmpty(cc.Flow, settings.Flow))
 		if flow != "" {
 			q.Set("flow", flow)
+		} else {
+			q.Del("flow")
 		}
 		uri := fmt.Sprintf("vless://%s@%s:%d?%s#%s", cc.UUID, formatHostForURI(host), port, q.Encode(), url.PathEscape(remark))
 		items = append(items, exportedConfigItem{Label: "VLESS", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
 		return items, uri, uri
 
 	case "vmess":
-		var settings xray.InboundSettings
-		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		settings, _ := xray.ParseInboundSettings([]byte(inb.SettingsJSON))
 		var cc xray.ClientConfig
 		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
 
@@ -939,8 +979,7 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 		return items, uri, uri
 
 	case "trojan":
-		var settings xray.InboundSettings
-		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		settings, _ := xray.ParseInboundSettings([]byte(inb.SettingsJSON))
 		var cc xray.ClientConfig
 		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
 
@@ -1227,18 +1266,33 @@ func applyXrayStreamQuery(q url.Values, s xray.StreamSettings) {
 			q.Set("allowInsecure", "1")
 		}
 	case "reality":
-		if len(s.Reality.ServerNames) > 0 {
-			q.Set("sni", s.Reality.ServerNames[0])
+		sni := ""
+		if len(s.Reality.ServerNames) > 0 && strings.TrimSpace(s.Reality.ServerNames[0]) != "" {
+			sni = strings.TrimSpace(s.Reality.ServerNames[0])
+		} else if s.Reality.Dest != "" {
+			hostOnly, _, _ := strings.Cut(strings.TrimSpace(s.Reality.Dest), ":")
+			sni = hostOnly
 		}
-		if s.Reality.PublicKey != "" {
-			q.Set("pbk", s.Reality.PublicKey)
+		if sni != "" {
+			q.Set("sni", sni)
 		}
-		if len(s.Reality.ShortIds) > 0 && s.Reality.ShortIds[0] != "" {
-			q.Set("sid", s.Reality.ShortIds[0])
+		pbk := strings.TrimSpace(s.Reality.PublicKey)
+		if pbk == "" && strings.TrimSpace(s.Reality.PrivateKey) != "" {
+			if derived, err := xray.DeriveRealityPublicKey(s.Reality.PrivateKey); err == nil {
+				pbk = derived
+			}
 		}
-		if s.Reality.SpiderX != "" {
-			q.Set("spx", s.Reality.SpiderX)
+		if pbk != "" {
+			q.Set("pbk", pbk)
 		}
+		if len(s.Reality.ShortIds) > 0 && strings.TrimSpace(s.Reality.ShortIds[0]) != "" {
+			q.Set("sid", strings.TrimSpace(s.Reality.ShortIds[0]))
+		}
+		spx := strings.TrimSpace(s.Reality.SpiderX)
+		if spx == "" {
+			spx = "/"
+		}
+		q.Set("spx", spx)
 		q.Set("fp", firstNonEmpty(s.Reality.Fingerprint, "chrome"))
 	}
 }

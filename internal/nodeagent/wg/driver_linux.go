@@ -5,19 +5,56 @@ package wg
 import (
 	"fmt"
 	"net"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
 
 	"github.com/vishvananda/netlink"
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-type LinuxDriver struct{}
+type execCommandRunner struct{}
+
+func (execCommandRunner) Run(name string, args ...string) error {
+	binPath, err := exec.LookPath(name)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(binPath, args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
+type trackedNAT struct {
+	bin   string
+	rules []IPTablesRule
+}
+
+type LinuxDriver struct {
+	mu         sync.Mutex
+	appliedNAT map[string]trackedNAT
+}
 
 func NewDefaultDriver() Driver {
-	return &LinuxDriver{}
+	return &LinuxDriver{
+		appliedNAT: make(map[string]trackedNAT),
+	}
 }
 
 func (d *LinuxDriver) ReconcileInterface(spec InterfaceSpec) error {
+	if err := ValidateInterfaceName(spec.InterfaceName); err != nil {
+		return err
+	}
+
 	link, err := netlink.LinkByName(spec.InterfaceName)
 	if err != nil {
 		la := netlink.NewLinkAttrs()
@@ -110,10 +147,99 @@ func (d *LinuxDriver) ReconcileInterface(spec InterfaceSpec) error {
 	if err := client.ConfigureDevice(spec.InterfaceName, cfg); err != nil {
 		return fmt.Errorf("configure wg device %s: %w", spec.InterfaceName, err)
 	}
+
+	if err := d.configureNATAndForwarding(spec); err != nil {
+		return fmt.Errorf("configure wg nat on %s: %w", spec.InterfaceName, err)
+	}
 	return nil
 }
 
+func (d *LinuxDriver) configureNATAndForwarding(spec InterfaceSpec) error {
+	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644); err != nil {
+		return fmt.Errorf("enable ipv4 ip_forward: %w", err)
+	}
+	if spec.AddressCIDR == "" {
+		return nil
+	}
+	_, isIPv6, err := NormalizeSubnetCIDR(spec.AddressCIDR)
+	if err != nil {
+		return err
+	}
+	if isIPv6 {
+		_ = os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n"), 0o644)
+	}
+
+	wanIface, err := detectDefaultEgressInterface(isIPv6)
+	if err != nil {
+		return fmt.Errorf("detect default egress interface: %w", err)
+	}
+	rules, _, err := BuildNATRules(spec.InterfaceName, spec.AddressCIDR, wanIface)
+	if err != nil {
+		return err
+	}
+	bin := "iptables"
+	if isIPv6 {
+		bin = "ip6tables"
+	}
+
+	runner := execCommandRunner{}
+	d.mu.Lock()
+	if prev, exists := d.appliedNAT[spec.InterfaceName]; exists {
+		_ = RemoveNATRules(runner, prev.bin, prev.rules)
+	}
+	d.mu.Unlock()
+
+	if err := ApplyNATRules(runner, bin, rules); err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	d.appliedNAT[spec.InterfaceName] = trackedNAT{bin: bin, rules: rules}
+	d.mu.Unlock()
+	return nil
+}
+
+func detectDefaultEgressInterface(isIPv6 bool) (string, error) {
+	family := netlink.FAMILY_V4
+	if isIPv6 {
+		family = netlink.FAMILY_V6
+	}
+	routes, err := netlink.RouteList(nil, family)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range routes {
+		if isDefaultRoute(r.Dst) && r.LinkIndex > 0 {
+			link, lErr := netlink.LinkByIndex(r.LinkIndex)
+			if lErr == nil && link != nil && link.Attrs() != nil {
+				name := strings.TrimSpace(link.Attrs().Name)
+				if name != "" && name != "lo" {
+					return name, nil
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("no default route found")
+}
+
+func isDefaultRoute(dst *net.IPNet) bool {
+	if dst == nil {
+		return true
+	}
+	ones, _ := dst.Mask.Size()
+	return ones == 0
+}
+
 func (d *LinuxDriver) RemoveInterface(name string) error {
+	d.mu.Lock()
+	prev, exists := d.appliedNAT[name]
+	delete(d.appliedNAT, name)
+	d.mu.Unlock()
+
+	if exists {
+		_ = RemoveNATRules(execCommandRunner{}, prev.bin, prev.rules)
+	}
+
 	link, err := netlink.LinkByName(name)
 	if err != nil {
 		return nil

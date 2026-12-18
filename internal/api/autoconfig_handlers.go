@@ -3,20 +3,17 @@ package api
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
 	"net/http"
 	"strings"
 
-	"golang.org/x/crypto/curve25519"
-
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
 	"mixgate/internal/models"
 	"mixgate/internal/netprobe"
+	"mixgate/internal/nodeagent/xray"
 )
 
 type autoConfigAnalyzeRequest struct {
@@ -243,8 +240,8 @@ func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
 	if iranNode != nil && len(createdInbounds) > 0 && plan.RecommendedTunnel != nil {
 		primaryInb := createdInbounds[0]
 		mode := plan.RecommendedTunnel.Mode
-		if req.TunnelMode == "udp_direct" || req.TunnelMode == "udp_reverse" || req.TunnelMode == "tcp_mux" || req.TunnelMode == "faketcp" {
-			mode = req.TunnelMode
+		if norm := normalizeTunnelMode(req.TunnelMode); norm != "" {
+			mode = norm
 		}
 		listenPort := plan.RecommendedTunnel.ListenPort
 		if req.TunnelListenPort > 0 && req.TunnelListenPort <= 65535 {
@@ -255,6 +252,14 @@ func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to generate tunnel psk")
 			return
 		}
+		carryTCP := true
+		carryUDP := isUDPInboundProto(primaryInb.Protocol)
+		proto := "tcp"
+		if carryUDP {
+			proto = "both"
+		}
+		preset := "balanced"
+		poolSize, chanSize, muxConns, noDelay, hbSec := defaultsForTunnelPreset(preset)
 		tunName := s.uniqueAutoTunnelName(r.Context(), fmt.Sprintf("%s-%s", iranNode.Name, primaryInb.Tag))
 		tun := &models.Tunnel{
 			Name:          tunName,
@@ -262,7 +267,7 @@ func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
 			ForeignNodeID: foreignNode.ID,
 			InboundID:     &primaryInb.ID,
 			Mode:          mode,
-			Protocol:      "udp",
+			Protocol:      proto,
 			ListenPort:    listenPort,
 			TargetPort:    primaryInb.ListenPort,
 			TransportPort: plan.RecommendedTunnel.TransportPort,
@@ -270,8 +275,16 @@ func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
 			KeepaliveSec:  25,
 			PSK:           psk,
 			Config: models.TunnelConfig{
-				MuxConns: 4,
-				ObfsTLS:  mode == "tcp_mux",
+				MuxConns:       muxConns,
+				ObfsTLS:        mode == "wss" || mode == "wssmux" || mode == "stealth",
+				CarryTCP:       carryTCP,
+				CarryUDP:       carryUDP,
+				Preset:         preset,
+				ConnectionPool: poolSize,
+				ChannelSize:    chanSize,
+				NoDelay:        noDelay,
+				HeartbeatSec:   hbSec,
+				TargetHost:     resolveInboundTargetHost(primaryInb.SettingsJSON),
 			},
 			Enabled: true,
 			Status:  "pending",
@@ -386,10 +399,10 @@ func (s *Server) buildAutoConfigPlan(ctx context.Context, foreignNode, iranNode 
 
 	tunnelMode := ""
 	if iranNode != nil {
-		if iranNetRes.PeerReach && iranNetRes.PeerRTTMs > 0 && iranNetRes.PeerRTTMs < 65 {
-			tunnelMode = "udp_reverse"
+		if (profile == "kernel_wireguard" || profile == "amneziawg") && iranNetRes.PeerReach && iranNetRes.PeerRTTMs > 0 && iranNetRes.PeerRTTMs < 65 {
+			tunnelMode = "udp_kcp"
 		} else {
-			tunnelMode = "tcp_mux"
+			tunnelMode = "tcpmux"
 		}
 	}
 
@@ -529,10 +542,10 @@ func normalizeAutoConfigProfile(raw string) string {
 }
 
 func computeOptimalMTU(profile, tunnelMode string) int {
-	if tunnelMode == "tcp_mux" || tunnelMode == "faketcp" {
+	switch tunnelMode {
+	case "tcpmux", "tcp_mux", "tcp", "ws", "wss", "wsmux", "wssmux", "stealth", "faketcp":
 		return 1280
-	}
-	if tunnelMode == "udp_direct" || tunnelMode == "udp_reverse" {
+	case "udp_kcp", "udp_reverse", "udp_direct", "direct":
 		return 1340
 	}
 	switch profile {
@@ -567,100 +580,80 @@ func generateCandidatePorts(used map[int]bool, count int) []int {
 	return out
 }
 
-func buildAutoInboundSettings(rec autoConfigRecommendedInbound, mtu int, dns string) (map[string]any, error) {
+func buildAutoInboundSettings(rec autoConfigRecommendedInbound, mtu int, dns string) (any, error) {
 	switch rec.Protocol {
 	case "wireguard":
-		priv, pub, err := generateX25519Keypair()
+		priv, pub, _, err := generateWireGuardKeypair()
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{
 			"interface_name": fmt.Sprintf("wg%d", rec.ListenPort%900+10),
-			"subnet_cidr":    fmt.Sprintf("10.%d.0.1/24", (rec.ListenPort%200)+20),
+			"address_cidr":   fmt.Sprintf("10.%d.0.1/24", (rec.ListenPort%200)+20),
 			"private_key":    priv,
 			"public_key":     pub,
 			"mtu":            mtu,
 			"dns":            dns,
 		}, nil
 	case "amneziawg":
-		priv, pub, err := generateX25519Keypair()
+		priv, pub, _, err := generateWireGuardKeypair()
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{
 			"interface_name": fmt.Sprintf("awg%d", rec.ListenPort%900+10),
-			"subnet_cidr":    fmt.Sprintf("10.%d.0.1/24", (rec.ListenPort%200)+20),
+			"address_cidr":   fmt.Sprintf("10.%d.0.1/24", (rec.ListenPort%200)+20),
 			"private_key":    priv,
 			"public_key":     pub,
 			"mtu":            mtu,
 			"dns":            dns,
 			"amnezia": map[string]any{
-				"enabled": true,
-				"jc":      4,
-				"jmin":    40,
-				"jmax":    70,
-				"s1":      32,
-				"s2":      64,
-				"h1":      100101,
-				"h2":      200202,
-				"h3":      300303,
-				"h4":      400404,
+				"jc":   4,
+				"jmin": 40,
+				"jmax": 70,
+				"s1":   32,
+				"s2":   64,
+				"h1":   100101,
+				"h2":   200202,
+				"h3":   300303,
+				"h4":   400404,
 			},
 		}, nil
 	case "vless":
-		priv, pub, err := generateRawX25519Keypair()
+		priv, pub, shortID, err := generateRealityKeypair()
 		if err != nil {
 			return nil, err
 		}
-		sidBytes := make([]byte, 4)
-		_, _ = rand.Read(sidBytes)
-		sni := rec.RealitySNI
+		sni := strings.TrimSpace(rec.RealitySNI)
 		if sni == "" {
 			sni = "www.microsoft.com"
 		}
-		return map[string]any{
-			"network":  "raw",
-			"security": "reality",
-			"flow":     "xtls-rprx-vision",
-			"reality": map[string]any{
-				"dest":        sni + ":443",
-				"serverNames": []string{sni},
-				"privateKey":  priv,
-				"publicKey":   pub,
-				"shortIds":    []string{hex.EncodeToString(sidBytes)},
-				"fingerprint": "chrome",
+		return xray.InboundSettings{
+			Decryption: "none",
+			Flow:       "xtls-rprx-vision",
+			Stream: xray.StreamSettings{
+				Network:  "raw",
+				Security: "reality",
+				Reality: xray.RealitySettings{
+					Show:        false,
+					Dest:        sni + ":443",
+					Xver:        0,
+					ServerNames: []string{sni},
+					PrivateKey:  priv,
+					PublicKey:   pub,
+					ShortIds:    []string{shortID},
+					SpiderX:     "/",
+					Fingerprint: "chrome",
+				},
+			},
+			Sniffing: xray.SniffingSettings{
+				Enabled:      true,
+				DestOverride: []string{"http", "tls", "quic"},
 			},
 		}, nil
 	default:
 		return map[string]any{}, nil
 	}
-}
-
-func generateX25519Keypair() (string, string, error) {
-	priv := make([]byte, 32)
-	if _, err := rand.Read(priv); err != nil {
-		return "", "", err
-	}
-	priv[0] &= 248
-	priv[31] &= 127
-	priv[31] |= 64
-	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
-	if err != nil {
-		return "", "", err
-	}
-	return base64.StdEncoding.EncodeToString(priv), base64.StdEncoding.EncodeToString(pub), nil
-}
-
-func generateRawX25519Keypair() (string, string, error) {
-	priv := make([]byte, 32)
-	if _, err := rand.Read(priv); err != nil {
-		return "", "", err
-	}
-	pub, err := curve25519.X25519(priv, curve25519.Basepoint)
-	if err != nil {
-		return "", "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(priv), base64.RawURLEncoding.EncodeToString(pub), nil
 }
 
 func (s *Server) uniqueAutoTag(ctx context.Context, nodeID int64, base string) string {

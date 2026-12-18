@@ -24,6 +24,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/models"
 	"mixgate/internal/netprobe"
 	"mixgate/internal/nodeagent/telemetry"
 	"mixgate/internal/pki"
@@ -381,6 +382,34 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			})
 			go a.tunnelMgr.ProbeNow(ctx)
 
+		case agenthub.TypeTestTunnel:
+			var testReq agenthub.TestTunnelRequestPayload
+			if err := json.Unmarshal(env.Payload, &testReq); err != nil {
+				continue
+			}
+			go func(req agenthub.TestTunnelRequestPayload) {
+				timeout := 4 * time.Second
+				if req.TimeoutMs > 0 {
+					timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+				}
+				res := a.tunnelMgr.TestTunnel(ctx, req.TunnelID, timeout)
+				respRaw, _ := json.Marshal(agenthub.TestTunnelResponsePayload{
+					RequestID:      req.RequestID,
+					TunnelID:       req.TunnelID,
+					Reachable:      res.Reachable,
+					TargetPortOpen: res.TargetPortOpen,
+					LatencyMs:      res.LatencyMs,
+					JitterMs:       res.JitterMs,
+					PacketLoss:     res.PacketLoss,
+					Error:          res.Error,
+					Detail:         res.Detail,
+				})
+				_ = sendEnvelope(agenthub.Envelope{
+					Type:    agenthub.TypeTestTunnelResult,
+					Payload: respRaw,
+				})
+			}(testReq)
+
 		case agenthub.TypeProbeNetwork:
 			var netReq agenthub.ProbeNetworkRequestPayload
 			if err := json.Unmarshal(env.Payload, &netReq); err != nil {
@@ -412,8 +441,11 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		NetRxRate:         snap.NetRxRate,
 		NetTxRate:         snap.NetTxRate,
 		ActiveConnections: a.tunnelMgr.ActiveCount(),
-		TunnelStats:       tunStats,
-		Errors:            a.drainErrors(),
+		EngineStatus: models.NodeEngineStatus{
+			UptimeSec: snap.UptimeSec,
+		},
+		TunnelStats: tunStats,
+		Errors:      a.drainErrors(),
 	}
 	raw, _ := json.Marshal(hb)
 	return agenthub.Envelope{

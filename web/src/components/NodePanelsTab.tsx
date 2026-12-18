@@ -21,6 +21,7 @@ import {
   Users,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { formatBytes, gbToBytes } from '../lib/utils';
 import type {
@@ -342,11 +343,10 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
   };
 
   const handleCopy = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(''), 2000);
-    } catch {
     }
   };
 

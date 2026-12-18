@@ -231,6 +231,9 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		tunnels = []models.Tunnel{}
 	}
+	for i := range tunnels {
+		normalizeLoadedTunnelConfig(&tunnels[i])
+	}
 
 	nodePanels, err := s.store.ListNodePanels(r.Context())
 	if err != nil {

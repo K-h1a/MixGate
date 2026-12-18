@@ -2,16 +2,49 @@ package xray
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"mixgate/internal/agenthub"
 )
+
+type EngineStatus struct {
+	Running        bool
+	LastError      string
+	ActiveInbounds int
+}
+
+type boundedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		b.max = 4096
+	}
+	if b.buf.Len()+len(p) > b.max {
+		b.buf.Reset()
+	}
+	return b.buf.Write(p)
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String())
+}
 
 type clientMeta struct {
 	ClientID  int64
@@ -23,10 +56,13 @@ type Manager struct {
 	configPath string
 	apiPort    int
 
-	mu            sync.Mutex
-	cmd           *exec.Cmd
-	lastConfigRaw []byte
-	clientIndex   map[string]clientMeta
+	mu             sync.Mutex
+	cmd            *exec.Cmd
+	running        bool
+	lastError      string
+	activeInbounds int
+	lastConfigRaw  []byte
+	clientIndex    map[string]clientMeta
 }
 
 func NewManager(dataDir, binaryPath string, apiPort int) *Manager {
@@ -84,7 +120,7 @@ func BuildFullConfig(
 		}
 		var settings InboundSettings
 		if len(inb.Settings) > 0 {
-			_ = json.Unmarshal(inb.Settings, &settings)
+			settings, _ = ParseInboundSettings(inb.Settings)
 		}
 
 		network := NormalizeNetwork(settings.Stream.Network)
@@ -410,13 +446,17 @@ func normalizeNetwork(netType string) string {
 
 func buildStreamSettings(s StreamSettings) map[string]any {
 	network := normalizeNetwork(s.Network)
+	xrayNet := network
+	if xrayNet == "raw" {
+		xrayNet = "tcp"
+	}
 	security := strings.ToLower(strings.TrimSpace(s.Security))
 	if security == "" {
 		security = "none"
 	}
 
 	out := map[string]any{
-		"network":  network,
+		"network":  xrayNet,
 		"security": security,
 	}
 
@@ -447,7 +487,7 @@ func buildStreamSettings(s StreamSettings) map[string]any {
 		} else {
 			rawObj["header"] = map[string]any{"type": "none"}
 		}
-		out["rawSettings"] = rawObj
+		out["tcpSettings"] = rawObj
 
 	case "xhttp":
 		mode := s.XHTTP.Mode
@@ -660,6 +700,16 @@ func buildStreamSettings(s StreamSettings) map[string]any {
 	return out
 }
 
+func (m *Manager) Status() EngineStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return EngineStatus{
+		Running:        m.running,
+		LastError:      m.lastError,
+		ActiveInbounds: m.activeInbounds,
+	}
+}
+
 func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 	return m.ReconcileState(inbounds, nil, nil)
 }
@@ -671,36 +721,23 @@ func (m *Manager) ReconcileState(
 ) error {
 	raw, index, err := BuildFullConfig(inbounds, outbounds, rules, m.apiPort)
 	if err != nil {
+		m.mu.Lock()
+		m.lastError = err.Error()
+		m.mu.Unlock()
 		return err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.clientIndex = index
-
-	if bytes.Equal(m.lastConfigRaw, raw) && m.cmd != nil && m.cmd.Process != nil {
-		return nil
-	}
-
-	if err := os.MkdirAll(filepath.Dir(m.configPath), 0o700); err != nil {
-		return fmt.Errorf("create xray dir: %w", err)
-	}
-	tmpPath := m.configPath + ".tmp"
-	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
-		return fmt.Errorf("write xray temp config: %w", err)
-	}
-	if err := os.Rename(tmpPath, m.configPath); err != nil {
-		return fmt.Errorf("atomic rename xray config: %w", err)
-	}
-	m.lastConfigRaw = raw
-
-	hasInbounds := false
+	enabledCount := 0
+	tcpPortsToVerify := make([]int, 0)
 	for _, inb := range inbounds {
 		if inb.Engine == "xray" && inb.Enabled {
-			hasInbounds = true
-			break
+			enabledCount++
+			if inb.Protocol != "hysteria2" && inb.ListenPort > 0 {
+				tcpPortsToVerify = append(tcpPortsToVerify, inb.ListenPort)
+			}
 		}
 	}
+	hasInbounds := enabledCount > 0
 	if !hasInbounds {
 		for _, r := range rules {
 			if r.Enabled && r.InboundEngine == "kernel_wg" {
@@ -710,25 +747,165 @@ func (m *Manager) ReconcileState(
 		}
 	}
 
-	if m.cmd != nil && m.cmd.Process != nil {
-		_ = m.cmd.Process.Kill()
-		_, _ = m.cmd.Process.Wait()
-		m.cmd = nil
-	}
-	if !hasInbounds {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clientIndex = index
+	m.activeInbounds = enabledCount
+
+	if bytes.Equal(m.lastConfigRaw, raw) && m.running && m.cmd != nil && m.cmd.Process != nil {
 		return nil
 	}
 
-	binPath, lookErr := exec.LookPath(m.binaryPath)
+	if err := os.MkdirAll(filepath.Dir(m.configPath), 0o700); err != nil {
+		m.lastError = "create xray dir: " + err.Error()
+		return fmt.Errorf("create xray dir: %w", err)
+	}
+	tmpPath := m.configPath + ".tmp"
+	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+		m.lastError = "write xray temp config: " + err.Error()
+		return fmt.Errorf("write xray temp config: %w", err)
+	}
+
+	if !hasInbounds {
+		_ = os.Rename(tmpPath, m.configPath)
+		m.lastConfigRaw = raw
+		m.stopLocked()
+		m.lastError = ""
+		return nil
+	}
+
+	binPath, lookErr := EnsureBinary(context.Background(), m.binaryPath)
 	if lookErr != nil {
+		_ = os.Remove(tmpPath)
+		m.running = false
+		m.lastError = "xray binary unavailable: " + lookErr.Error()
 		return fmt.Errorf("xray binary not found: %w", lookErr)
 	}
+	m.binaryPath = binPath
+
+	xrayEnv := append(os.Environ(), "XRAY_LOCATION_ASSET="+defaultXrayAssetDir)
+	testCmd := exec.Command(binPath, "run", "-test", "-c", tmpPath)
+	testCmd.Env = xrayEnv
+	if out, testErr := testCmd.CombinedOutput(); testErr != nil {
+		_ = os.Remove(tmpPath)
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = testErr.Error()
+		}
+		if len(msg) > 400 {
+			msg = msg[:400]
+		}
+		m.lastError = "xray config validation failed: " + msg
+		return fmt.Errorf("xray config test failed: %s", msg)
+	}
+
+	if err := os.Rename(tmpPath, m.configPath); err != nil {
+		m.lastError = "atomic rename xray config: " + err.Error()
+		return fmt.Errorf("atomic rename xray config: %w", err)
+	}
+	m.lastConfigRaw = raw
+
+	m.stopLocked()
+
+	stderrBuf := &boundedBuffer{max: 4096}
 	cmd := exec.Command(binPath, "run", "-c", m.configPath)
+	cmd.Env = xrayEnv
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
+		m.running = false
+		m.lastError = "start xray: " + err.Error()
 		return fmt.Errorf("start xray: %w", err)
 	}
+
 	m.cmd = cmd
+	m.running = true
+	m.lastError = ""
+
+	exitCh := make(chan error, 1)
+	go func(c *exec.Cmd, buf *boundedBuffer) {
+		waitErr := c.Wait()
+		exitCh <- waitErr
+		m.mu.Lock()
+		if m.cmd == c {
+			m.running = false
+			m.cmd = nil
+			if waitErr != nil {
+				detail := buf.String()
+				if detail != "" {
+					m.lastError = "xray exited: " + detail
+				} else {
+					m.lastError = "xray exited: " + waitErr.Error()
+				}
+			}
+		}
+		m.mu.Unlock()
+	}(cmd, stderrBuf)
+
+	if err := verifyXrayStarted(exitCh, stderrBuf, tcpPortsToVerify); err != nil {
+		m.lastError = err.Error()
+		m.running = false
+		return err
+	}
 	return nil
+}
+
+func verifyXrayStarted(exitCh <-chan error, stderrBuf *boundedBuffer, tcpPorts []int) error {
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for {
+		select {
+		case err := <-exitCh:
+			detail := stderrBuf.String()
+			if detail != "" {
+				return fmt.Errorf("xray failed to start: %s", detail)
+			}
+			if err != nil {
+				return fmt.Errorf("xray exited immediately: %w", err)
+			}
+			return fmt.Errorf("xray exited unexpectedly")
+		default:
+		}
+		if len(tcpPorts) == 0 {
+			time.Sleep(150 * time.Millisecond)
+			select {
+			case err := <-exitCh:
+				detail := stderrBuf.String()
+				if detail != "" {
+					return fmt.Errorf("xray failed to start: %s", detail)
+				}
+				return fmt.Errorf("xray exited immediately: %v", err)
+			default:
+				return nil
+			}
+		}
+		allBound := true
+		for _, port := range tcpPorts {
+			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 150*time.Millisecond)
+			if err != nil {
+				allBound = false
+				break
+			}
+			_ = conn.Close()
+		}
+		if allBound {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			detail := stderrBuf.String()
+			if detail != "" {
+				return fmt.Errorf("xray port bind timeout: %s", detail)
+			}
+			return fmt.Errorf("xray started but inbound port %d not listening", tcpPorts[0])
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (m *Manager) stopLocked() {
+	if m.cmd != nil && m.cmd.Process != nil {
+		_ = m.cmd.Process.Kill()
+		m.cmd = nil
+	}
+	m.running = false
 }
 
 func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
@@ -803,9 +980,5 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cmd != nil && m.cmd.Process != nil {
-		_ = m.cmd.Process.Kill()
-		_, _ = m.cmd.Process.Wait()
-		m.cmd = nil
-	}
+	m.stopLocked()
 }

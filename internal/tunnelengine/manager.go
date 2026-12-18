@@ -17,9 +17,20 @@ import (
 	"mixgate/internal/agenthub"
 )
 
+type LinkTestResult struct {
+	Reachable      bool    `json:"reachable"`
+	TargetPortOpen bool    `json:"target_port_open"`
+	LatencyMs      float64 `json:"latency_ms"`
+	JitterMs       float64 `json:"jitter_ms"`
+	PacketLoss     float64 `json:"packet_loss"`
+	Error          string  `json:"error,omitempty"`
+	Detail         string  `json:"detail,omitempty"`
+}
+
 type tunnelRunner interface {
 	Stop()
-	Probe(ctx context.Context, count int, timeout time.Duration) (latencyMs float64, packetLoss float64, err error)
+	Probe(ctx context.Context, count int, timeout time.Duration) (latencyMs float64, jitterMs float64, packetLoss float64, err error)
+	TestLink(ctx context.Context, timeout time.Duration) LinkTestResult
 }
 
 type tunnelRuntimeStats struct {
@@ -29,6 +40,7 @@ type tunnelRuntimeStats struct {
 	mu          sync.RWMutex
 	status      string
 	latencyMs   float64
+	jitterMs    float64
 	packetLoss  float64
 	lastError   string
 	lastChecked time.Time
@@ -46,10 +58,11 @@ func (s *tunnelRuntimeStats) setError(msg string) {
 	s.mu.Unlock()
 }
 
-func (s *tunnelRuntimeStats) setHealth(status string, latencyMs, packetLoss float64, lastErr string) {
+func (s *tunnelRuntimeStats) setHealth(status string, latencyMs, jitterMs, packetLoss float64, lastErr string) {
 	s.mu.Lock()
 	s.status = status
 	s.latencyMs = math.Round(latencyMs*100) / 100
+	s.jitterMs = math.Round(jitterMs*100) / 100
 	s.packetLoss = math.Round(packetLoss*100) / 100
 	s.lastError = lastErr
 	s.lastChecked = time.Now().UTC()
@@ -72,6 +85,7 @@ func (s *tunnelRuntimeStats) snapshot(cfg agenthub.SyncTunnelItem) TunnelStatus 
 		MTU:           cfg.MTU,
 		Status:        s.status,
 		LatencyMs:     s.latencyMs,
+		JitterMs:      s.jitterMs,
 		PacketLoss:    s.packetLoss,
 		RxBytes:       s.rxBytes.Load(),
 		TxBytes:       s.txBytes.Load(),
@@ -93,6 +107,7 @@ type TunnelStatus struct {
 	MTU           int       `json:"mtu"`
 	Status        string    `json:"status"`
 	LatencyMs     float64   `json:"latency_ms"`
+	JitterMs      float64   `json:"jitter_ms"`
 	PacketLoss    float64   `json:"packet_loss"`
 	RxBytes       int64     `json:"rx_bytes"`
 	TxBytes       int64     `json:"tx_bytes"`
@@ -259,16 +274,33 @@ func (m *Manager) ProbeNow(ctx context.Context) {
 		wg.Add(1)
 		go func(t *managedTunnel) {
 			defer wg.Done()
-			rtt, loss, err := t.runner.Probe(ctx, 5, 1200*time.Millisecond)
+			rtt, jitter, loss, err := t.runner.Probe(ctx, 4, 1500*time.Millisecond)
 			status := ClassifyHealth(loss, err == nil)
 			errMsg := ""
 			if err != nil {
 				errMsg = err.Error()
 			}
-			t.stats.setHealth(status, rtt, loss, errMsg)
+			t.stats.setHealth(status, rtt, jitter, loss, errMsg)
 		}(mt)
 	}
 	wg.Wait()
+}
+
+func (m *Manager) TestTunnel(ctx context.Context, tunnelID int64, timeout time.Duration) LinkTestResult {
+	m.mu.RLock()
+	mt, ok := m.active[tunnelID]
+	m.mu.RUnlock()
+	if !ok || mt == nil {
+		return LinkTestResult{
+			Reachable:  false,
+			PacketLoss: 100,
+			Error:      "tunnel is not active on this relay",
+		}
+	}
+	res := mt.runner.TestLink(ctx, timeout)
+	status := ClassifyHealth(res.PacketLoss, res.Reachable)
+	mt.stats.setHealth(status, res.LatencyMs, res.JitterMs, res.PacketLoss, res.Error)
+	return res
 }
 
 func ClassifyHealth(packetLoss float64, reachable bool) string {
@@ -294,6 +326,7 @@ func (m *Manager) CollectTelemetry() []agenthub.TunnelTelemetryItem {
 			TunnelID:   snap.TunnelID,
 			Status:     snap.Status,
 			LatencyMs:  snap.LatencyMs,
+			JitterMs:   snap.JitterMs,
 			PacketLoss: snap.PacketLoss,
 			RxBytes:    snap.RxBytes,
 			TxBytes:    snap.TxBytes,
@@ -334,18 +367,11 @@ func (m *Manager) StopAll() {
 }
 
 func startTunnelRunner(ctx context.Context, cfg agenthub.SyncTunnelItem, stats *tunnelRuntimeStats) (tunnelRunner, error) {
-	switch cfg.Mode {
-	case "udp_direct":
-		return startUDPDirect(ctx, cfg, stats)
-	case "udp_reverse":
-		return startUDPReverse(ctx, cfg, stats)
-	case "tcp_mux":
-		return startTCPMux(ctx, cfg, stats)
-	case "faketcp":
-		return startFakeTCP(ctx, cfg, stats)
-	default:
-		return nil, fmt.Errorf("unsupported tunnel mode %q", cfg.Mode)
+	mode := NormalizeMode(cfg.Mode)
+	if mode == "direct" {
+		return startDirectTunnel(ctx, cfg, stats)
 	}
+	return startReverseTunnel(ctx, cfg, stats)
 }
 
 func tunnelConfigKey(cfg agenthub.SyncTunnelItem) string {

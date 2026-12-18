@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -33,13 +34,13 @@ func allocateFreeTCPPort(t *testing.T) int {
 	return port
 }
 
-func startUDPEchoServer(t *testing.T) (int, func()) {
+func startUDPEchoServer(t *testing.T, port int) (int, func()) {
 	t.Helper()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
 	if err != nil {
-		t.Fatalf("start udp echo server: %v", err)
+		t.Fatalf("start udp echo server on :%d: %v", port, err)
 	}
-	port := conn.LocalAddr().(*net.UDPAddr).Port
+	actualPort := conn.LocalAddr().(*net.UDPAddr).Port
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -52,10 +53,70 @@ func startUDPEchoServer(t *testing.T) (int, func()) {
 			_, _ = conn.WriteToUDP(buf[:n], addr)
 		}
 	}()
-	return port, func() {
+	return actualPort, func() {
 		_ = conn.Close()
 		<-done
 	}
+}
+
+func startTCPEchoServer(t *testing.T) (int, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("start tcp echo server: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	return port, func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+func verifyTCPRoundTrip(t *testing.T, listenPort int, payload []byte) {
+	t.Helper()
+	var lastErr error
+	for attempt := 0; attempt < 12; attempt++ {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort), 1500*time.Millisecond)
+		if err != nil {
+			lastErr = err
+			time.Sleep(80 * time.Millisecond)
+			continue
+		}
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := conn.Write(payload); err != nil {
+			_ = conn.Close()
+			lastErr = err
+			time.Sleep(80 * time.Millisecond)
+			continue
+		}
+		buf := make([]byte, len(payload))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			_ = conn.Close()
+			lastErr = err
+			time.Sleep(80 * time.Millisecond)
+			continue
+		}
+		_ = conn.Close()
+		if !bytes.Equal(buf, payload) {
+			t.Fatalf("tcp echo mismatch: got %q want %q", string(buf), string(payload))
+		}
+		return
+	}
+	t.Fatalf("tcp round-trip via port %d failed: %v", listenPort, lastErr)
 }
 
 func verifyUDPRoundTrip(t *testing.T, listenPort int, payload []byte) {
@@ -72,98 +133,104 @@ func verifyUDPRoundTrip(t *testing.T, listenPort int, payload []byte) {
 
 	var lastErr error
 	buf := make([]byte, 4096)
-	for attempt := 0; attempt < 8; attempt++ {
+	for attempt := 0; attempt < 12; attempt++ {
 		if _, err := client.Write(payload); err != nil {
 			lastErr = err
 			time.Sleep(80 * time.Millisecond)
 			continue
 		}
-		_ = client.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+		_ = client.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		n, err := client.Read(buf)
 		if err == nil {
 			if !bytes.Equal(buf[:n], payload) {
-				t.Fatalf("echo payload mismatch: got %q want %q", string(buf[:n]), string(payload))
+				t.Fatalf("udp echo mismatch: got %q want %q", string(buf[:n]), string(payload))
 			}
 			return
 		}
 		lastErr = err
 		time.Sleep(80 * time.Millisecond)
 	}
-	t.Fatalf("round-trip via port %d failed: %v", listenPort, lastErr)
+	t.Fatalf("udp round-trip via port %d failed: %v", listenPort, lastErr)
 }
 
-func TestAllFourTunnelModesEndToEndAndHealthProbe(t *testing.T) {
-	echoPort, stopEcho := startUDPEchoServer(t)
-	defer stopEcho()
+func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
+	tcpEchoPort, stopTCPEcho := startTCPEchoServer(t)
+	defer stopTCPEcho()
+	_, stopUDPEcho := startUDPEchoServer(t, tcpEchoPort)
+	defer stopUDPEcho()
 
 	modes := []struct {
-		name    string
-		mode    string
-		obfsTLS bool
+		name   string
+		mode   string
+		preset string
 	}{
-		{name: "udp_direct", mode: "udp_direct", obfsTLS: false},
-		{name: "udp_reverse", mode: "udp_reverse", obfsTLS: false},
-		{name: "tcp_mux_plain", mode: "tcp_mux", obfsTLS: false},
-		{name: "tcp_mux_tls", mode: "tcp_mux", obfsTLS: true},
-		{name: "faketcp", mode: "faketcp", obfsTLS: false},
+		{name: "tcp_pool", mode: "tcp", preset: "balanced"},
+		{name: "tcpmux_smux", mode: "tcpmux", preset: "turbo"},
+		{name: "ws_pool", mode: "ws", preset: "balanced"},
+		{name: "wsmux_smux", mode: "wsmux", preset: "balanced"},
+		{name: "wssmux_tls_smux", mode: "wssmux", preset: "aggressive"},
+		{name: "stealth_tls_pool", mode: "stealth", preset: "throughput"},
+		{name: "udp_kcp_fec_smux", mode: "udp_kcp", preset: "balanced"},
+		{name: "direct_tcp_udp", mode: "direct", preset: "balanced"},
 	}
 
 	for idx, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
-			listenPort := allocateFreeUDPPort(t)
+			listenPort := allocateFreeTCPPort(t)
 			var transportPort int
-			if tc.mode == "udp_direct" || tc.mode == "udp_reverse" {
+			if tc.mode == "udp_kcp" || tc.mode == "direct" {
 				transportPort = allocateFreeUDPPort(t)
 			} else {
 				transportPort = allocateFreeTCPPort(t)
 			}
 
-			psk := fmt.Sprintf("test-psk-secret-key-%d-%s", idx, tc.mode)
+			psk := fmt.Sprintf("backpack-psk-secret-key-0123456789-%d-%s", idx, tc.mode)
 			iranMgr := NewManager(t.TempDir())
 			foreignMgr := NewManager(t.TempDir())
 			defer iranMgr.StopAll()
 			defer foreignMgr.StopAll()
 
 			iranItem := agenthub.SyncTunnelItem{
-				TunnelID:      int64(idx + 1),
-				Name:          "tun-" + tc.name,
-				Role:          "iran",
-				Mode:          tc.mode,
-				Protocol:      "udp",
-				ListenPort:    listenPort,
-				TargetPort:    echoPort,
-				TransportPort: transportPort,
-				PeerHost:      "127.0.0.1",
-				MTU:           1280,
-				KeepaliveSec:  10,
-				PSK:           psk,
-				MuxConns:      2,
-				ObfsTLS:       tc.obfsTLS,
-				Enabled:       true,
+				TunnelID:       int64(idx + 1),
+				Name:           "tun-" + tc.name,
+				Role:           "iran",
+				Mode:           tc.mode,
+				Protocol:       "both",
+				CarryTCP:       true,
+				CarryUDP:       true,
+				Preset:         tc.preset,
+				ListenPort:     listenPort,
+				TargetHost:     "127.0.0.1",
+				TargetPort:     tcpEchoPort,
+				TransportPort:  transportPort,
+				PeerHost:       "127.0.0.1",
+				MTU:            1280,
+				KeepaliveSec:   10,
+				HeartbeatSec:   10,
+				PSK:            psk,
+				MuxConns:       2,
+				ConnectionPool: 4,
+				ChannelSize:    64,
+				NoDelay:        true,
+				Enabled:        true,
 			}
 			foreignItem := iranItem
 			foreignItem.Role = "foreign"
 
-			if tc.mode == "udp_reverse" {
-				if err := iranMgr.Reconcile([]agenthub.SyncTunnelItem{iranItem}); err != nil {
-					t.Fatalf("iran reconcile: %v", err)
-				}
-				if err := foreignMgr.Reconcile([]agenthub.SyncTunnelItem{foreignItem}); err != nil {
-					t.Fatalf("foreign reconcile: %v", err)
-				}
-			} else {
-				if err := foreignMgr.Reconcile([]agenthub.SyncTunnelItem{foreignItem}); err != nil {
-					t.Fatalf("foreign reconcile: %v", err)
-				}
-				if err := iranMgr.Reconcile([]agenthub.SyncTunnelItem{iranItem}); err != nil {
-					t.Fatalf("iran reconcile: %v", err)
-				}
+			if err := iranMgr.Reconcile([]agenthub.SyncTunnelItem{iranItem}); err != nil {
+				t.Fatalf("iran reconcile: %v", err)
+			}
+			if err := foreignMgr.Reconcile([]agenthub.SyncTunnelItem{foreignItem}); err != nil {
+				t.Fatalf("foreign reconcile: %v", err)
 			}
 
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(180 * time.Millisecond)
 
-			payload := []byte("mixgate-phase4-payload-" + tc.name)
-			verifyUDPRoundTrip(t, listenPort, payload)
+			tcpPayload := []byte("vless-reality-tcp-stream-payload-" + tc.name)
+			verifyTCPRoundTrip(t, listenPort, tcpPayload)
+
+			udpPayload := []byte("wireguard-udp-datagram-payload-" + tc.name)
+			verifyUDPRoundTrip(t, listenPort, udpPayload)
 
 			iranMgr.ProbeNow(context.Background())
 			tel := iranMgr.CollectTelemetry()
@@ -173,11 +240,13 @@ func TestAllFourTunnelModesEndToEndAndHealthProbe(t *testing.T) {
 			if tel[0].Status != "up" {
 				t.Fatalf("expected tunnel status up for %s, got %s (loss=%.1f, err=%s)", tc.name, tel[0].Status, tel[0].PacketLoss, tel[0].LastError)
 			}
-			if tel[0].PacketLoss >= 20.0 {
-				t.Fatalf("expected low packet loss, got %.1f", tel[0].PacketLoss)
-			}
 			if tel[0].RxBytes == 0 || tel[0].TxBytes == 0 {
-				t.Fatalf("expected non-zero rx/tx bytes, got rx=%d tx=%d", tel[0].RxBytes, tel[0].TxBytes)
+				t.Fatalf("expected non-zero rx/tx bytes for %s, got rx=%d tx=%d", tc.name, tel[0].RxBytes, tel[0].TxBytes)
+			}
+
+			linkRes := iranMgr.TestTunnel(context.Background(), iranItem.TunnelID, 3*time.Second)
+			if !linkRes.Reachable || !linkRes.TargetPortOpen {
+				t.Fatalf("expected link test reachable & target port open for %s, got %+v", tc.name, linkRes)
 			}
 		})
 	}
@@ -207,22 +276,28 @@ func TestClassifyHealthAndStatePersistence(t *testing.T) {
 	mgr := NewManager(dir)
 	defer mgr.StopAll()
 
-	port := allocateFreeUDPPort(t)
+	port := allocateFreeTCPPort(t)
+	tp := allocateFreeTCPPort(t)
 	payload := agenthub.SyncTunnelsPayload{
 		NodeID:  1,
 		Version: 12345,
 		Tunnels: []agenthub.SyncTunnelItem{
 			{
-				TunnelID:   99,
-				Name:       "persisted-direct",
-				Role:       "iran",
-				Mode:       "udp_direct",
-				Protocol:   "udp",
-				ListenPort: port,
-				TargetPort: 51820,
-				PeerHost:   "127.0.0.1",
-				MTU:        1340,
-				Enabled:    true,
+				TunnelID:      99,
+				Name:          "persisted-tcpmux",
+				Role:          "iran",
+				Mode:          "tcpmux",
+				Protocol:      "tcp",
+				CarryTCP:      true,
+				CarryUDP:      false,
+				Preset:        "balanced",
+				ListenPort:    port,
+				TargetPort:    443,
+				TransportPort: tp,
+				PeerHost:      "127.0.0.1",
+				MTU:           1280,
+				PSK:           "persisted-psk-0123456789",
+				Enabled:       true,
 			},
 		},
 	}

@@ -23,6 +23,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
 import type { Admin, SSLMode, SubTheme, TelegramSettings } from '../types';
@@ -229,11 +230,10 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   }, [tgQuery.data]);
 
   const handleCopy = async (id: string, val: string) => {
-    try {
-      await navigator.clipboard.writeText(val);
+    const ok = await copyToClipboard(val);
+    if (ok) {
       setCopiedId(id);
-      window.setTimeout(() => setCopiedId(''), 1800);
-    } catch {
+      window.setTimeout(() => setCopiedId(''), 2000);
     }
   };
 

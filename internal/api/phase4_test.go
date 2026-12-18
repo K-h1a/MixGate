@@ -182,38 +182,53 @@ func TestPhase4MixelEnrollmentRoleSeparationTunnelsAndAutoConfig(t *testing.T) {
 		t.Fatalf("expected 409 on duplicate iran listen_port, got %d: %s", conflictRec.Code, conflictRec.Body.String())
 	}
 
-	invalidPairs := []struct {
+	validPairs := []struct {
 		mode     string
 		protocol string
 	}{
-		{mode: "udp_reverse", protocol: "tcp"},
-		{mode: "udp_reverse", protocol: "both"},
-		{mode: "tcp_mux", protocol: "tcp"},
-		{mode: "tcp_mux", protocol: "both"},
-		{mode: "faketcp", protocol: "tcp"},
-		{mode: "faketcp", protocol: "both"},
+		{mode: "tcp", protocol: "tcp"},
+		{mode: "tcpmux", protocol: "tcp"},
+		{mode: "tcpmux", protocol: "both"},
+		{mode: "wssmux", protocol: "tcp"},
+		{mode: "stealth", protocol: "both"},
+		{mode: "udp_kcp", protocol: "both"},
 	}
-	for idx, pair := range invalidPairs {
-		badRec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/tunnels", cookies, csrf, map[string]any{
-			"name":            fmt.Sprintf("bad-pair-%d", idx),
+	for idx, pair := range validPairs {
+		okRec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/tunnels", cookies, csrf, map[string]any{
+			"name":            fmt.Sprintf("valid-pair-%d", idx),
 			"iran_node_id":    mixelNode.ID,
 			"foreign_node_id": foreignID,
 			"mode":            pair.mode,
 			"protocol":        pair.protocol,
+			"preset":          "turbo",
 			"listen_port":     44400 + idx,
 			"target_port":     51820,
 		})
-		if badRec.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400 for invalid mode=%s protocol=%s, got %d: %s", pair.mode, pair.protocol, badRec.Code, badRec.Body.String())
+		if okRec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 for mode=%s protocol=%s, got %d: %s", pair.mode, pair.protocol, okRec.Code, okRec.Body.String())
 		}
+		var created struct {
+			Tunnel models.Tunnel `json:"tunnel"`
+		}
+		_ = json.Unmarshal(okRec.Body.Bytes(), &created)
+		_ = doAuthedJSON(handler, http.MethodDelete, fmt.Sprintf("%s/api/tunnels/%d", superPath, created.Tunnel.ID), cookies, csrf, nil)
 	}
 
-	badPatchRec := doAuthedJSON(handler, http.MethodPatch, fmt.Sprintf("%s/api/tunnels/%d", superPath, tunCreateResp.Tunnel.ID), cookies, csrf, map[string]any{
-		"mode":     "udp_reverse",
-		"protocol": "tcp",
+	badModeRec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/tunnels", cookies, csrf, map[string]any{
+		"name":            "bad-mode-tun",
+		"iran_node_id":    mixelNode.ID,
+		"foreign_node_id": foreignID,
+		"mode":            "unknown_proto",
+		"listen_port":     44499,
+		"target_port":     51820,
 	})
-	if badPatchRec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on PATCH with udp_reverse+tcp, got %d: %s", badPatchRec.Code, badPatchRec.Body.String())
+	if badModeRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid mode, got %d: %s", badModeRec.Code, badModeRec.Body.String())
+	}
+
+	testTunRec := doAuthedJSON(handler, http.MethodPost, fmt.Sprintf("%s/api/tunnels/%d/test", superPath, tunCreateResp.Tunnel.ID), cookies, csrf, nil)
+	if testTunRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on tunnel test endpoint, got %d: %s", testTunRec.Code, testTunRec.Body.String())
 	}
 
 	directTCPRec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/tunnels", cookies, csrf, map[string]any{

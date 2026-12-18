@@ -12,6 +12,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
 import type { OpenAPIOperation, OpenAPIParameter, OpenAPISpec } from '../types';
@@ -375,11 +376,10 @@ export function ApiDocsPage() {
   }, [currentEndpoint, specQuery.data]);
 
   const handleCopy = async (id: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopiedId(id);
-      window.setTimeout(() => setCopiedId(''), 1800);
-    } catch {
+      window.setTimeout(() => setCopiedId(''), 2000);
     }
   };
 

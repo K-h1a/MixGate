@@ -454,9 +454,33 @@ func normalizeAndValidateInboundSettings(protocol string, raw json.RawMessage) (
 	}
 	switch protocol {
 	case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "socks5", "http", "dokodemo":
-		var settings xray.InboundSettings
-		if err := json.Unmarshal(raw, &settings); err != nil {
+		settings, err := xray.ParseInboundSettings(raw)
+		if err != nil {
 			return "", errors.New("invalid xray settings json")
+		}
+		if xray.NormalizeSecurity(settings.Stream.Security) == "reality" {
+			if strings.TrimSpace(settings.Stream.Reality.PrivateKey) == "" {
+				priv, pub, sid, genErr := generateRealityKeypair()
+				if genErr == nil {
+					settings.Stream.Reality.PrivateKey = priv
+					settings.Stream.Reality.PublicKey = pub
+					if len(settings.Stream.Reality.ShortIds) == 0 {
+						settings.Stream.Reality.ShortIds = []string{sid}
+					}
+				}
+			}
+			if strings.TrimSpace(settings.Stream.Reality.Dest) == "" {
+				settings.Stream.Reality.Dest = "www.microsoft.com:443"
+			}
+			if len(settings.Stream.Reality.ShortIds) == 0 {
+				_, _, sid, genErr := generateRealityKeypair()
+				if genErr == nil {
+					settings.Stream.Reality.ShortIds = []string{sid}
+				}
+			}
+		}
+		if protocol == "vless" && strings.TrimSpace(settings.Decryption) == "" {
+			settings.Decryption = "none"
 		}
 		if err := xray.ValidateAndNormalizeInbound(protocol, &settings); err != nil {
 			return "", err
@@ -467,6 +491,16 @@ func normalizeAndValidateInboundSettings(protocol string, raw json.RawMessage) (
 		var settings wg.InboundSettings
 		if err := json.Unmarshal(raw, &settings); err != nil {
 			return "", errors.New("invalid wireguard settings json")
+		}
+		if settings.AddressCIDR == "" {
+			var legacyWG struct {
+				SubnetCIDR string `json:"subnet_cidr"`
+			}
+			if _ = json.Unmarshal(raw, &legacyWG); legacyWG.SubnetCIDR != "" {
+				settings.AddressCIDR = legacyWG.SubnetCIDR
+			} else {
+				settings.AddressCIDR = "10.66.66.1/24"
+			}
 		}
 		if protocol == "amneziawg" {
 			if err := wg.ValidateAmneziaParams(settings.Amnezia); err != nil {

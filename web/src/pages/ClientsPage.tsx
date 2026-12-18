@@ -20,6 +20,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { bytesToGB, cn, formatBytes, gbToBytes } from '../lib/utils';
 import type { Admin, ClientExportResponse, ClientItem } from '../types';
@@ -190,11 +191,10 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   };
 
   const handleCopy = async (key: string, val: string) => {
-    try {
-      await navigator.clipboard.writeText(val);
+    const ok = await copyToClipboard(val);
+    if (ok) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(''), 2000);
-    } catch {
     }
   };
 
@@ -382,67 +382,98 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                 </div>
               </div>
 
-              <div className="mt-3.5 flex flex-wrap items-center justify-end gap-1.5 border-t border-hairline pt-3">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => handleCopy(`row-sub-${cl.id}`, buildClientSubUrl(cl.sub_token))}
-                >
-                  {copiedKey === `row-sub-${cl.id}` ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-500" />
-                  ) : (
-                    <Link2 className="h-3.5 w-3.5 text-emerald-500" />
-                  )}
-                  {copiedKey === `row-sub-${cl.id}` ? t.copied : t.clients.copySubLink}
-                </Button>
-                <a
-                  href={`${buildClientSubUrl(cl.sub_token)}?format=html`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1 rounded-md border border-hairline bg-subtle px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-hairlineHover hover:bg-hairline"
-                >
-                  <ExternalLink className="h-3.5 w-3.5 text-emerald-500" />
-                  {t.clients.openSubPage}
-                </a>
-                <Button size="sm" variant="primary" onClick={() => openExport(cl)}>
-                  <QrCode className="h-3.5 w-3.5" />
-                  {t.clients.exportConfig}
-                </Button>
-                {canEdit && (
-                  <>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      title={t.clients.toggleEnable}
-                      onClick={() => toggleMutation.mutate(cl.id)}
-                    >
-                      <Power className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      title={t.clients.resetTraffic}
-                      onClick={() => resetMutation.mutate(cl.id)}
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={() => openEdit(cl)}>
-                      <Pencil className="h-3.5 w-3.5" />
-                    </Button>
-                  </>
-                )}
-                {canDelete && (
+              <div className="mt-3.5 space-y-2 border-t border-hairline pt-3">
+                <div className="grid grid-cols-3 gap-1.5">
                   <Button
                     size="sm"
-                    variant="danger"
-                    onClick={() => {
-                      if (window.confirm(`${t.confirmDelete} (${cl.email_or_name})`)) {
-                        deleteMutation.mutate(cl.id);
-                      }
-                    }}
+                    variant="primary"
+                    className="w-full justify-center whitespace-nowrap px-2"
+                    onClick={() => openExport(cl)}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <QrCode className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{t.clients.exportConfig}</span>
                   </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className={cn(
+                      'w-full justify-center whitespace-nowrap px-2',
+                      copiedKey === `row-sub-${cl.id}` && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                    )}
+                    onClick={() => handleCopy(`row-sub-${cl.id}`, buildClientSubUrl(cl.sub_token))}
+                  >
+                    {copiedKey === `row-sub-${cl.id}` ? (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                    ) : (
+                      <Link2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                    )}
+                    <span className="truncate">{copiedKey === `row-sub-${cl.id}` ? t.copied : t.clients.copySubLink}</span>
+                  </Button>
+                  <a
+                    href={`${buildClientSubUrl(cl.sub_token)}?format=html`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex w-full items-center justify-center gap-1 whitespace-nowrap rounded-md border border-hairline bg-subtle px-2 py-1.5 text-xs font-medium text-ink transition-colors hover:border-hairlineHover hover:bg-hairline"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                    <span className="truncate">{t.clients.openSubPage}</span>
+                  </a>
+                </div>
+
+                {(canEdit || canDelete) && (
+                  <div className="flex items-center justify-between gap-1.5 rounded-md border border-hairline bg-subtle/60 px-2 py-1">
+                    <span className="text-[10px] font-medium uppercase tracking-wide text-inkMuted">
+                      {t.actions}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {canEdit && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 w-7 p-0"
+                            title={t.clients.toggleEnable}
+                            onClick={() => toggleMutation.mutate(cl.id)}
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 w-7 p-0"
+                            title={t.clients.resetTraffic}
+                            onClick={() => resetMutation.mutate(cl.id)}
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 w-7 p-0"
+                            title={t.edit}
+                            onClick={() => openEdit(cl)}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                        </>
+                      )}
+                      {canDelete && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 w-7 p-0 text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
+                          title={t.delete}
+                          onClick={() => {
+                            if (window.confirm(`${t.confirmDelete} (${cl.email_or_name})`)) {
+                              deleteMutation.mutate(cl.id);
+                            }
+                          }}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
             </Card>
@@ -626,50 +657,109 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               </div>
             )}
 
-            {activeConfig?.address && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-panel px-3 py-2 text-xs">
-                <span className="font-medium text-ink">{activeConfig.label}</span>
-                <span dir="ltr" className="font-mono text-emerald-600 dark:text-emerald-400">
-                  {activeConfig.address}
-                  {activeConfig.port ? `:${activeConfig.port}` : ''}
-                </span>
-              </div>
-            )}
+            {activeConfig && (() => {
+              const proto = (activeConfig.is_remote ? activeConfig.remote_protocol : exportData.protocol) || exportData.protocol;
+              const isWG = !activeConfig.is_remote && (proto === 'wireguard' || proto === 'amneziawg');
+              const isOvpn = !activeConfig.is_remote && proto === 'openvpn';
+              const isMobileConfig = !activeConfig.is_remote && activeConfig.filename.toLowerCase().endsWith('.mobileconfig');
+              const canDownloadFile = isWG || isOvpn || isMobileConfig;
+              const downloadLabel = isOvpn ? t.clients.downloadOvpn : isWG ? t.clients.downloadConf : t.download;
 
-            {qrUrl && (
-              <div className="flex justify-center rounded-lg border border-hairline bg-subtle p-4">
-                <img src={qrUrl} alt="Client QR" className="h-52 w-52 rounded-md bg-white p-2" />
-              </div>
-            )}
+              let securityLabel = (exportData.security || '').toUpperCase();
+              let networkLabel = (exportData.network || '').toUpperCase();
+              let missingRealityKey = false;
+              if (activeConfig.share_uri && activeConfig.share_uri.includes('?')) {
+                try {
+                  const parsed = new URL(activeConfig.share_uri);
+                  const secQ = parsed.searchParams.get('security');
+                  const typeQ = parsed.searchParams.get('type');
+                  if (secQ) securityLabel = secQ.toUpperCase();
+                  if (typeQ) networkLabel = typeQ.toUpperCase();
+                  if (secQ === 'reality' && (!parsed.searchParams.get('pbk') || !parsed.searchParams.get('sni'))) {
+                    missingRealityKey = true;
+                  }
+                } catch {
+                }
+              }
+              const warnings = [...(exportData.warnings ?? [])];
+              if (missingRealityKey && warnings.length === 0) {
+                warnings.push(t.clients.missingRealityKeysWarn);
+              }
 
-            {activeConfig && (
-              <div className="space-y-2">
-                <pre
-                  dir="ltr"
-                  className="max-h-48 overflow-auto rounded-md border border-hairline bg-panel p-3 font-mono text-[11px] text-emerald-600 dark:text-emerald-400 whitespace-pre-wrap break-all"
-                >
-                  {activeConfig.content}
-                </pre>
-                <div className="flex flex-wrap justify-end gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => handleCopy('cfg', activeConfig.content)}
-                  >
-                    {copiedKey === 'cfg' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copiedKey === 'cfg' ? t.copied : t.copy}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={() => handleDownload(activeConfig.filename, activeConfig.content)}
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    {t.clients.downloadConf}
-                  </Button>
+              return (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-panel px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge tone="emerald">{proto.toUpperCase()}</Badge>
+                      {securityLabel && securityLabel !== 'NONE' && (
+                        <Badge tone={securityLabel === 'REALITY' ? 'amber' : 'neutral'}>{securityLabel}</Badge>
+                      )}
+                      {securityLabel === 'NONE' && <Badge tone="neutral">NONE</Badge>}
+                      {networkLabel && <Badge tone="neutral">{networkLabel}</Badge>}
+                      {activeConfig.label && (
+                        <span className="ms-1 font-medium text-ink">{activeConfig.label}</span>
+                      )}
+                    </div>
+                    {activeConfig.address && (
+                      <span dir="ltr" className="font-mono text-emerald-600 dark:text-emerald-400">
+                        {activeConfig.address}
+                        {activeConfig.port ? `:${activeConfig.port}` : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  {warnings.length > 0 && (
+                    <div className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div className="space-y-0.5">
+                        {warnings.map((w, idx) => (
+                          <div key={idx}>{w}</div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {qrUrl && (
+                    <div className="flex justify-center rounded-lg border border-hairline bg-subtle p-4">
+                      <img src={qrUrl} alt="Client QR" className="h-52 w-52 rounded-md bg-white p-2" />
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <pre
+                      dir="ltr"
+                      className="max-h-40 overflow-auto rounded-md border border-hairline bg-panel p-3 font-mono text-[11px] leading-relaxed text-emerald-600 dark:text-emerald-400 whitespace-pre-wrap break-all"
+                    >
+                      {activeConfig.content}
+                    </pre>
+                    <div className="flex flex-wrap justify-end gap-2">
+                      <Button
+                        size="sm"
+                        variant={copiedKey === 'cfg' ? 'primary' : 'secondary'}
+                        onClick={() => handleCopy('cfg', activeConfig.content)}
+                      >
+                        {copiedKey === 'cfg' ? (
+                          <Check className="h-3.5 w-3.5" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedKey === 'cfg' ? t.copied : t.copy}
+                      </Button>
+                      {canDownloadFile && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => handleDownload(activeConfig.filename, activeConfig.content)}
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          {downloadLabel}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="border-t border-hairline pt-3">
               <label className="mb-1 block text-xs font-medium text-inkSecondary">{t.clients.subLink}</label>

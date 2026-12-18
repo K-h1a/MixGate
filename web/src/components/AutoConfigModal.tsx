@@ -43,7 +43,7 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
   const [primaryPort, setPrimaryPort] = useState('');
   const [secondaryPort, setSecondaryPort] = useState('');
   const [tunnelListenPort, setTunnelListenPort] = useState('');
-  const [tunnelMode, setTunnelMode] = useState<TunnelMode>('tcp_mux');
+  const [tunnelMode, setTunnelMode] = useState<TunnelMode>('tcpmux');
   const [mtu, setMtu] = useState('1380');
   const [dns, setDns] = useState('1.1.1.1, 8.8.8.8');
   const [realitySni, setRealitySni] = useState('www.microsoft.com');
@@ -103,10 +103,12 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
   );
 
   const tunnelModeOptions: SelectOption[] = [
-    { value: 'tcp_mux', label: t.nodes.modeTcpMux },
-    { value: 'udp_reverse', label: t.nodes.modeUdpReverse },
-    { value: 'udp_direct', label: t.nodes.modeUdpDirect },
-    { value: 'faketcp', label: t.nodes.modeFakeTcp },
+    { value: 'tcpmux', label: t.nodes.modeTcpMux },
+    { value: 'tcp', label: t.nodes.modeTcp },
+    { value: 'wssmux', label: t.nodes.modeWssMux },
+    { value: 'stealth', label: t.nodes.modeStealth },
+    { value: 'udp_kcp', label: t.nodes.modeUdpKcp },
+    { value: 'direct', label: t.nodes.modeUdpDirect },
   ];
 
   const analyzeMutation = useMutation({

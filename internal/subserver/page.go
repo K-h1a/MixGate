@@ -376,6 +376,7 @@ const pageHTML = `<!doctype html>
 </div>
 <div class="foot">{{.Brand}}</div>
 </div>
+<div class="toast" id="mg-toast" role="status" aria-live="polite"></div>
 <script nonce="{{.Nonce}}">{{.Script}}</script>
 </body>
 </html>

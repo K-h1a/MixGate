@@ -177,6 +177,13 @@ func (d *FlappingDetector) Observe(publicKey, endpointIP string, now time.Time) 
 	return distinct, false
 }
 
+type EngineStatus struct {
+	Running    bool
+	Interfaces int
+	Peers      int
+	LastError  string
+}
+
 type Manager struct {
 	driver    Driver
 	pbrDriver PBRDriver
@@ -186,6 +193,7 @@ type Manager struct {
 	active     map[string]InterfaceSpec
 	activePBR  map[int64]PBRBridgeSpec
 	peerLookup map[string]PeerSpec
+	lastError  string
 }
 
 func NewManager(driver Driver) *Manager {
@@ -226,6 +234,14 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			mtu = 1420
 		}
 		addrCIDR := settings.AddressCIDR
+		if addrCIDR == "" {
+			var legacy struct {
+				SubnetCIDR string `json:"subnet_cidr"`
+			}
+			if _ = json.Unmarshal(inb.Settings, &legacy); legacy.SubnetCIDR != "" {
+				addrCIDR = legacy.SubnetCIDR
+			}
+		}
 		if addrCIDR == "" {
 			addrCIDR = "10.66.66.1/24"
 		}
@@ -297,7 +313,51 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 
 	m.active = desired
 	m.peerLookup = newLookup
+	if firstErr != nil {
+		m.lastError = firstErr.Error()
+	} else {
+		m.lastError = ""
+	}
 	return firstErr
+}
+
+func (m *Manager) Status() EngineStatus {
+	m.mu.Lock()
+	activeCount := len(m.active)
+	peerCount := len(m.peerLookup)
+	lastErr := m.lastError
+	ifaces := make([]string, 0, len(m.active))
+	for name := range m.active {
+		ifaces = append(ifaces, name)
+	}
+	m.mu.Unlock()
+
+	if activeCount == 0 {
+		return EngineStatus{
+			Running:    false,
+			Interfaces: 0,
+			Peers:      0,
+			LastError:  lastErr,
+		}
+	}
+
+	verifiedPeers := 0
+	anyVerified := false
+	for _, name := range ifaces {
+		if obs, err := m.driver.ListPeers(name); err == nil {
+			anyVerified = true
+			verifiedPeers += len(obs)
+		}
+	}
+	if anyVerified {
+		peerCount = verifiedPeers
+	}
+	return EngineStatus{
+		Running:    anyVerified || lastErr == "",
+		Interfaces: activeCount,
+		Peers:      peerCount,
+		LastError:  lastErr,
+	}
 }
 
 func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.FlappingEvent) {

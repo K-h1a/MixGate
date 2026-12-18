@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Check,
@@ -9,6 +10,9 @@ import {
   Clock,
   Copy,
   Dice5,
+  Globe,
+  Loader2,
+  Lock,
   Network,
   Pencil,
   Plus,
@@ -20,6 +24,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { formatBytes } from '../lib/utils';
 import type {
@@ -27,11 +32,12 @@ import type {
   NodeServer,
   TunnelItem,
   TunnelMode,
-  TunnelProtocol,
+  TunnelPreset,
+  TunnelTestResponse,
 } from '../types';
 import { Badge, Button, Card, Input, Modal, UnitInput } from '../components/ui/Primitives';
 import { Select, type SelectOption } from '../components/ui/Select';
-import { Accordion, SegmentedControl, Switch } from '../components/ui/Controls';
+import { Accordion, Switch } from '../components/ui/Controls';
 import { NodePanelsTab } from '../components/NodePanelsTab';
 
 type NodesTab = 'servers' | 'mixel' | 'tunnels' | 'panels';
@@ -40,14 +46,65 @@ function randomPort(): number {
   return Math.floor(Math.random() * 40000) + 12000;
 }
 
-function defaultMtuForMode(mode: TunnelMode): number {
-  if (mode === 'udp_direct') return 1420;
-  if (mode === 'udp_reverse') return 1340;
-  return 1280;
+function normalizeUiTunnelMode(mode: string): TunnelMode {
+  switch (mode) {
+    case 'tcp':
+      return 'tcp';
+    case 'tcpmux':
+    case 'tcp_mux':
+    case 'faketcp':
+      return 'tcpmux';
+    case 'ws':
+      return 'ws';
+    case 'wss':
+      return 'wss';
+    case 'wsmux':
+      return 'wsmux';
+    case 'wssmux':
+      return 'wssmux';
+    case 'stealth':
+      return 'stealth';
+    case 'udp_kcp':
+    case 'udp_reverse':
+      return 'udp_kcp';
+    case 'direct':
+    case 'udp_direct':
+      return 'direct';
+    default:
+      return 'tcpmux';
+  }
 }
 
-function isTcpInboundProtocol(proto: string): boolean {
-  return ['vless', 'vmess', 'trojan', 'mtproto', 'socks5', 'http'].includes(proto);
+function formatTransportBadge(mode: string): string {
+  switch (normalizeUiTunnelMode(mode)) {
+    case 'tcpmux':
+      return 'TCP-Mux';
+    case 'tcp':
+      return 'TCP';
+    case 'wssmux':
+      return 'WSS-Mux';
+    case 'wsmux':
+      return 'WS-Mux';
+    case 'wss':
+      return 'WSS';
+    case 'ws':
+      return 'WS';
+    case 'stealth':
+      return 'Stealth';
+    case 'udp_kcp':
+      return 'KCP';
+    case 'direct':
+      return 'Direct';
+    default:
+      return mode.toUpperCase();
+  }
+}
+
+function defaultMtuForMode(mode: TunnelMode): number {
+  const norm = normalizeUiTunnelMode(mode);
+  if (norm === 'direct') return 1420;
+  if (norm === 'udp_kcp') return 1340;
+  return 1280;
 }
 
 function isUdpInboundProtocol(proto: string): boolean {
@@ -68,21 +125,29 @@ export function NodesPage() {
   const [enrollError, setEnrollError] = useState('');
   const [expandedNodeErr, setExpandedNodeErr] = useState<number | null>(null);
 
+  const [testingTunnelId, setTestingTunnelId] = useState<number | null>(null);
+  const [tunnelTestResults, setTunnelTestResults] = useState<Record<number, TunnelTestResponse>>({});
+
   const [tunnelModalOpen, setTunnelModalOpen] = useState(false);
   const [editingTunnel, setEditingTunnel] = useState<TunnelItem | null>(null);
   const [tunName, setTunName] = useState('');
   const [tunIranId, setTunIranId] = useState('');
   const [tunForeignId, setTunForeignId] = useState('');
   const [tunInboundId, setTunInboundId] = useState('');
-  const [tunMode, setTunMode] = useState<TunnelMode>('tcp_mux');
-  const [tunProtocol, setTunProtocol] = useState<TunnelProtocol>('udp');
-  const [tunListenPort, setTunListenPort] = useState('51820');
-  const [tunTargetPort, setTunTargetPort] = useState('51820');
+  const [tunMode, setTunMode] = useState<TunnelMode>('tcpmux');
+  const [tunPreset, setTunPreset] = useState<TunnelPreset>('balanced');
+  const [tunCarryTcp, setTunCarryTcp] = useState(true);
+  const [tunCarryUdp, setTunCarryUdp] = useState(false);
+  const [tunListenPort, setTunListenPort] = useState('44300');
+  const [tunTargetPort, setTunTargetPort] = useState('443');
   const [tunTransportPort, setTunTransportPort] = useState('0');
   const [tunMtu, setTunMtu] = useState('1280');
-  const [tunKeepalive, setTunKeepalive] = useState('25');
-  const [tunMuxConns, setTunMuxConns] = useState('4');
-  const [tunObfsTls, setTunObfsTls] = useState(true);
+  const [tunHeartbeat, setTunHeartbeat] = useState('20');
+  const [tunMuxConns, setTunMuxConns] = useState('2');
+  const [tunConnPool, setTunConnPool] = useState('4');
+  const [tunChanSize, setTunChanSize] = useState('256');
+  const [tunNoDelay, setTunNoDelay] = useState(true);
+  const [tunWsPath, setTunWsPath] = useState('');
   const [tunAutoHost, setTunAutoHost] = useState(true);
   const [tunError, setTunError] = useState('');
 
@@ -136,14 +201,19 @@ export function NodesPage() {
         foreign_node_id: Number(tunForeignId),
         inbound_id: tunInboundId ? Number(tunInboundId) : null,
         mode: tunMode,
-        protocol: tunMode === 'udp_direct' ? tunProtocol : ('udp' as TunnelProtocol),
+        preset: tunPreset,
+        carry_tcp: tunCarryTcp,
+        carry_udp: tunCarryUdp,
         listen_port: Number(tunListenPort),
         target_port: Number(tunTargetPort),
-        transport_port: tunMode === 'udp_direct' ? 0 : Number(tunTransportPort) || 0,
+        transport_port: Number(tunTransportPort) || 0,
         mtu: Number(tunMtu) || defaultMtuForMode(tunMode),
-        keepalive_sec: tunMode === 'udp_direct' ? 25 : Number(tunKeepalive) || 25,
-        mux_conns: tunMode === 'tcp_mux' ? Number(tunMuxConns) || 4 : 4,
-        obfs_tls: tunMode === 'tcp_mux' ? tunObfsTls : false,
+        heartbeat_sec: Number(tunHeartbeat) || 20,
+        mux_conns: Number(tunMuxConns) || 2,
+        connection_pool: Number(tunConnPool) || 4,
+        channel_size: Number(tunChanSize) || 256,
+        nodelay: tunNoDelay,
+        ws_path: tunWsPath.trim() || undefined,
         auto_create_host: Boolean(tunInboundId) && tunAutoHost,
       };
       if (editingTunnel) {
@@ -180,6 +250,30 @@ export function NodesPage() {
     },
   });
 
+  const handleTestTunnel = async (tunnelId: number) => {
+    setTestingTunnelId(tunnelId);
+    try {
+      const res = await api.testTunnel(tunnelId);
+      setTunnelTestResults((prev) => ({ ...prev, [tunnelId]: res }));
+      queryClient.invalidateQueries({ queryKey: ['tunnels'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
+    } catch (err) {
+      setTunnelTestResults((prev) => ({
+        ...prev,
+        [tunnelId]: {
+          reachable: false,
+          target_port_open: false,
+          latency_ms: 0,
+          jitter_ms: 0,
+          packet_loss: 100,
+          error: err instanceof ApiError ? err.message : 'Link test failed',
+        },
+      }));
+    } finally {
+      setTestingTunnelId(null);
+    }
+  };
+
   useEffect(() => {
     if (!enrollData) {
       setRemainingSec(0);
@@ -195,11 +289,10 @@ export function NodesPage() {
   }, [enrollData]);
 
   const handleCopy = async (text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
-    } catch {
     }
   };
 
@@ -251,6 +344,46 @@ export function NodesPage() {
     [filteredInbounds, t],
   );
 
+  const presetOptions: SelectOption[] = [
+    { value: 'balanced', label: t.nodes.presetBalanced },
+    { value: 'turbo', label: t.nodes.presetTurbo },
+    { value: 'aggressive', label: t.nodes.presetAggressive },
+    { value: 'throughput', label: t.nodes.presetThroughput },
+  ];
+
+  const applyPresetDefaults = (preset: TunnelPreset) => {
+    setTunPreset(preset);
+    if (preset === 'turbo') {
+      setTunConnPool('8');
+      setTunChanSize('512');
+      setTunMuxConns('4');
+      setTunHeartbeat('10');
+      setTunNoDelay(true);
+      setTunMtu('1280');
+    } else if (preset === 'aggressive') {
+      setTunConnPool('16');
+      setTunChanSize('1024');
+      setTunMuxConns('6');
+      setTunHeartbeat('8');
+      setTunNoDelay(true);
+      setTunMtu('1240');
+    } else if (preset === 'throughput') {
+      setTunConnPool('8');
+      setTunChanSize('1024');
+      setTunMuxConns('4');
+      setTunHeartbeat('25');
+      setTunNoDelay(false);
+      setTunMtu('1400');
+    } else {
+      setTunConnPool('4');
+      setTunChanSize('256');
+      setTunMuxConns('2');
+      setTunHeartbeat('20');
+      setTunNoDelay(true);
+      setTunMtu('1280');
+    }
+  };
+
   const openEnrollModal = (role: 'node_mix' | 'mixel') => {
     setEnrollTargetType(role);
     setNodeName('');
@@ -265,16 +398,14 @@ export function NodesPage() {
     setTunIranId(mixelNodes[0] ? String(mixelNodes[0].id) : '');
     setTunForeignId(vpnNodes[0] ? String(vpnNodes[0].id) : '');
     setTunInboundId('');
-    setTunMode('tcp_mux');
-    setTunProtocol('udp');
-    const rp = String(randomPort());
-    setTunListenPort(rp);
-    setTunTargetPort('51820');
+    setTunMode('tcpmux');
+    applyPresetDefaults('balanced');
+    setTunCarryTcp(true);
+    setTunCarryUdp(false);
+    setTunListenPort(String(randomPort()));
+    setTunTargetPort('443');
     setTunTransportPort('0');
-    setTunMtu('1280');
-    setTunKeepalive('25');
-    setTunMuxConns('4');
-    setTunObfsTls(true);
+    setTunWsPath('');
     setTunAutoHost(true);
     setTunError('');
     setTunnelModalOpen(true);
@@ -286,25 +417,36 @@ export function NodesPage() {
     setTunIranId(String(tun.iran_node_id));
     setTunForeignId(String(tun.foreign_node_id));
     setTunInboundId(tun.inbound_id ? String(tun.inbound_id) : '');
-    setTunMode(tun.mode);
-    setTunProtocol(tun.protocol || 'udp');
+    setTunMode(normalizeUiTunnelMode(tun.mode));
+    setTunPreset((tun.config?.preset as TunnelPreset) || 'balanced');
+    const cTcp = tun.config?.carry_tcp ?? (tun.protocol !== 'udp');
+    const cUdp = tun.config?.carry_udp ?? (tun.protocol === 'udp' || tun.protocol === 'both');
+    setTunCarryTcp(cTcp);
+    setTunCarryUdp(cUdp);
     setTunListenPort(String(tun.listen_port));
     setTunTargetPort(String(tun.target_port));
     setTunTransportPort(String(tun.transport_port));
     setTunMtu(String(tun.mtu));
-    setTunKeepalive(String(tun.keepalive_sec));
-    setTunMuxConns(String(tun.config?.mux_conns || 4));
-    setTunObfsTls(Boolean(tun.config?.obfs_tls));
+    setTunHeartbeat(String(tun.config?.heartbeat_sec || tun.keepalive_sec || 20));
+    setTunMuxConns(String(tun.config?.mux_conns || 2));
+    setTunConnPool(String(tun.config?.connection_pool || 4));
+    setTunChanSize(String(tun.config?.channel_size || 256));
+    setTunNoDelay(tun.config?.nodelay ?? true);
+    setTunWsPath(tun.config?.ws_path || '');
     setTunAutoHost(Boolean(tun.config?.auto_host_id));
     setTunError('');
     setTunnelModalOpen(true);
   };
 
-  const modeCards: { id: TunnelMode; title: string; desc: string; icon: typeof Zap; udpOnly: boolean }[] = [
-    { id: 'udp_direct', title: t.nodes.modeUdpDirect, desc: t.nodes.modeUdpDirectDesc, icon: Zap, udpOnly: false },
-    { id: 'udp_reverse', title: t.nodes.modeUdpReverse, desc: t.nodes.modeUdpReverseDesc, icon: Radio, udpOnly: true },
-    { id: 'tcp_mux', title: t.nodes.modeTcpMux, desc: t.nodes.modeTcpMuxDesc, icon: Shield, udpOnly: true },
-    { id: 'faketcp', title: t.nodes.modeFakeTcp, desc: t.nodes.modeFakeTcpDesc, icon: Network, udpOnly: true },
+  const isWsFamily = tunMode === 'ws' || tunMode === 'wss' || tunMode === 'wsmux' || tunMode === 'wssmux';
+
+  const modeCards: { id: TunnelMode; title: string; desc: string; icon: typeof Zap; matchWs?: boolean }[] = [
+    { id: 'tcpmux', title: t.nodes.modeTcpMux, desc: t.nodes.modeTcpMuxDesc, icon: Shield },
+    { id: 'tcp', title: t.nodes.modeTcp, desc: t.nodes.modeTcpDesc, icon: Zap },
+    { id: 'wssmux', title: t.nodes.modeWs, desc: t.nodes.modeWssMuxDesc, icon: Globe, matchWs: true },
+    { id: 'stealth', title: t.nodes.modeStealth, desc: t.nodes.modeStealthDesc, icon: Lock },
+    { id: 'udp_kcp', title: t.nodes.modeUdpKcp, desc: t.nodes.modeUdpKcpDesc, icon: Radio },
+    { id: 'direct', title: t.nodes.modeUdpDirect, desc: t.nodes.modeUdpDirectDesc, icon: Network },
   ];
 
   const statusTone = (status: string): 'emerald' | 'amber' | 'rose' | 'neutral' => {
@@ -410,39 +552,37 @@ export function NodesPage() {
           </span>
         </div>
 
-        {isMixel && (
-          <div className="mt-2.5">
-            <button
-              type="button"
-              onClick={() => setExpandedNodeErr(expanded ? null : node.id)}
-              className="flex w-full items-center justify-between rounded-md border border-hairline bg-subtle px-3 py-1.5 text-xs text-inkSecondary hover:border-hairlineHover hover:text-ink"
+        <div className="mt-2.5">
+          <button
+            type="button"
+            onClick={() => setExpandedNodeErr(expanded ? null : node.id)}
+            className="flex w-full items-center justify-between rounded-md border border-hairline bg-subtle px-3 py-1.5 text-xs text-inkSecondary hover:border-hairlineHover hover:text-ink"
+          >
+            <span className="flex items-center gap-1.5">
+              <AlertTriangle
+                className={`h-3.5 w-3.5 ${node.error_logs.length > 0 ? 'text-amber-500' : 'text-inkMuted'}`}
+              />
+              {t.info.errorLogs} ({node.error_logs.length})
+            </span>
+            {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          </button>
+          {expanded && (
+            <div
+              dir="ltr"
+              className="mt-2 max-h-28 overflow-y-auto rounded-md border border-hairline bg-panel p-2 font-mono text-[11px] text-inkSecondary"
             >
-              <span className="flex items-center gap-1.5">
-                <AlertTriangle
-                  className={`h-3.5 w-3.5 ${node.error_logs.length > 0 ? 'text-amber-500' : 'text-inkMuted'}`}
-                />
-                {t.info.errorLogs} ({node.error_logs.length})
-              </span>
-              {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-            </button>
-            {expanded && (
-              <div
-                dir="ltr"
-                className="mt-2 max-h-28 overflow-y-auto rounded-md border border-hairline bg-panel p-2 font-mono text-[11px] text-inkSecondary"
-              >
-                {node.error_logs.length === 0 ? (
-                  <div className="text-inkMuted">{t.info.noErrors}</div>
-                ) : (
-                  node.error_logs.map((line, idx) => (
-                    <div key={idx} className="border-b border-hairline py-1 last:border-0">
-                      {line}
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-          </div>
-        )}
+              {node.error_logs.length === 0 ? (
+                <div className="text-inkMuted">{t.info.noErrors}</div>
+              ) : (
+                node.error_logs.map((line, idx) => (
+                  <div key={idx} className="border-b border-hairline py-1 last:border-0 break-all">
+                    {line}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
       </Card>
     );
   };
@@ -518,94 +658,156 @@ export function NodesPage() {
 
       {tab === 'tunnels' && (
         <div className="space-y-3">
-          {tunnels.map((tun) => (
-            <Card key={tun.id} className="p-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <Badge tone={statusTone(tun.status)}>{statusLabel(tun.status)}</Badge>
-                  <span className="text-sm font-semibold text-ink">{tun.name}</span>
-                  {tun.inbound_tag && (
-                    <Badge tone="neutral">
-                      {tun.inbound_tag} ({tun.inbound_protocol})
-                    </Badge>
-                  )}
+          {tunnels.map((tun) => {
+            const carryTcp = tun.config?.carry_tcp ?? (tun.protocol !== 'udp');
+            const carryUdp = tun.config?.carry_udp ?? (tun.protocol === 'udp' || tun.protocol === 'both');
+            const presetName = tun.config?.preset || 'balanced';
+            const testRes = tunnelTestResults[tun.id];
+            const isTesting = testingTunnelId === tun.id;
+
+            return (
+              <Card key={tun.id} className="p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone={statusTone(tun.status)}>{statusLabel(tun.status)}</Badge>
+                    <span className="text-sm font-semibold text-ink">{tun.name}</span>
+                    <Badge tone="neutral">:{tun.transport_port}</Badge>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={isTesting}
+                      onClick={() => handleTestTunnel(tun.id)}
+                    >
+                      {isTesting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Activity className="h-3.5 w-3.5 text-emerald-500" />
+                      )}
+                      {isTesting ? t.nodes.testingLink : t.nodes.testLink}
+                    </Button>
+                    <Switch
+                      checked={tun.enabled}
+                      onChange={() => toggleTunnelMutation.mutate(tun.id)}
+                    />
+                    <Button size="sm" variant="secondary" onClick={() => openEditTunnelModal(tun)}>
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      onClick={() => {
+                        if (window.confirm(`${t.nodes.deleteTunnelConfirm} "${tun.name}"?`)) {
+                          deleteTunnelMutation.mutate(tun.id);
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Switch
-                    checked={tun.enabled}
-                    onChange={() => toggleTunnelMutation.mutate(tun.id)}
-                  />
-                  <Button size="sm" variant="secondary" onClick={() => openEditTunnelModal(tun)}>
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    onClick={() => {
-                      if (window.confirm(`${t.nodes.deleteTunnelConfirm} "${tun.name}"?`)) {
-                        deleteTunnelMutation.mutate(tun.id);
-                      }
-                    }}
+
+                <div className="grid gap-3 md:grid-cols-3 md:items-center">
+                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-3">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-600 dark:text-amber-400">
+                        {t.nodes.iranEntry}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {carryTcp && <Badge tone="emerald">TCP</Badge>}
+                        {carryUdp && <Badge tone="amber">UDP</Badge>}
+                      </div>
+                    </div>
+                    <div className="mt-1 text-xs font-semibold text-ink">
+                      {tun.iran_node_name || `#${tun.iran_node_id}`}
+                    </div>
+                    <div dir="ltr" className="mt-0.5 font-mono text-[11px] text-inkSecondary">
+                      {tun.iran_node_host || '0.0.0.0'}:{tun.listen_port}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col items-center justify-center rounded-lg border border-hairline bg-subtle p-3 text-center">
+                    <div className="flex flex-wrap items-center justify-center gap-1.5">
+                      <Badge tone="emerald">{formatTransportBadge(tun.mode)}</Badge>
+                      <Badge tone="neutral">{presetName}</Badge>
+                    </div>
+                    <div dir="ltr" className="mt-2 flex flex-wrap items-center justify-center gap-2 font-mono text-[11px]">
+                      <span className="text-ink font-semibold">{tun.latency_ms.toFixed(1)} ms</span>
+                      <span className="text-inkMuted">·</span>
+                      <span
+                        className={
+                          tun.packet_loss >= 20
+                            ? 'font-semibold text-rose-600 dark:text-rose-400'
+                            : 'text-inkSecondary'
+                        }
+                      >
+                        {tun.packet_loss.toFixed(0)}% loss
+                      </span>
+                    </div>
+                    <div dir="ltr" className="mt-1 flex items-center justify-center gap-3 font-mono text-[11px]">
+                      <span className="text-emerald-600 dark:text-emerald-400">↓ {formatBytes(tun.rx_bytes)}</span>
+                      <span className="text-sky-600 dark:text-sky-400">↑ {formatBytes(tun.tx_bytes)}</span>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
+                        {t.nodes.kharejExit}
+                      </span>
+                      {tun.inbound_tag && (
+                        <Badge tone="neutral">
+                          {tun.inbound_tag} ({tun.inbound_protocol})
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="mt-1 flex items-center gap-1.5 text-xs font-semibold text-ink">
+                      <ArrowRight className="h-3.5 w-3.5 text-emerald-500 rtl:rotate-180" />
+                      <span>{tun.foreign_node_name || `#${tun.foreign_node_id}`}</span>
+                    </div>
+                    <div dir="ltr" className="mt-0.5 font-mono text-[11px] text-inkSecondary">
+                      {tun.foreign_node_host || '127.0.0.1'}:{tun.target_port}
+                    </div>
+                  </div>
+                </div>
+
+                {testRes && (
+                  <div
+                    className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-xs ${
+                      testRes.reachable && testRes.target_port_open
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : testRes.reachable
+                          ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    }`}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </div>
-
-              <div
-                dir="ltr"
-                className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-subtle px-3.5 py-2.5 font-mono text-xs"
-              >
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-amber-600 dark:text-amber-400">
-                    {tun.iran_node_name || `#${tun.iran_node_id}`}
-                  </span>
-                  <span className="text-inkMuted">:{tun.listen_port}</span>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                  <span className="text-inkMuted">──[</span>
-                  <Badge tone="emerald">{tun.mode}</Badge>
-                  <span className="text-inkSecondary">{tun.latency_ms.toFixed(1)} ms</span>
-                  <span className="text-inkMuted">|</span>
-                  <span
-                    className={
-                      tun.packet_loss >= 20
-                        ? 'text-rose-600 dark:text-rose-400 font-semibold'
-                        : 'text-inkSecondary'
-                    }
-                  >
-                    {tun.packet_loss.toFixed(0)}% loss
-                  </span>
-                  <span className="text-inkMuted">|</span>
-                  <span className="text-inkMuted">
-                    ↓{formatBytes(tun.rx_bytes)} ↑{formatBytes(tun.tx_bytes)}
-                  </span>
-                  <span className="text-inkMuted">]──</span>
-                  <ArrowRight className="h-3.5 w-3.5 text-emerald-500" />
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                    {tun.foreign_node_name || `#${tun.foreign_node_id}`}
-                  </span>
-                  <span className="text-inkMuted">:{tun.target_port}</span>
-                </div>
-              </div>
-
-              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-inkMuted">
-                <div dir="ltr" className="flex flex-wrap items-center gap-3 font-mono">
-                  <span>MTU: {tun.mtu}B</span>
-                  <span>Keepalive: {tun.keepalive_sec}s</span>
-                  <span>Transport: :{tun.transport_port}</span>
-                  <span>Proto: {tun.protocol.toUpperCase()}</span>
-                </div>
-                {tun.last_error && (
-                  <span className="text-rose-600 dark:text-rose-400">{tun.last_error}</span>
+                    <span className="font-medium">
+                      {testRes.reachable && testRes.target_port_open
+                        ? t.nodes.linkOk
+                        : testRes.reachable
+                          ? t.nodes.linkTargetClosed
+                          : t.nodes.linkFailed}
+                    </span>
+                    <span dir="ltr" className="font-mono text-[11px]">
+                      {testRes.reachable
+                        ? `${testRes.latency_ms.toFixed(1)} ms${testRes.error ? ` · ${testRes.error}` : ''}`
+                        : testRes.error || testRes.detail || 'unreachable'}
+                    </span>
+                  </div>
                 )}
-              </div>
-            </Card>
-          ))}
+
+                {tun.last_error && !testRes && (
+                  <div className="mt-2 flex items-center gap-1.5 text-[11px] text-rose-600 dark:text-rose-400">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span dir="ltr" className="font-mono break-all">
+                      {tun.last_error}
+                    </span>
+                  </div>
+                )}
+              </Card>
+            );
+          })}
           {tunnels.length === 0 && (
             <Card className="p-8 text-center text-xs text-inkMuted">{t.nodes.noTunnels}</Card>
           )}
@@ -691,12 +893,11 @@ export function NodesPage() {
               </div>
 
               <div className="flex justify-end gap-2">
-                <Button variant="secondary" onClick={() => handleCopy(enrollData.command)}>
-                  {copied ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-500" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
+                <Button
+                  variant={copied ? 'primary' : 'secondary'}
+                  onClick={() => handleCopy(enrollData.command)}
+                >
+                  {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   {copied ? t.copied : t.copy}
                 </Button>
                 <Button onClick={() => setEnrollModalOpen(false)}>{t.close}</Button>
@@ -784,18 +985,8 @@ export function NodesPage() {
                 const found = filteredInbounds.find((i) => String(i.id) === v);
                 if (found) {
                   setTunTargetPort(String(found.listen_port));
-                  if (isTcpInboundProtocol(found.protocol)) {
-                    setTunMode('udp_direct');
-                    setTunProtocol('tcp');
-                    if (!editingTunnel) {
-                      setTunMtu(String(defaultMtuForMode('udp_direct')));
-                    }
-                  } else if (isUdpInboundProtocol(found.protocol)) {
-                    setTunProtocol('udp');
-                    if (!editingTunnel) {
-                      setTunMtu(String(defaultMtuForMode(tunMode)));
-                    }
-                  }
+                  setTunCarryTcp(true);
+                  setTunCarryUdp(isUdpInboundProtocol(found.protocol));
                 }
               }}
               options={inboundOptions}
@@ -815,27 +1006,31 @@ export function NodesPage() {
           )}
 
           <div>
-            <label className="mb-2 block text-xs font-medium text-inkSecondary">
-              {t.nodes.tunnelMode}
-            </label>
-            <div className="grid gap-2.5 sm:grid-cols-2">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-inkSecondary">{t.nodes.tunnelMode}</label>
+              <Badge tone="neutral">{t.nodes.udpOnlyBadge}</Badge>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
               {modeCards.map((mc) => {
                 const Icon = mc.icon;
-                const active = tunMode === mc.id;
+                const active = mc.matchWs ? isWsFamily : tunMode === mc.id;
                 return (
                   <button
                     key={mc.id}
                     type="button"
                     onClick={() => {
-                      setTunMode(mc.id);
-                      if (mc.id !== 'udp_direct') {
-                        setTunProtocol('udp');
+                      if (mc.matchWs) {
+                        if (!isWsFamily) {
+                          setTunMode('wssmux');
+                        }
+                      } else {
+                        setTunMode(mc.id);
                       }
                       if (!editingTunnel) {
                         setTunMtu(String(defaultMtuForMode(mc.id)));
                       }
                     }}
-                    className={`flex items-start gap-2.5 rounded-lg border p-3 text-start transition-colors ${
+                    className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-start transition-colors ${
                       active
                         ? 'border-emerald-500 bg-emerald-500/10'
                         : 'border-hairline bg-subtle hover:border-hairlineHover'
@@ -847,19 +1042,54 @@ export function NodesPage() {
                       }`}
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-semibold text-ink">{mc.title}</span>
-                        {mc.udpOnly && (
-                          <Badge tone="neutral" className="text-[10px] py-0">
-                            {t.nodes.udpOnlyBadge}
-                          </Badge>
-                        )}
-                      </div>
+                      <div className="text-xs font-semibold text-ink">{mc.title}</div>
                       <div className="mt-0.5 text-[11px] text-inkMuted">{mc.desc}</div>
                     </div>
                   </button>
                 );
               })}
+            </div>
+            {isWsFamily && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-md border border-hairline bg-subtle px-3 py-2">
+                {(['ws', 'wss', 'wsmux', 'wssmux'] as TunnelMode[]).map((variant) => (
+                  <Button
+                    key={variant}
+                    type="button"
+                    size="sm"
+                    variant={tunMode === variant ? 'primary' : 'secondary'}
+                    onClick={() => setTunMode(variant)}
+                  >
+                    {formatTransportBadge(variant)}
+                  </Button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {t.nodes.preset}
+              </label>
+              <Select
+                value={tunPreset}
+                onChange={(v) => applyPresetDefaults(v as TunnelPreset)}
+                options={presetOptions}
+              />
+            </div>
+            <div className="space-y-2 rounded-md border border-hairline bg-subtle p-2.5">
+              <Switch
+                checked={tunCarryTcp}
+                onChange={setTunCarryTcp}
+                label={t.nodes.carryTcp}
+                description={t.nodes.carryTcpHint}
+              />
+              <Switch
+                checked={tunCarryUdp}
+                onChange={setTunCarryUdp}
+                label={t.nodes.carryUdp}
+                description={t.nodes.carryUdpHint}
+              />
             </div>
           </div>
 
@@ -898,9 +1128,23 @@ export function NodesPage() {
               />
               <p className="mt-1 text-[11px] text-inkMuted">{t.nodes.targetPortHint}</p>
             </div>
+          </div>
 
-            {tunMode !== 'udp_direct' && (
-              <>
+          <Accordion title={t.nodes.advancedOptions} defaultOpen={false}>
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.nodes.transportPort}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="number"
+                    value={tunTransportPort}
+                    onChange={(e) => setTunTransportPort(e.target.value)}
+                  />
+                  <p className="mt-1 text-[11px] text-inkMuted">{t.nodes.transportPortHint}</p>
+                </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-inkSecondary">
                     {t.nodes.mtu}
@@ -912,100 +1156,75 @@ export function NodesPage() {
                     value={tunMtu}
                     onChange={(e) => setTunMtu(e.target.value)}
                   />
-                  <p className="mt-1 text-[11px] text-inkMuted">{t.nodes.mtuHint}</p>
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                    {t.nodes.keepalive}
+                    {t.nodes.connectionPool}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={tunConnPool}
+                    onChange={(e) => setTunConnPool(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.nodes.muxConns}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={tunMuxConns}
+                    onChange={(e) => setTunMuxConns(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.nodes.channelSize}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="number"
+                    min={16}
+                    max={4096}
+                    value={tunChanSize}
+                    onChange={(e) => setTunChanSize(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.nodes.heartbeatSec}
                   </label>
                   <UnitInput
                     dir="ltr"
                     type="number"
                     unit="sec"
-                    value={tunKeepalive}
-                    onChange={(e) => setTunKeepalive(e.target.value)}
+                    value={tunHeartbeat}
+                    onChange={(e) => setTunHeartbeat(e.target.value)}
                   />
-                  <p className="mt-1 text-[11px] text-inkMuted">{t.nodes.keepaliveHint}</p>
                 </div>
-              </>
-            )}
-          </div>
+              </div>
 
-          {tunMode === 'udp_direct' && (
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-inkSecondary">
-                {t.nodes.protocol}
-              </label>
-              <SegmentedControl
-                value={tunProtocol}
-                onChange={(v) => setTunProtocol(v as TunnelProtocol)}
-                options={[
-                  { value: 'udp', label: 'UDP' },
-                  { value: 'tcp', label: 'TCP' },
-                  { value: 'both', label: 'UDP + TCP' },
-                ]}
-              />
-            </div>
-          )}
-
-          <Accordion title={t.nodes.advancedOptions} defaultOpen={false}>
-            <div className="space-y-3">
-              {tunMode === 'udp_direct' ? (
+              {(tunMode === 'ws' || tunMode === 'wss' || tunMode === 'wsmux' || tunMode === 'wssmux') && (
                 <div>
                   <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                    {t.nodes.mtu}
+                    {t.nodes.wsPath}
                   </label>
-                  <UnitInput
+                  <Input
                     dir="ltr"
-                    type="number"
-                    unit="B"
-                    value={tunMtu}
-                    onChange={(e) => setTunMtu(e.target.value)}
+                    value={tunWsPath}
+                    onChange={(e) => setTunWsPath(e.target.value)}
+                    placeholder="/ws/auto"
                   />
-                  <p className="mt-1 text-[11px] text-inkMuted">{t.nodes.mtuHint}</p>
                 </div>
-              ) : (
-                <>
-                  <div className={tunMode === 'tcp_mux' ? 'grid gap-3 sm:grid-cols-2' : ''}>
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                        {t.nodes.transportPort}
-                      </label>
-                      <Input
-                        dir="ltr"
-                        type="number"
-                        value={tunTransportPort}
-                        onChange={(e) => setTunTransportPort(e.target.value)}
-                      />
-                      <p className="mt-1 text-[11px] text-inkMuted">{t.nodes.transportPortHint}</p>
-                    </div>
-                    {tunMode === 'tcp_mux' && (
-                      <div>
-                        <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                          {t.nodes.muxConns}
-                        </label>
-                        <Input
-                          dir="ltr"
-                          type="number"
-                          min={1}
-                          max={16}
-                          value={tunMuxConns}
-                          onChange={(e) => setTunMuxConns(e.target.value)}
-                        />
-                        <p className="mt-1 text-[11px] text-inkMuted">{t.nodes.muxConnsHint}</p>
-                      </div>
-                    )}
-                  </div>
-
-                  {tunMode === 'tcp_mux' && (
-                    <Switch
-                      checked={tunObfsTls}
-                      onChange={setTunObfsTls}
-                      label={t.nodes.obfsTls}
-                    />
-                  )}
-                </>
               )}
+
+              <Switch checked={tunNoDelay} onChange={setTunNoDelay} label={t.nodes.noDelay} />
             </div>
           </Accordion>
         </div>

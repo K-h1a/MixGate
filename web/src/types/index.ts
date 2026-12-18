@@ -62,6 +62,18 @@ export interface TOTPSetupResponse {
   otpauth_uri: string;
 }
 
+export interface NodeEngineStatus {
+  xray_running: boolean;
+  xray_error?: string;
+  xray_inbounds: number;
+  wg_running: boolean;
+  wg_interfaces: number;
+  wg_peers: number;
+  wg_error?: string;
+  active_inbounds: number;
+  uptime_sec: number;
+}
+
 export interface NodeServer {
   id: number;
   node_uuid: string;
@@ -78,6 +90,7 @@ export interface NodeServer {
   net_tx_rate: number;
   active_clients: number;
   active_tunnels: number;
+  engine_status?: NodeEngineStatus;
   last_error: string;
   error_logs: string[];
   last_seen: string | null;
@@ -205,6 +218,9 @@ export interface RemoteClientBinding {
 
 export interface ClientExportResponse {
   protocol: InboundProtocol;
+  security?: string;
+  network?: string;
+  warnings?: string[];
   configs: ExportedConfigItem[];
   remote_bindings?: RemoteClientBinding[];
   primary_uri: string;
@@ -322,7 +338,21 @@ export interface RoutingRule {
   updated_at: string;
 }
 
-export type TunnelMode = 'udp_direct' | 'udp_reverse' | 'tcp_mux' | 'faketcp';
+export type TunnelMode =
+  | 'tcpmux'
+  | 'tcp'
+  | 'ws'
+  | 'wss'
+  | 'wsmux'
+  | 'wssmux'
+  | 'stealth'
+  | 'udp_kcp'
+  | 'direct'
+  | 'udp_direct'
+  | 'udp_reverse'
+  | 'tcp_mux'
+  | 'faketcp';
+export type TunnelPreset = 'balanced' | 'turbo' | 'aggressive' | 'throughput';
 export type TunnelProtocol = 'udp' | 'tcp' | 'both';
 export type TunnelStatusState = 'up' | 'degraded' | 'down' | 'pending';
 
@@ -330,6 +360,26 @@ export interface TunnelConfig {
   mux_conns: number;
   obfs_tls: boolean;
   auto_host_id?: string;
+  carry_tcp?: boolean;
+  carry_udp?: boolean;
+  preset?: TunnelPreset | string;
+  connection_pool?: number;
+  channel_size?: number;
+  nodelay?: boolean;
+  heartbeat_sec?: number;
+  ws_path?: string;
+  target_host?: string;
+}
+
+export interface TunnelTestResponse {
+  reachable: boolean;
+  target_port_open: boolean;
+  latency_ms: number;
+  jitter_ms: number;
+  packet_loss: number;
+  error?: string;
+  detail?: string;
+  tunnel?: TunnelItem;
 }
 
 export interface TunnelItem {

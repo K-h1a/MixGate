@@ -3,6 +3,7 @@ package agenthub
 import (
 	"encoding/json"
 
+	"mixgate/internal/models"
 	"mixgate/internal/netprobe"
 )
 
@@ -19,6 +20,8 @@ const (
 	TypeTunnelTelemetry    = "TUNNEL_TELEMETRY"
 	TypeProbeNetwork       = "PROBE_NETWORK"
 	TypeProbeNetworkResult = "PROBE_NETWORK_RESULT"
+	TypeTestTunnel         = "TEST_TUNNEL"
+	TypeTestTunnelResult   = "TEST_TUNNEL_RESULT"
 )
 
 type Envelope struct {
@@ -33,7 +36,8 @@ func IsAllowedMessageType(msgType string) bool {
 		TypeProbeReality, TypeProbeRealityResult,
 		TypeTestOutbound, TypeTestOutboundResult,
 		TypeSyncTunnels, TypeTunnelTelemetry,
-		TypeProbeNetwork, TypeProbeNetworkResult:
+		TypeProbeNetwork, TypeProbeNetworkResult,
+		TypeTestTunnel, TypeTestTunnelResult:
 		return true
 	default:
 		return false
@@ -127,29 +131,39 @@ type HeartbeatPayload struct {
 	DiskUsage         float64               `json:"disk_usage"`
 	NetRxRate         int64                 `json:"net_rx_rate"`
 	NetTxRate         int64                 `json:"net_tx_rate"`
-	ActiveConnections int                   `json:"active_connections"`
-	PeerStats         []PeerTrafficStat     `json:"peer_stats"`
+	ActiveConnections int                     `json:"active_connections"`
+	EngineStatus      models.NodeEngineStatus `json:"engine_status"`
+	PeerStats         []PeerTrafficStat       `json:"peer_stats"`
 	TunnelStats       []TunnelTelemetryItem `json:"tunnel_stats,omitempty"`
 	FlappingEvents    []FlappingEvent       `json:"flapping_events,omitempty"`
 	Errors            []string              `json:"errors,omitempty"`
 }
 
 type SyncTunnelItem struct {
-	TunnelID      int64  `json:"tunnel_id"`
-	Name          string `json:"name"`
-	Role          string `json:"role"`
-	Mode          string `json:"mode"`
-	Protocol      string `json:"protocol"`
-	ListenPort    int    `json:"listen_port"`
-	TargetPort    int    `json:"target_port"`
-	TransportPort int    `json:"transport_port"`
-	PeerHost      string `json:"peer_host"`
-	MTU           int    `json:"mtu"`
-	KeepaliveSec  int    `json:"keepalive_sec"`
-	PSK           string `json:"psk"`
-	MuxConns      int    `json:"mux_conns"`
-	ObfsTLS       bool   `json:"obfs_tls"`
-	Enabled       bool   `json:"enabled"`
+	TunnelID       int64  `json:"tunnel_id"`
+	Name           string `json:"name"`
+	Role           string `json:"role"`
+	Mode           string `json:"mode"`
+	Protocol       string `json:"protocol"`
+	CarryTCP       bool   `json:"carry_tcp"`
+	CarryUDP       bool   `json:"carry_udp"`
+	Preset         string `json:"preset,omitempty"`
+	ListenPort     int    `json:"listen_port"`
+	TargetHost     string `json:"target_host,omitempty"`
+	TargetPort     int    `json:"target_port"`
+	TransportPort  int    `json:"transport_port"`
+	PeerHost       string `json:"peer_host"`
+	MTU            int    `json:"mtu"`
+	KeepaliveSec   int    `json:"keepalive_sec"`
+	HeartbeatSec   int    `json:"heartbeat_sec,omitempty"`
+	PSK            string `json:"psk"`
+	MuxConns       int    `json:"mux_conns"`
+	ConnectionPool int    `json:"connection_pool,omitempty"`
+	ChannelSize    int    `json:"channel_size,omitempty"`
+	NoDelay        bool   `json:"nodelay"`
+	ObfsTLS        bool   `json:"obfs_tls"`
+	WSPath         string `json:"ws_path,omitempty"`
+	Enabled        bool   `json:"enabled"`
 }
 
 type SyncTunnelsPayload struct {
@@ -163,10 +177,29 @@ type TunnelTelemetryItem struct {
 	TunnelID   int64   `json:"tunnel_id"`
 	Status     string  `json:"status"`
 	LatencyMs  float64 `json:"latency_ms"`
+	JitterMs   float64 `json:"jitter_ms,omitempty"`
 	PacketLoss float64 `json:"packet_loss"`
 	RxBytes    int64   `json:"rx_bytes"`
 	TxBytes    int64   `json:"tx_bytes"`
 	LastError  string  `json:"last_error,omitempty"`
+}
+
+type TestTunnelRequestPayload struct {
+	RequestID string `json:"request_id"`
+	TunnelID  int64  `json:"tunnel_id"`
+	TimeoutMs int    `json:"timeout_ms"`
+}
+
+type TestTunnelResponsePayload struct {
+	RequestID      string  `json:"request_id"`
+	TunnelID       int64   `json:"tunnel_id"`
+	Reachable      bool    `json:"reachable"`
+	TargetPortOpen bool    `json:"target_port_open"`
+	LatencyMs      float64 `json:"latency_ms"`
+	JitterMs       float64 `json:"jitter_ms"`
+	PacketLoss     float64 `json:"packet_loss"`
+	Error          string  `json:"error,omitempty"`
+	Detail         string  `json:"detail,omitempty"`
 }
 
 type TunnelTelemetryPayload struct {

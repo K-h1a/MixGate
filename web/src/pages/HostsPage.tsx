@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
 import type { Admin, HostSecurityMode, Inbound, InboundHost } from '../types';
@@ -434,11 +435,10 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
   };
 
   const copyPreview = async () => {
-    try {
-      await navigator.clipboard.writeText(livePreview);
+    const ok = await copyToClipboard(livePreview);
+    if (ok) {
       setCopiedPreview(true);
-      window.setTimeout(() => setCopiedPreview(false), 1800);
-    } catch {
+      window.setTimeout(() => setCopiedPreview(false), 2000);
     }
   };
 

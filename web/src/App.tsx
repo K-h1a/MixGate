@@ -7,6 +7,7 @@ import { useI18n } from './i18n/I18nContext';
 import { canAccessSection, getFirstPermittedPath, type SectionKey } from './lib/permissions';
 import type { Admin } from './types';
 import { Layout } from './components/Layout';
+import { ToastHost } from './components/ui/ToastHost';
 import { LoginPage } from './pages/LoginPage';
 import { InfoPage } from './pages/InfoPage';
 import { NodesPage } from './pages/NodesPage';
@@ -160,6 +161,7 @@ export function App() {
           </Routes>
         </Layout>
       )}
+      <ToastHost />
     </BrowserRouter>
   );
 }

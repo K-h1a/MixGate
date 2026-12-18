@@ -18,6 +18,7 @@ type Snapshot struct {
 	DiskUsage float64
 	NetRxRate int64
 	NetTxRate int64
+	UptimeSec int64
 }
 
 type Collector struct {
@@ -42,6 +43,7 @@ func (c *Collector) Sample() Snapshot {
 		CPUUsage:  c.readCPU(),
 		RAMUsage:  readRAM(),
 		DiskUsage: readDisk("/"),
+		UptimeSec: readUptimeSec(),
 	}
 
 	rx, tx := readNetBytes()
@@ -180,4 +182,20 @@ func readNetBytes() (uint64, uint64) {
 		totalTx += tx
 	}
 	return totalRx, totalTx
+}
+
+func readUptimeSec() int64 {
+	raw, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return 0
+	}
+	sec, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || sec < 0 {
+		return 0
+	}
+	return int64(sec)
 }

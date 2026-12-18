@@ -101,6 +101,10 @@ func (s *Store) CreateNode(ctx context.Context, node *models.Node) (int64, error
 	if len(errLogJSON) == 0 {
 		errLogJSON = []byte("[]")
 	}
+	engJSON, _ := json.Marshal(node.EngineStatus)
+	if len(engJSON) == 0 {
+		engJSON = []byte("{}")
+	}
 	nodeRole := node.NodeRole
 	if nodeRole == "" {
 		nodeRole = models.NodeRoleMix
@@ -113,12 +117,12 @@ func (s *Store) CreateNode(ctx context.Context, node *models.Node) (int64, error
 		INSERT INTO nodes (
 			node_uuid, name, host, node_role, agent_version, cert_fingerprint, status,
 			cpu_usage, ram_usage, disk_usage, net_rx_rate, net_tx_rate,
-			active_clients, last_error, error_log_json, last_seen
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			active_clients, engine_status_json, last_error, error_log_json, last_seen
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		node.NodeUUID, node.Name, node.Host, nodeRole, node.AgentVersion, node.CertFingerprint, node.Status,
 		node.CPUUsage, node.RAMUsage, node.DiskUsage, node.NetRxRate, node.NetTxRate,
-		node.ActiveClients, node.LastError, string(errLogJSON), lastSeen,
+		node.ActiveClients, string(engJSON), node.LastError, string(errLogJSON), lastSeen,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("insert node: %w", err)
@@ -163,16 +167,52 @@ func (s *Store) UpdateNodeTelemetry(
 	activeClients int,
 	errs []string,
 ) error {
+	return s.UpdateNodeTelemetryFull(ctx, nodeID, agentVersion, cpu, ram, disk, rxRate, txRate, activeClients, models.NodeEngineStatus{}, errs)
+}
+
+func (s *Store) UpdateNodeTelemetryFull(
+	ctx context.Context,
+	nodeID int64,
+	agentVersion string,
+	cpu, ram, disk float64,
+	rxRate, txRate int64,
+	activeClients int,
+	engineStatus models.NodeEngineStatus,
+	errs []string,
+) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	lastErr := ""
+	engBytes, _ := json.Marshal(engineStatus)
+	if len(engBytes) == 0 {
+		engBytes = []byte("{}")
+	}
+
+	var existingLogs []string
+	var existingLastErr string
+	if prev, err := s.GetNodeByID(ctx, nodeID); err == nil && prev != nil {
+		existingLogs = prev.ErrorLogs
+		existingLastErr = prev.LastError
+	}
+
+	lastErr := existingLastErr
 	if len(errs) > 0 {
-		lastErr = errs[len(errs)-1]
+		ts := time.Now().UTC().Format("15:04:05")
+		for _, e := range errs {
+			if e == "" {
+				continue
+			}
+			lastErr = e
+			existingLogs = append(existingLogs, fmt.Sprintf("[%s] %s", ts, e))
+		}
+		if len(existingLogs) > 20 {
+			existingLogs = existingLogs[len(existingLogs)-20:]
+		}
+	} else if engineStatus.XrayError != "" {
+		lastErr = engineStatus.XrayError
+	} else if engineStatus.WGError != "" {
+		lastErr = engineStatus.WGError
 	}
-	if len(errs) > 20 {
-		errs = errs[len(errs)-20:]
-	}
-	errBytes, _ := json.Marshal(errs)
-	if errs == nil {
+	errBytes, _ := json.Marshal(existingLogs)
+	if existingLogs == nil {
 		errBytes = []byte("[]")
 	}
 
@@ -186,11 +226,12 @@ func (s *Store) UpdateNodeTelemetry(
 			net_rx_rate = ?,
 			net_tx_rate = ?,
 			active_clients = ?,
+			engine_status_json = ?,
 			last_error = ?,
 			error_log_json = ?,
 			last_seen = ?
 		WHERE id = ?
-	`, agentVersion, agentVersion, cpu, ram, disk, rxRate, txRate, activeClients, lastErr, string(errBytes), now, nodeID)
+	`, agentVersion, agentVersion, cpu, ram, disk, rxRate, txRate, activeClients, string(engBytes), lastErr, string(errBytes), now, nodeID)
 	if err != nil {
 		return fmt.Errorf("update node telemetry: %w", err)
 	}
@@ -290,19 +331,21 @@ const nodeSelectQuery = `
 		n.cpu_usage, n.ram_usage, n.disk_usage, n.net_rx_rate, n.net_tx_rate,
 		n.active_clients,
 		(SELECT COUNT(1) FROM tunnels t WHERE (t.iran_node_id = n.id OR t.foreign_node_id = n.id) AND t.enabled = 1),
+		n.engine_status_json,
 		n.last_error, n.error_log_json, n.last_seen, n.created_at
 	FROM nodes n
 `
 
 func scanNode(scanner rowScanner) (*models.Node, error) {
 	var n models.Node
+	var engJSON string
 	var errLogJSON string
 	var lastSeenRaw sql.NullString
 	var createdRaw string
 	err := scanner.Scan(
 		&n.ID, &n.NodeUUID, &n.Name, &n.Host, &n.NodeRole, &n.AgentVersion, &n.CertFingerprint, &n.Status,
 		&n.CPUUsage, &n.RAMUsage, &n.DiskUsage, &n.NetRxRate, &n.NetTxRate,
-		&n.ActiveClients, &n.ActiveTunnels, &n.LastError, &errLogJSON, &lastSeenRaw, &createdRaw,
+		&n.ActiveClients, &n.ActiveTunnels, &engJSON, &n.LastError, &errLogJSON, &lastSeenRaw, &createdRaw,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -316,6 +359,9 @@ func scanNode(scanner rowScanner) (*models.Node, error) {
 		if !t.IsZero() {
 			n.LastSeen = &t
 		}
+	}
+	if engJSON != "" {
+		_ = json.Unmarshal([]byte(engJSON), &n.EngineStatus)
 	}
 	if errLogJSON != "" {
 		_ = json.Unmarshal([]byte(errLogJSON), &n.ErrorLogs)
