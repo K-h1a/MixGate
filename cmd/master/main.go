@@ -62,7 +62,11 @@ func run() error {
 		return fmt.Errorf("init encryptor: %w", err)
 	}
 
-	store, err := database.Open(cfg.DBPath, enc)
+	store, err := database.OpenWithConfig(database.OpenConfig{
+		Type: cfg.DBType,
+		DSN:  cfg.DBDSN,
+		Path: cfg.DBPath,
+	}, enc)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}

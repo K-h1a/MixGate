@@ -17,7 +17,7 @@ func (s *Store) SetSetting(ctx context.Context, key string, value string, isSecr
 		}
 		storedVal = encVal
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO settings (key, value_enc, is_secret, updated_at)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
@@ -34,7 +34,7 @@ func (s *Store) SetSetting(ctx context.Context, key string, value string, isSecr
 func (s *Store) GetSetting(ctx context.Context, key string) (string, bool, error) {
 	var valueEnc string
 	var isSecret int
-	err := s.db.QueryRowContext(ctx, "SELECT value_enc, is_secret FROM settings WHERE key = ?", key).Scan(&valueEnc, &isSecret)
+	err := s.queryRow(ctx, "SELECT value_enc, is_secret FROM settings WHERE key = ?", key).Scan(&valueEnc, &isSecret)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", false, ErrNotFound

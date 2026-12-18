@@ -22,7 +22,7 @@ func (s *Store) InsertAuditLog(ctx context.Context, adminID *int64, action, targ
 	if adminID != nil {
 		adminVal = *adminID
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO audit_logs (admin_id, action, target_type, target_id, ip_address, details_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, adminVal, action, targetType, targetID, ipAddress, detailsStr, time.Now().UTC().Format(time.RFC3339))
@@ -54,12 +54,12 @@ func (s *Store) SearchAuditLogs(ctx context.Context, search string, limit int, o
 
 	var total int64
 	countQuery := "SELECT COUNT(1) FROM audit_logs l LEFT JOIN admins a ON a.id = l.admin_id" + where
-	if err := s.db.QueryRowContext(ctx, countQuery, countArgs...).Scan(&total); err != nil {
+	if err := s.queryRow(ctx, countQuery, countArgs...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count audit logs: %w", err)
 	}
 
 	listArgs := append(append([]any{}, countArgs...), limit, offset)
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT l.id, l.admin_id, COALESCE(a.username, 'system'), l.action,
 			l.target_type, l.target_id, l.ip_address, l.details_json, l.created_at
 		FROM audit_logs l

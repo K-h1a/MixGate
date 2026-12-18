@@ -731,7 +731,6 @@ export function NodesPage() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.nodes.title}</h1>
-          <p className="mt-0.5 text-xs text-inkMuted">{t.nodes.subtitle}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {outdatedOnlineCount > 0 && (

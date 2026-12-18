@@ -79,7 +79,7 @@ func (s *Store) CreateNodePanel(ctx context.Context, p *models.NodePanel) (int64
 	if p.Enabled {
 		enabledInt = 1
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO node_panels (
 			name, panel_type, base_url, base_path, public_host, auth_mode, credentials_enc,
 			tls_mode, pinned_sha256, permission_level, detected_version, api_generation,
@@ -95,16 +95,16 @@ func (s *Store) CreateNodePanel(ctx context.Context, p *models.NodePanel) (int64
 	if err != nil {
 		return 0, fmt.Errorf("insert node panel: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) GetNodePanelByID(ctx context.Context, id int64) (*models.NodePanel, error) {
-	row := s.db.QueryRowContext(ctx, "SELECT "+nodePanelSelectCols+" FROM node_panels WHERE id = ?", id)
+	row := s.queryRow(ctx, "SELECT "+nodePanelSelectCols+" FROM node_panels WHERE id = ?", id)
 	return scanNodePanel(row)
 }
 
 func (s *Store) ListNodePanels(ctx context.Context) ([]models.NodePanel, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+nodePanelSelectCols+" FROM node_panels ORDER BY id ASC")
+	rows, err := s.query(ctx, "SELECT "+nodePanelSelectCols+" FROM node_panels ORDER BY id ASC")
 	if err != nil {
 		return nil, fmt.Errorf("list node panels: %w", err)
 	}
@@ -127,7 +127,7 @@ func (s *Store) UpdateNodePanel(ctx context.Context, p *models.NodePanel) error 
 	if p.Enabled {
 		enabledInt = 1
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE node_panels SET
 			name = ?, panel_type = ?, base_url = ?, base_path = ?, public_host = ?,
 			auth_mode = ?, credentials_enc = ?, tls_mode = ?, pinned_sha256 = ?,
@@ -168,7 +168,7 @@ func (s *Store) UpdateNodePanelTelemetry(
 		lastSeen = now
 	}
 	if apiGeneration != "" && detectedVersion != "" {
-		_, err := s.db.ExecContext(ctx, `
+		_, err := s.exec(ctx, `
 			UPDATE node_panels SET
 				status = ?, detected_version = ?, api_generation = ?,
 				cpu_usage = ?, ram_usage = ?, online_clients = ?, inbound_count = ?,
@@ -178,7 +178,7 @@ func (s *Store) UpdateNodePanelTelemetry(
 		return err
 	}
 	if detectedVersion != "" {
-		_, err := s.db.ExecContext(ctx, `
+		_, err := s.exec(ctx, `
 			UPDATE node_panels SET
 				status = ?, detected_version = ?,
 				cpu_usage = ?, ram_usage = ?, online_clients = ?, inbound_count = ?,
@@ -187,7 +187,7 @@ func (s *Store) UpdateNodePanelTelemetry(
 		`, status, detectedVersion, cpuUsage, ramUsage, onlineClients, inboundCount, lastError, lastSeen, now, id)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		UPDATE node_panels SET
 			status = ?, cpu_usage = ?, ram_usage = ?, online_clients = ?, inbound_count = ?,
 			last_error = ?, last_seen = COALESCE(?, last_seen), updated_at = ?
@@ -197,7 +197,7 @@ func (s *Store) UpdateNodePanelTelemetry(
 }
 
 func (s *Store) DeleteNodePanel(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM node_panels WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM node_panels WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete node panel: %w", err)
 	}
@@ -254,7 +254,7 @@ func (s *Store) CreateFederationKey(ctx context.Context, k *models.FederationKey
 	if k.ExpiresAt != nil {
 		expiresVal = k.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO federation_keys (
 			name, key_hash, key_prefix, permission_level, allowed_node_ids_json, enabled, expires_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -262,11 +262,11 @@ func (s *Store) CreateFederationKey(ctx context.Context, k *models.FederationKey
 	if err != nil {
 		return 0, fmt.Errorf("insert federation key: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) GetFederationKeyByHash(ctx context.Context, hash string) (*models.FederationKey, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT id, name, key_hash, key_prefix, permission_level, allowed_node_ids_json, enabled, last_used_at, expires_at, created_at
 		FROM federation_keys
 		WHERE key_hash = ?
@@ -275,7 +275,7 @@ func (s *Store) GetFederationKeyByHash(ctx context.Context, hash string) (*model
 }
 
 func (s *Store) GetFederationKeyByID(ctx context.Context, id int64) (*models.FederationKey, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.queryRow(ctx, `
 		SELECT id, name, key_hash, key_prefix, permission_level, allowed_node_ids_json, enabled, last_used_at, expires_at, created_at
 		FROM federation_keys
 		WHERE id = ?
@@ -284,7 +284,7 @@ func (s *Store) GetFederationKeyByID(ctx context.Context, id int64) (*models.Fed
 }
 
 func (s *Store) ListFederationKeys(ctx context.Context) ([]models.FederationKey, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT id, name, key_hash, key_prefix, permission_level, allowed_node_ids_json, enabled, last_used_at, expires_at, created_at
 		FROM federation_keys
 		ORDER BY id DESC
@@ -318,7 +318,7 @@ func (s *Store) UpdateFederationKey(ctx context.Context, k *models.FederationKey
 	if k.ExpiresAt != nil {
 		expiresVal = k.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE federation_keys SET
 			name = ?, permission_level = ?, allowed_node_ids_json = ?, enabled = ?, expires_at = ?
 		WHERE id = ?
@@ -335,12 +335,12 @@ func (s *Store) UpdateFederationKey(ctx context.Context, k *models.FederationKey
 
 func (s *Store) TouchFederationKeyUsed(ctx context.Context, id int64) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := s.db.ExecContext(ctx, "UPDATE federation_keys SET last_used_at = ? WHERE id = ?", now, id)
+	_, err := s.exec(ctx, "UPDATE federation_keys SET last_used_at = ? WHERE id = ?", now, id)
 	return err
 }
 
 func (s *Store) DeleteFederationKey(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM federation_keys WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM federation_keys WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete federation key: %w", err)
 	}
@@ -365,7 +365,7 @@ func (s *Store) CreateRemoteClientBinding(ctx context.Context, b *models.RemoteC
 	if b.Enabled {
 		enabledInt = 1
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO remote_client_bindings (
 			client_id, node_panel_id, remote_inbound_id, remote_client_id, remote_email,
 			share_links_enc, traffic_used_bytes, enabled, created_at, updated_at
@@ -377,11 +377,11 @@ func (s *Store) CreateRemoteClientBinding(ctx context.Context, b *models.RemoteC
 	if err != nil {
 		return 0, fmt.Errorf("insert remote client binding: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) ListRemoteClientBindingsByClient(ctx context.Context, clientID int64) ([]models.RemoteClientBinding, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT
 			b.id, b.client_id, b.node_panel_id, np.name, np.panel_type,
 			b.remote_inbound_id, b.remote_client_id, b.remote_email,
@@ -423,7 +423,7 @@ func (s *Store) ListRemoteClientBindingsByClient(ctx context.Context, clientID i
 }
 
 func (s *Store) DeleteRemoteClientBindingByRemote(ctx context.Context, nodePanelID int64, remoteClientID string) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		DELETE FROM remote_client_bindings WHERE node_panel_id = ? AND (remote_client_id = ? OR remote_email = ?)
 	`, nodePanelID, remoteClientID, remoteClientID)
 	return err

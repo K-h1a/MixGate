@@ -31,22 +31,18 @@ func (s *Store) CreateOutbound(ctx context.Context, out *models.Outbound) (*mode
 		return nil, fmt.Errorf("encrypt outbound settings: %w", err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO outbounds (node_id, tag, protocol, settings_enc, enabled, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, out.NodeID, out.Tag, out.Protocol, encSettings, boolToInt(out.Enabled), now, now)
 	if err != nil {
 		return nil, fmt.Errorf("insert outbound: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
 	return s.GetOutboundByID(ctx, id)
 }
 
 func (s *Store) GetOutboundByID(ctx context.Context, id int64) (*models.Outbound, error) {
-	row := s.db.QueryRowContext(ctx, outboundSelectQuery+" WHERE o.id = ?", id)
+	row := s.queryRow(ctx, outboundSelectQuery+" WHERE o.id = ?", id)
 	return s.scanOutbound(row)
 }
 
@@ -67,7 +63,7 @@ func (s *Store) ListOutbounds(ctx context.Context, nodeID int64, protocol string
 	}
 	q += " ORDER BY o.id ASC"
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list outbounds: %w", err)
 	}
@@ -90,7 +86,7 @@ func (s *Store) UpdateOutbound(ctx context.Context, out *models.Outbound) (*mode
 		return nil, fmt.Errorf("encrypt outbound settings: %w", err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE outbounds
 		SET tag = ?, protocol = ?, settings_enc = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
@@ -113,7 +109,7 @@ func (s *Store) UpdateOutboundPing(ctx context.Context, id int64, pingMs *int, t
 	if pingMs != nil {
 		pingVal = *pingMs
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE outbounds
 		SET last_ping_ms = ?, last_tested_at = ?, updated_at = ?
 		WHERE id = ?
@@ -132,7 +128,7 @@ func (s *Store) UpdateOutboundPing(ctx context.Context, id int64, pingMs *int, t
 }
 
 func (s *Store) DeleteOutbound(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM outbounds WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM outbounds WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete outbound: %w", err)
 	}

@@ -192,6 +192,49 @@ func (h *Hub) RestartNodeEngine(ctx context.Context, nodeID int64, engine string
 	})
 }
 
+func (h *Hub) SetNodeXrayVersion(ctx context.Context, nodeID int64, targetVersion string) error {
+	h.mu.RLock()
+	c, ok := h.conns[nodeID]
+	h.mu.RUnlock()
+	if !ok || c == nil {
+		return errors.New("node is not connected")
+	}
+	if c.role == models.NodeRoleMixel {
+		return errors.New("xray version control is only supported on node_mix VPN nodes")
+	}
+	raw, err := json.Marshal(SetXrayVersionPayload{Version: strings.TrimSpace(targetVersion)})
+	if err != nil {
+		return err
+	}
+	return c.send(Envelope{
+		Type:    TypeSetXrayVersion,
+		Seq:     time.Now().UTC().UnixNano(),
+		Payload: raw,
+	})
+}
+
+func (h *Hub) SetAllNodesXrayVersion(ctx context.Context, targetVersion string) (triggered []int64, skipped []int64, errs map[int64]string) {
+	triggered = make([]int64, 0)
+	skipped = make([]int64, 0)
+	errs = make(map[int64]string)
+	nodes, err := h.store.ListNodes(ctx)
+	if err != nil {
+		return triggered, skipped, errs
+	}
+	for _, n := range nodes {
+		if n.NodeRole == models.NodeRoleMixel || !h.IsNodeConnected(n.ID) {
+			skipped = append(skipped, n.ID)
+			continue
+		}
+		if sErr := h.SetNodeXrayVersion(ctx, n.ID, targetVersion); sErr != nil {
+			errs[n.ID] = sErr.Error()
+		} else {
+			triggered = append(triggered, n.ID)
+		}
+	}
+	return triggered, skipped, errs
+}
+
 func (h *Hub) fetchChecksumsCached(ctx context.Context, targetVersion string) (map[string]string, error) {
 	h.updateMu.Lock()
 	baseURL := h.releaseBaseURL
@@ -1174,7 +1217,18 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 			t := time.Unix(stat.LastHandshakeUnix, 0).UTC()
 			hs = &t
 		}
-		_, autoDisabled, reason, clientName, err := h.store.ApplyClientInboundTelemetryDetailed(ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, stat.Online, hs)
+		var autoDisabled bool
+		var reason, clientName string
+		var err error
+		if stat.IsDelta {
+			_, autoDisabled, reason, clientName, err = h.store.ApplyClientInboundDeltaTelemetry(
+				ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, stat.Online, stat.OnlineIPs, hs,
+			)
+		} else {
+			_, autoDisabled, reason, clientName, err = h.store.ApplyClientInboundTelemetryDetailed(
+				ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, stat.Online, hs,
+			)
+		}
 		if err != nil && !errors.Is(err, database.ErrNotFound) {
 			log.Printf("telemetry apply error for client %d: %v", stat.ClientID, err)
 			continue

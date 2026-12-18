@@ -33,10 +33,11 @@ const (
 var (
 	semverRe     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$`)
 	sha256HexRe  = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
-	allowedBins  = map[string]bool{"node_mix": true, "mixel": true}
+	allowedBins  = map[string]bool{"mixgate-master": true, "node_mix": true, "mixel": true}
 	menuByBinary = map[string]string{
-		"node_mix": "node_mix_menu.sh",
-		"mixel":    "mixel_menu.sh",
+		"mixgate-master": "mix.sh",
+		"node_mix":       "node_mix_menu.sh",
+		"mixel":          "mixel_menu.sh",
 	}
 )
 
@@ -148,7 +149,7 @@ func FetchChecksums(ctx context.Context, client *http.Client, baseURL, targetVer
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "MixGate-Updater/0.2.0")
+	req.Header.Set("User-Agent", "MixGate-Updater/0.3.0")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch checksums: %w", err)
@@ -236,7 +237,7 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 		report(StatusFailed, err.Error())
 		return err
 	}
-	req.Header.Set("User-Agent", "MixGate-Updater/0.2.0")
+	req.Header.Set("User-Agent", "MixGate-Updater/0.3.0")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -325,7 +326,7 @@ func updateMenuScript(ctx context.Context, client *http.Client, menuURL, menuPat
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "MixGate-Updater/0.2.0")
+	req.Header.Set("User-Agent", "MixGate-Updater/0.3.0")
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

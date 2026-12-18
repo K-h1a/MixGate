@@ -1275,9 +1275,12 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 		if hostCfg == nil {
 			serverHost = firstNonEmpty(settings.PublicIPv4, host)
 		}
-		uri := fmt.Sprintf("tg://proxy?server=%s&port=%d&secret=%s", url.QueryEscape(serverHost), port, url.QueryEscape(secret))
-		items = append(items, exportedConfigItem{Label: "MTProto", Address: serverHost, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
-		return items, uri, uri
+		tgURI, tmeURL := mtproto.BuildTelegramLinks(serverHost, port, secret)
+		items = append(items,
+			exportedConfigItem{Label: "MTProto (Telegram App)", Address: serverHost, Port: port, Filename: sanitizeFilename(remark) + "-mtproto.txt", Content: tgURI, ShareURI: tgURI},
+			exportedConfigItem{Label: "MTProto (t.me Link)", Address: serverHost, Port: port, Filename: sanitizeFilename(remark) + "-tme.txt", Content: tmeURL, ShareURI: tmeURL},
+		)
+		return items, tgURI, tgURI
 
 	case "openvpn":
 		var settings classicvpn.OpenVPNSettings

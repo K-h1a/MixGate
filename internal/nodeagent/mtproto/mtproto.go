@@ -10,10 +10,18 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/9seconds/mtg/v2/antireplay"
+	"github.com/9seconds/mtg/v2/essentials"
+	"github.com/9seconds/mtg/v2/ipblocklist"
+	"github.com/9seconds/mtg/v2/logger"
+	"github.com/9seconds/mtg/v2/mtglib"
+	"github.com/9seconds/mtg/v2/network"
 
 	"mixgate/internal/agenthub"
 )
@@ -26,6 +34,8 @@ type InboundSettings struct {
 	AdTag         string `json:"ad_tag,omitempty"`
 	PublicIPv4    string `json:"public_ipv4,omitempty"`
 	PublicIPv6    string `json:"public_ipv6,omitempty"`
+	Concurrency   uint   `json:"concurrency,omitempty"`
+	PreferIP      string `json:"prefer_ip,omitempty"`
 }
 
 type ClientConfig struct {
@@ -52,9 +62,13 @@ func BuildFakeTLSSecret(bareSecret, domain string) (string, error) {
 	}
 	d := strings.ToLower(strings.TrimSpace(domain))
 	if d == "" {
-		d = "www.google.com"
+		d = "cloudflare.com"
 	}
-	return "ee" + bare + hex.EncodeToString([]byte(d)), nil
+	full := "ee" + bare + hex.EncodeToString([]byte(d))
+	if _, err := mtglib.ParseSecret(full); err != nil {
+		return "", fmt.Errorf("invalid mtg secret: %w", err)
+	}
+	return full, nil
 }
 
 func GenerateFakeTLSSecretPair(decoyDomain string) (bare string, full string, err error) {
@@ -90,6 +104,9 @@ func ValidateFakeTLSSecret(secret string) error {
 	if _, err := hex.DecodeString(s); err != nil {
 		return fmt.Errorf("invalid hex in MTProto secret: %w", err)
 	}
+	if _, err := mtglib.ParseSecret(s); err != nil {
+		return fmt.Errorf("mtglib secret validation failed: %w", err)
+	}
 	return nil
 }
 
@@ -105,6 +122,11 @@ func ValidateAdTag(adTag string) error {
 		return fmt.Errorf("invalid ad_tag hex: %w", err)
 	}
 	return nil
+}
+
+func BuildTelegramLinks(serverHost string, port int, secret string) (tgURI string, tmeURL string) {
+	q := fmt.Sprintf("server=%s&port=%d&secret=%s", url.QueryEscape(serverHost), port, url.QueryEscape(secret))
+	return "tg://proxy?" + q, "https://t.me/proxy?" + q
 }
 
 func FetchMiddleProxyConfig(ctx context.Context) (string, error) {
@@ -128,91 +150,183 @@ func FetchMiddleProxyConfig(ctx context.Context) (string, error) {
 	return string(body), nil
 }
 
-type listenerInstance struct {
-	inboundID   int64
-	port        int
-	secret      string
-	decoyDomain string
-	adTag       string
-	publicIPv4  string
-	publicIPv6  string
-	ln          net.Listener
-	activeConns atomic.Int64
-	rxBytes     atomic.Int64
-	txBytes     atomic.Int64
-	stopCh      chan struct{}
+type countingConn struct {
+	essentials.Conn
+	rxBytes *atomic.Int64
+	txBytes *atomic.Int64
 }
 
-func (li *listenerInstance) serve() {
-	for {
-		conn, err := li.ln.Accept()
-		if err != nil {
-			select {
-			case <-li.stopCh:
-				return
-			default:
-				continue
-			}
-		}
-		go li.handleConn(conn)
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.rxBytes != nil {
+		c.rxBytes.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.txBytes != nil {
+		c.txBytes.Add(int64(n))
+	}
+	return n, err
+}
+
+func WrapCountingConn(conn net.Conn, rxBytes, txBytes *atomic.Int64) essentials.Conn {
+	return &countingConn{
+		Conn:    essentials.WrapNetConn(conn),
+		rxBytes: rxBytes,
+		txBytes: txBytes,
 	}
 }
 
-func (li *listenerInstance) handleConn(client net.Conn) {
-	li.activeConns.Add(1)
-	defer func() {
-		li.activeConns.Add(-1)
-		_ = client.Close()
-	}()
+type countingNetwork struct {
+	base    mtglib.Network
+	rxBytes *atomic.Int64
+	txBytes *atomic.Int64
+}
 
-	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
-	header := make([]byte, 512)
-	n, err := client.Read(header)
-	if err != nil || n == 0 {
-		return
-	}
-	li.rxBytes.Add(int64(n))
-	_ = client.SetReadDeadline(time.Time{})
-
-	decoyHost := li.decoyDomain
-	if decoyHost == "" {
-		decoyHost = "www.google.com"
-	}
-	targetAddr := net.JoinHostPort(decoyHost, "443")
-	upstream, err := net.DialTimeout("tcp", targetAddr, 8*time.Second)
+func (n *countingNetwork) Dial(networkName, address string) (essentials.Conn, error) {
+	conn, err := n.base.Dial(networkName, address)
 	if err != nil {
+		return nil, err
+	}
+	return &countingConn{Conn: conn, rxBytes: n.rxBytes, txBytes: n.txBytes}, nil
+}
+
+func (n *countingNetwork) DialContext(ctx context.Context, networkName, address string) (essentials.Conn, error) {
+	conn, err := n.base.DialContext(ctx, networkName, address)
+	if err != nil {
+		return nil, err
+	}
+	return &countingConn{Conn: conn, rxBytes: n.rxBytes, txBytes: n.txBytes}, nil
+}
+
+func (n *countingNetwork) MakeHTTPClient(dialFunc func(ctx context.Context, network, address string) (essentials.Conn, error)) *http.Client {
+	return n.base.MakeHTTPClient(dialFunc)
+}
+
+func (n *countingNetwork) NativeDialer() *net.Dialer {
+	return n.base.NativeDialer()
+}
+
+type metricsEventStream struct {
+	activeConns *atomic.Int64
+}
+
+func (m *metricsEventStream) Send(ctx context.Context, evt mtglib.Event) {
+	if m.activeConns == nil {
 		return
 	}
-	defer upstream.Close()
-
-	if wn, wErr := upstream.Write(header[:n]); wErr != nil {
-		return
-	} else {
-		li.txBytes.Add(int64(wn))
+	switch evt.(type) {
+	case mtglib.EventStart:
+		m.activeConns.Add(1)
+	case mtglib.EventFinish:
+		if m.activeConns.Add(-1) < 0 {
+			m.activeConns.Store(0)
+		}
 	}
+}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		copied, _ := io.Copy(upstream, client)
-		li.rxBytes.Add(copied)
-	}()
-	go func() {
-		defer wg.Done()
-		copied, _ := io.Copy(client, upstream)
-		li.txBytes.Add(copied)
-	}()
-	wg.Wait()
+type listenerInstance struct {
+	inboundID    int64
+	port         int
+	secret       string
+	decoyDomain  string
+	adTag        string
+	concurrency  uint
+	preferIP     string
+	publicIPv4   string
+	publicIPv6   string
+	clientIDs    []int64
+	ln           net.Listener
+	proxy        *mtglib.Proxy
+	activeConns  atomic.Int64
+	rxBytes      atomic.Int64
+	txBytes      atomic.Int64
+	rxBytesDelta atomic.Int64
+	txBytesDelta atomic.Int64
 }
 
 func (li *listenerInstance) stop() {
-	select {
-	case <-li.stopCh:
-	default:
-		close(li.stopCh)
+	if li.ln != nil {
+		_ = li.ln.Close()
 	}
-	_ = li.ln.Close()
+	if li.proxy != nil {
+		li.proxy.Shutdown()
+	}
+}
+
+type countingDualConn struct {
+	essentials.Conn
+	totalRx *atomic.Int64
+	totalTx *atomic.Int64
+	deltaRx *atomic.Int64
+	deltaTx *atomic.Int64
+}
+
+func (c *countingDualConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		v := int64(n)
+		c.totalRx.Add(v)
+		c.deltaRx.Add(v)
+	}
+	return n, err
+}
+
+func (c *countingDualConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		v := int64(n)
+		c.totalTx.Add(v)
+		c.deltaTx.Add(v)
+	}
+	return n, err
+}
+
+type dualCountingNetwork struct {
+	base    mtglib.Network
+	totalRx *atomic.Int64
+	totalTx *atomic.Int64
+	deltaRx *atomic.Int64
+	deltaTx *atomic.Int64
+}
+
+func (n *dualCountingNetwork) Dial(networkName, address string) (essentials.Conn, error) {
+	conn, err := n.base.Dial(networkName, address)
+	if err != nil {
+		return nil, err
+	}
+	return &countingDualConn{
+		Conn:    conn,
+		totalRx: n.totalRx,
+		totalTx: n.totalTx,
+		deltaRx: n.deltaRx,
+		deltaTx: n.deltaTx,
+	}, nil
+}
+
+func (n *dualCountingNetwork) DialContext(ctx context.Context, networkName, address string) (essentials.Conn, error) {
+	conn, err := n.base.DialContext(ctx, networkName, address)
+	if err != nil {
+		return nil, err
+	}
+	return &countingDualConn{
+		Conn:    conn,
+		totalRx: n.totalRx,
+		totalTx: n.totalTx,
+		deltaRx: n.deltaRx,
+		deltaTx: n.deltaTx,
+	}, nil
+}
+
+func (n *dualCountingNetwork) MakeHTTPClient(dialFunc func(ctx context.Context, network, address string) (essentials.Conn, error)) *http.Client {
+	return n.base.MakeHTTPClient(dialFunc)
+}
+
+func (n *dualCountingNetwork) NativeDialer() *net.Dialer {
+	return n.base.NativeDialer()
 }
 
 type Manager struct {
@@ -224,6 +338,15 @@ type Manager struct {
 func NewManager() *Manager {
 	return &Manager{
 		instances: make(map[int64]*listenerInstance),
+	}
+}
+
+func normalizePreferIP(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "prefer-ipv4", "prefer-ipv6", "only-ipv4", "only-ipv6":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "prefer-ipv4"
 	}
 }
 
@@ -250,9 +373,17 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 		_ = json.Unmarshal(inb.Settings, &settings)
 		decoy := resolveDecoyDomain(settings)
 		secret := resolveFullSecret(settings)
-		if inst.port != inb.ListenPort || inst.secret != secret || inst.decoyDomain != decoy || inst.adTag != settings.AdTag {
+		preferIP := normalizePreferIP(settings.PreferIP)
+		concurrency := settings.Concurrency
+		if concurrency == 0 {
+			concurrency = mtglib.DefaultConcurrency
+		}
+		if inst.port != inb.ListenPort || inst.secret != secret || inst.decoyDomain != decoy ||
+			inst.adTag != settings.AdTag || inst.preferIP != preferIP || inst.concurrency != concurrency {
 			inst.stop()
 			delete(m.instances, id)
+		} else {
+			inst.clientIDs = extractEnabledClientIDs(inb.Clients)
 		}
 	}
 
@@ -272,33 +403,97 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			}
 			continue
 		}
-		secret := resolveFullSecret(settings)
-		if err := ValidateFakeTLSSecret(secret); err != nil {
+		secretStr := resolveFullSecret(settings)
+		if err := ValidateFakeTLSSecret(secretStr); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
+		parsedSecret, err := mtglib.ParseSecret(secretStr)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		dialer, err := network.NewDefaultDialer(network.DefaultTimeout, 0)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("init mtg dialer: %w", err)
+			}
+			continue
+		}
+		baseNet, err := network.NewNetwork(dialer, "MixGate-MTProto/0.3.0", "1.1.1.1", 5*time.Second)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("init mtg network: %w", err)
+			}
+			continue
+		}
+
+		concurrency := settings.Concurrency
+		if concurrency == 0 {
+			concurrency = mtglib.DefaultConcurrency
+		}
+		preferIP := normalizePreferIP(settings.PreferIP)
+
+		inst := &listenerInstance{
+			inboundID:   id,
+			port:        inb.ListenPort,
+			secret:      secretStr,
+			decoyDomain: resolveDecoyDomain(settings),
+			adTag:       settings.AdTag,
+			concurrency: concurrency,
+			preferIP:    preferIP,
+			publicIPv4:  settings.PublicIPv4,
+			publicIPv6:  settings.PublicIPv6,
+			clientIDs:   extractEnabledClientIDs(inb.Clients),
+		}
+
+		countingNet := &dualCountingNetwork{
+			base:    baseNet,
+			totalRx: &inst.rxBytes,
+			totalTx: &inst.txBytes,
+			deltaRx: &inst.rxBytesDelta,
+			deltaTx: &inst.txBytesDelta,
+		}
+
+		proxy, err := mtglib.NewProxy(mtglib.ProxyOpts{
+			Secret:                   parsedSecret,
+			Network:                  countingNet,
+			AntiReplayCache:          antireplay.NewStableBloomFilter(antireplay.DefaultStableBloomFilterMaxSize, antireplay.DefaultStableBloomFilterErrorRate),
+			IPBlocklist:              ipblocklist.NewNoop(),
+			IPAllowlist:              ipblocklist.NewNoop(),
+			EventStream:              &metricsEventStream{activeConns: &inst.activeConns},
+			Logger:                   logger.NewNoopLogger(),
+			Concurrency:              concurrency,
+			PreferIP:                 preferIP,
+			AllowFallbackOnUnknownDC: true,
+		})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("init mtg proxy: %w", err)
+			}
+			continue
+		}
+
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", inb.ListenPort))
 		if err != nil {
+			proxy.Shutdown()
 			if firstErr == nil {
 				firstErr = fmt.Errorf("listen mtproto port %d: %w", inb.ListenPort, err)
 			}
 			continue
 		}
-		inst := &listenerInstance{
-			inboundID:   id,
-			port:        inb.ListenPort,
-			secret:      secret,
-			decoyDomain: resolveDecoyDomain(settings),
-			adTag:       settings.AdTag,
-			publicIPv4:  settings.PublicIPv4,
-			publicIPv6:  settings.PublicIPv6,
-			ln:          ln,
-			stopCh:      make(chan struct{}),
-		}
+
+		inst.ln = ln
+		inst.proxy = proxy
 		m.instances[id] = inst
-		go inst.serve()
+		go func(p *mtglib.Proxy, l net.Listener) {
+			_ = p.Serve(l)
+		}(proxy, ln)
 	}
 
 	if hasAdTag && m.proxyConfig == "" {
@@ -316,6 +511,16 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 	return firstErr
 }
 
+func extractEnabledClientIDs(clients []agenthub.SyncClient) []int64 {
+	out := make([]int64, 0, len(clients))
+	for _, c := range clients {
+		if c.Enabled && c.ClientID > 0 {
+			out = append(out, c.ClientID)
+		}
+	}
+	return out
+}
+
 func resolveDecoyDomain(s InboundSettings) string {
 	if strings.TrimSpace(s.FakeTLSDomain) != "" {
 		return strings.TrimSpace(s.FakeTLSDomain)
@@ -323,7 +528,7 @@ func resolveDecoyDomain(s InboundSettings) string {
 	if strings.TrimSpace(s.DecoyDomain) != "" {
 		return strings.TrimSpace(s.DecoyDomain)
 	}
-	return "www.google.com"
+	return "cloudflare.com"
 }
 
 func resolveFullSecret(s InboundSettings) string {
@@ -356,6 +561,34 @@ func (m *Manager) Counters() (rxTotal, txTotal int64) {
 		txTotal += inst.txBytes.Load()
 	}
 	return rxTotal, txTotal
+}
+
+func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stats := make([]agenthub.PeerTrafficStat, 0)
+	for _, inst := range m.instances {
+		dRx := inst.rxBytesDelta.Swap(0)
+		dTx := inst.txBytesDelta.Swap(0)
+		active := inst.activeConns.Load() > 0
+		if dRx == 0 && dTx == 0 && !active {
+			continue
+		}
+		if len(inst.clientIDs) == 0 {
+			continue
+		}
+		targetClientID := inst.clientIDs[0]
+		stats = append(stats, agenthub.PeerTrafficStat{
+			ClientID:   targetClientID,
+			InboundID:  inst.inboundID,
+			Identifier: inst.secret,
+			RxBytes:    dRx,
+			TxBytes:    dTx,
+			IsDelta:    true,
+			Online:     active || dRx > 0 || dTx > 0,
+		})
+	}
+	return stats
 }
 
 func (m *Manager) StopAll() {

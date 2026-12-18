@@ -1,22 +1,30 @@
 package config
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-const Version = "0.6.0"
+const Version = "0.3.0"
+
+const DefaultConfigEnvPath = "/etc/mixgate/config.env"
 
 type Config struct {
 	DataDir       string
+	DBType        string
+	DBDSN         string
 	DBPath        string
+	ConfigEnvPath string
 	MasterKeyPath string
 	MasterKeyHex  string
 	JWTSecret     string
@@ -33,8 +41,16 @@ type Config struct {
 	TLSMode       string
 }
 
+type PersistedDBConfig struct {
+	DBType string `json:"db_type"`
+	DBDSN  string `json:"db_dsn"`
+}
+
 func Load() (*Config, error) {
-	dataDir := getEnv("MIXGATE_DATA_DIR", "./data")
+	configEnvPath := getEnv("MIXGATE_CONFIG_ENV", DefaultConfigEnvPath)
+	fileEnv := readEnvFile(configEnvPath)
+
+	dataDir := getEnvWithFallback("MIXGATE_DATA_DIR", fileEnv, "./data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
@@ -61,10 +77,42 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	dbPath := getEnvWithFallback("MIXGATE_DB_PATH", fileEnv, filepath.Join(dataDir, "mixgate.db"))
+	dbType := firstNonEmpty(
+		os.Getenv("DB_TYPE"),
+		os.Getenv("MIXGATE_DB_TYPE"),
+		fileEnv["DB_TYPE"],
+		fileEnv["MIXGATE_DB_TYPE"],
+	)
+	dbDSN := firstNonEmpty(
+		os.Getenv("DB_DSN"),
+		os.Getenv("MIXGATE_DB_DSN"),
+		fileEnv["DB_DSN"],
+		fileEnv["MIXGATE_DB_DSN"],
+	)
+	if dbType == "" {
+		if persisted, pErr := ReadPersistedDBConfig(dataDir); pErr == nil && persisted.DBType != "" {
+			dbType = persisted.DBType
+			if dbDSN == "" {
+				dbDSN = persisted.DBDSN
+			}
+		}
+	}
+	dbType = NormalizeDBType(dbType)
+	if dbType == "sqlite" && dbDSN == "" {
+		dbDSN = dbPath
+	}
+	if dbType == "sqlite" && dbDSN != "" && dbPath == filepath.Join(dataDir, "mixgate.db") {
+		dbPath = dbDSN
+	}
+
 	cfg := &Config{
 		DataDir:       dataDir,
-		DBPath:        getEnv("MIXGATE_DB_PATH", filepath.Join(dataDir, "mixgate.db")),
-		MasterKeyPath: getEnv("MIXGATE_KEY_PATH", filepath.Join(dataDir, "master.key")),
+		DBType:        dbType,
+		DBDSN:         dbDSN,
+		DBPath:        dbPath,
+		ConfigEnvPath: configEnvPath,
+		MasterKeyPath: getEnvWithFallback("MIXGATE_KEY_PATH", fileEnv, filepath.Join(dataDir, "master.key")),
 		MasterKeyHex:  strings.TrimSpace(os.Getenv("MIXGATE_MASTER_KEY")),
 		JWTSecret:     strings.TrimSpace(os.Getenv("MIXGATE_JWT_SECRET")),
 		PanelHost:     getEnv("MIXGATE_PANEL_HOST", "0.0.0.0"),
@@ -81,6 +129,121 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func NormalizeDBType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "postgres", "postgresql", "pg":
+		return "postgres"
+	default:
+		return "sqlite"
+	}
+}
+
+func ReadPersistedDBConfig(dataDir string) (PersistedDBConfig, error) {
+	var out PersistedDBConfig
+	raw, err := os.ReadFile(filepath.Join(dataDir, "db_config.json"))
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, err
+	}
+	out.DBType = NormalizeDBType(out.DBType)
+	out.DBDSN = strings.TrimSpace(out.DBDSN)
+	return out, nil
+}
+
+func PersistDBConfig(dataDir, configEnvPath, dbType, dbDSN string) error {
+	cleanType := NormalizeDBType(dbType)
+	cleanDSN := strings.TrimSpace(dbDSN)
+	if dataDir != "" {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return fmt.Errorf("mkdir data dir: %w", err)
+		}
+		raw, _ := json.MarshalIndent(PersistedDBConfig{
+			DBType: cleanType,
+			DBDSN:  cleanDSN,
+		}, "", "  ")
+		if err := os.WriteFile(filepath.Join(dataDir, "db_config.json"), raw, 0o600); err != nil {
+			return fmt.Errorf("write db_config.json: %w", err)
+		}
+	}
+	if strings.TrimSpace(configEnvPath) != "" {
+		if err := UpsertEnvFile(configEnvPath, map[string]string{
+			"DB_TYPE": cleanType,
+			"DB_DSN":  cleanDSN,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func UpsertEnvFile(path string, updates map[string]string) error {
+	existing := readEnvFile(path)
+	for k, v := range updates {
+		existing[k] = v
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create env dir: %w", err)
+	}
+	keys := make([]string, 0, len(existing))
+	for k := range existing {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(existing[k])
+		b.WriteByte('\n')
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(b.String()), 0o600); err != nil {
+		return fmt.Errorf("write env file: %w", err)
+	}
+	return os.Rename(tmpPath, path)
+}
+
+func readEnvFile(path string) map[string]string {
+	out := make(map[string]string)
+	if strings.TrimSpace(path) == "" {
+		return out
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		val = strings.Trim(val, `"'`)
+		if key != "" {
+			out[key] = val
+		}
+	}
+	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func RandomCustomPath() (string, error) {
@@ -149,6 +312,16 @@ func NormalizeCustomPath(raw string) (string, error) {
 
 func getEnv(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func getEnvWithFallback(key string, fileEnv map[string]string, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(fileEnv[key]); v != "" {
 		return v
 	}
 	return fallback

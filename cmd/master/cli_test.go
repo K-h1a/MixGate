@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -247,5 +248,55 @@ func TestMasterCLIResetAdminAndShowInfo(t *testing.T) {
 	}
 	if strings.Contains(infoOut, "$argon2id$") {
 		t.Fatalf("show-info must never expose password hash")
+	}
+}
+
+func TestMasterCLIMigrateDBAndEnrollLocalNode(t *testing.T) {
+	cfg := testCLIConfig(t)
+	cfg.ConfigEnvPath = filepath.Join(cfg.DataDir, "config.env")
+
+	var out bytes.Buffer
+	if err := runCLI(cfg, []string{"init-config", "--panel-port", "27001", "--sub-port", "27002"}, &out); err != nil {
+		t.Fatalf("init-config failed: %v", err)
+	}
+
+	credDir := filepath.Join(cfg.DataDir, "node_mix")
+	out.Reset()
+	if err := runCLI(cfg, []string{"enroll-local-node", "--name", "Local Server", "--output-dir", credDir, "--public-ip", "203.0.113.10"}, &out); err != nil {
+		t.Fatalf("enroll-local-node failed: %v", err)
+	}
+	enrollOut := out.String()
+	if !strings.Contains(enrollOut, "NODE_NAME=Local Server") || !strings.Contains(enrollOut, "PUBLIC_HOST=203.0.113.10") {
+		t.Fatalf("unexpected enroll-local-node output: %s", enrollOut)
+	}
+	for _, f := range []string{"agent.key", "agent.crt", "ca.crt", "agent.json"} {
+		if _, err := os.Stat(filepath.Join(credDir, f)); err != nil {
+			t.Fatalf("expected %s to exist in %s: %v", f, credDir, err)
+		}
+	}
+
+	dstPath := filepath.Join(cfg.DataDir, "migrated.db")
+	out.Reset()
+	if err := runCLI(cfg, []string{
+		"migrate-db",
+		"--from-type", "sqlite",
+		"--from-dsn", cfg.DBPath,
+		"--to-type", "sqlite",
+		"--to-dsn", dstPath,
+		"--config-env", cfg.ConfigEnvPath,
+	}, &out); err != nil {
+		t.Fatalf("migrate-db failed: %v", err)
+	}
+	migOut := out.String()
+	if !strings.Contains(migOut, "Safety backup created") || !strings.Contains(migOut, "Database migration complete") {
+		t.Fatalf("unexpected migrate-db output: %s", migOut)
+	}
+
+	envRaw, err := os.ReadFile(cfg.ConfigEnvPath)
+	if err != nil {
+		t.Fatalf("read config.env: %v", err)
+	}
+	if !strings.Contains(string(envRaw), "DB_TYPE=sqlite") || !strings.Contains(string(envRaw), "DB_DSN="+dstPath) {
+		t.Fatalf("config.env not updated properly: %s", string(envRaw))
 	}
 }

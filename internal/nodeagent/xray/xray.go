@@ -426,6 +426,7 @@ func BuildFullConfigWithPolicy(
 				"0": map[string]any{
 					"statsUserUplink":   true,
 					"statsUserDownlink": true,
+					"statsUserOnline":   true,
 				},
 			},
 			"system": map[string]any{
@@ -734,6 +735,57 @@ func (m *Manager) ReconcileState(
 	return m.ReconcileStateWithPolicy(inbounds, outbounds, rules, DefaultStealthAlias, nil)
 }
 
+func TempConfigPath(configPath string) string {
+	dir := filepath.Dir(configPath)
+	base := filepath.Base(configPath)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if stem == "" {
+		stem = "xray"
+	}
+	return filepath.Join(dir, stem+".tmp.json")
+}
+
+func BuildTestArgs(tmpPath string) []string {
+	return []string{"run", "-test", "-format", "json", "-c", tmpPath}
+}
+
+func BuildRunArgs(configPath string) []string {
+	return []string{"run", "-format", "json", "-c", configPath}
+}
+
+func (m *Manager) BinaryVersion() string {
+	m.mu.Lock()
+	bin := m.binaryPath
+	alias := m.engineAlias
+	m.mu.Unlock()
+	if bin == "" {
+		bin = StealthBinaryPath(alias)
+	}
+	return DetectBinaryVersion(bin)
+}
+
+func (m *Manager) InstallVersion(ctx context.Context, targetVersion string) (string, error) {
+	m.mu.Lock()
+	alias := m.engineAlias
+	binPath := m.binaryPath
+	m.mu.Unlock()
+
+	if binPath == "" {
+		binPath = StealthBinaryPath(alias)
+	}
+	installedPath, err := InstallXrayVersionLinux(ctx, targetVersion, binPath)
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	m.binaryPath = installedPath
+	m.lastConfigRaw = nil
+	m.stopLocked()
+	m.mu.Unlock()
+	return DetectBinaryVersion(installedPath), nil
+}
+
 func (m *Manager) ForceRestart() {
 	m.mu.Lock()
 	m.lastConfigRaw = nil
@@ -792,7 +844,7 @@ func (m *Manager) ReconcileStateWithPolicy(
 		m.lastError = "create xray dir: " + err.Error()
 		return fmt.Errorf("create xray dir: %w", err)
 	}
-	tmpPath := m.configPath + ".tmp"
+	tmpPath := TempConfigPath(m.configPath)
 	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
 		m.lastError = "write xray temp config: " + err.Error()
 		return fmt.Errorf("write xray temp config: %w", err)
@@ -816,7 +868,7 @@ func (m *Manager) ReconcileStateWithPolicy(
 	m.binaryPath = binPath
 
 	xrayEnv := append(os.Environ(), "XRAY_LOCATION_ASSET="+ResolveAssetDir())
-	testCmd := exec.Command(binPath, "run", "-test", "-c", tmpPath)
+	testCmd := exec.Command(binPath, BuildTestArgs(tmpPath)...)
 	testCmd.Env = xrayEnv
 	if out, testErr := testCmd.CombinedOutput(); testErr != nil {
 		_ = os.Remove(tmpPath)
@@ -840,7 +892,7 @@ func (m *Manager) ReconcileStateWithPolicy(
 	m.stopLocked()
 
 	stderrBuf := &boundedBuffer{max: 4096}
-	cmd := exec.Command(binPath, "run", "-c", m.configPath)
+	cmd := exec.Command(binPath, BuildRunArgs(m.configPath)...)
 	cmd.Env = xrayEnv
 	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
@@ -938,75 +990,6 @@ func (m *Manager) stopLocked() {
 		m.cmd = nil
 	}
 	m.running = false
-}
-
-func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
-	m.mu.Lock()
-	indexCopy := make(map[string]clientMeta, len(m.clientIndex))
-	for k, v := range m.clientIndex {
-		indexCopy[k] = v
-	}
-	apiPort := m.apiPort
-	binName := m.binaryPath
-	m.mu.Unlock()
-
-	if len(indexCopy) == 0 {
-		return nil
-	}
-	binPath, err := exec.LookPath(binName)
-	if err != nil {
-		return nil
-	}
-	out, err := exec.Command(binPath, "api", "statsquery", fmt.Sprintf("--server=127.0.0.1:%d", apiPort), "-pattern", "user>>>").Output()
-	if err != nil {
-		return nil
-	}
-
-	var parsed struct {
-		Stat []struct {
-			Name  string `json:"name"`
-			Value int64  `json:"value"`
-		} `json:"stat"`
-	}
-	if err := json.Unmarshal(out, &parsed); err != nil {
-		return nil
-	}
-
-	agg := make(map[int64]*agenthub.PeerTrafficStat)
-	for _, item := range parsed.Stat {
-		parts := strings.Split(item.Name, ">>>")
-		if len(parts) != 4 || parts[0] != "user" || parts[2] != "traffic" {
-			continue
-		}
-		meta, ok := indexCopy[parts[1]]
-		if !ok {
-			continue
-		}
-		st, exists := agg[meta.ClientID]
-		if !exists {
-			st = &agenthub.PeerTrafficStat{
-				ClientID:   meta.ClientID,
-				InboundID:  meta.InboundID,
-				Identifier: parts[1],
-				Online:     item.Value > 0,
-			}
-			agg[meta.ClientID] = st
-		}
-		if parts[3] == "downlink" {
-			st.RxBytes += item.Value
-		} else if parts[3] == "uplink" {
-			st.TxBytes += item.Value
-		}
-		if item.Value > 0 {
-			st.Online = true
-		}
-	}
-
-	res := make([]agenthub.PeerTrafficStat, 0, len(agg))
-	for _, s := range agg {
-		res = append(res, *s)
-	}
-	return res
 }
 
 func (m *Manager) StopAll() {

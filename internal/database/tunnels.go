@@ -66,7 +66,7 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO tunnels (
 			name, iran_node_id, foreign_node_id, inbound_id,
 			mode, protocol, listen_port, target_port, transport_port,
@@ -82,15 +82,11 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	if err != nil {
 		return nil, fmt.Errorf("insert tunnel: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
 	return s.GetTunnelByID(ctx, id)
 }
 
 func (s *Store) GetTunnelByID(ctx context.Context, id int64) (*models.Tunnel, error) {
-	row := s.db.QueryRowContext(ctx, tunnelSelectQuery+" WHERE t.id = ?", id)
+	row := s.queryRow(ctx, tunnelSelectQuery+" WHERE t.id = ?", id)
 	return s.scanTunnel(row)
 }
 
@@ -103,7 +99,7 @@ func (s *Store) ListTunnels(ctx context.Context, nodeID int64) ([]models.Tunnel,
 	}
 	q += " ORDER BY t.id DESC"
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list tunnels: %w", err)
 	}
@@ -145,7 +141,7 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE tunnels
 		SET name = ?, iran_node_id = ?, foreign_node_id = ?, inbound_id = ?,
 			mode = ?, protocol = ?, listen_port = ?, target_port = ?, transport_port = ?,
@@ -175,7 +171,7 @@ func (s *Store) SetTunnelEnabled(ctx context.Context, id int64, enabled bool) er
 	if !enabled {
 		status = "down"
 	}
-	res, err := s.db.ExecContext(ctx, "UPDATE tunnels SET enabled = ?, status = ?, updated_at = ? WHERE id = ?", boolToInt(enabled), status, now, id)
+	res, err := s.exec(ctx, "UPDATE tunnels SET enabled = ?, status = ?, updated_at = ? WHERE id = ?", boolToInt(enabled), status, now, id)
 	if err != nil {
 		return fmt.Errorf("toggle tunnel: %w", err)
 	}
@@ -196,7 +192,7 @@ func (s *Store) UpdateTunnelTelemetry(ctx context.Context, tunnelID int64, statu
 		status = "down"
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		UPDATE tunnels
 		SET status = ?, latency_ms = ?, packet_loss = ?, rx_bytes = ?, tx_bytes = ?,
 			last_error = ?, last_checked_at = ?, updated_at = ?
@@ -209,7 +205,7 @@ func (s *Store) UpdateTunnelTelemetry(ctx context.Context, tunnelID int64, statu
 }
 
 func (s *Store) DeleteTunnel(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM tunnels WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM tunnels WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete tunnel: %w", err)
 	}
@@ -228,7 +224,7 @@ func (s *Store) HasTunnelPortConflict(ctx context.Context, nodeID int64, port in
 		return false, nil
 	}
 	var count int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT COUNT(1) FROM tunnels
 		WHERE id != ?
 		  AND (
@@ -244,7 +240,7 @@ func (s *Store) HasTunnelPortConflict(ctx context.Context, nodeID int64, port in
 	}
 
 	var inbCount int
-	err = s.db.QueryRowContext(ctx, `
+	err = s.queryRow(ctx, `
 		SELECT COUNT(1) FROM inbounds
 		WHERE node_id = ? AND listen_port = ?
 	`, nodeID, port).Scan(&inbCount)
@@ -256,7 +252,7 @@ func (s *Store) HasTunnelPortConflict(ctx context.Context, nodeID int64, port in
 
 func (s *Store) UsedPortsOnNode(ctx context.Context, nodeID int64) (map[int]bool, error) {
 	used := make(map[int]bool)
-	rows, err := s.db.QueryContext(ctx, "SELECT listen_port FROM inbounds WHERE node_id = ?", nodeID)
+	rows, err := s.query(ctx, "SELECT listen_port FROM inbounds WHERE node_id = ?", nodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +264,7 @@ func (s *Store) UsedPortsOnNode(ctx context.Context, nodeID int64) (map[int]bool
 	}
 	_ = rows.Close()
 
-	rows2, err := s.db.QueryContext(ctx, `
+	rows2, err := s.query(ctx, `
 		SELECT listen_port, transport_port FROM tunnels
 		WHERE iran_node_id = ? OR foreign_node_id = ?
 	`, nodeID, nodeID)

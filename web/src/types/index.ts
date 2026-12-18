@@ -69,6 +69,7 @@ export interface TOTPSetupResponse {
 
 export interface NodeEngineStatus {
   xray_running: boolean;
+  xray_version?: string;
   xray_error?: string;
   xray_inbounds: number;
   wg_running: boolean;
@@ -122,6 +123,8 @@ export interface TrafficPoint {
 
 export interface DashboardInfo {
   master_version: string;
+  db_engine?: string;
+  xray_version?: string;
   panel_uptime_sec: number;
   auto_update_agents: boolean;
   total_users: number;
@@ -193,6 +196,8 @@ export interface ClientInbound {
   config_json?: string;
   last_rx_bytes: number;
   last_tx_bytes: number;
+  upload_bytes?: number;
+  download_bytes?: number;
   enabled: boolean;
   created_at: string;
 }
@@ -217,6 +222,8 @@ export interface ClientItem {
   config_json: string;
   traffic_limit_bytes: number;
   traffic_used_bytes: number;
+  upload_bytes?: number;
+  download_bytes?: number;
   last_rx_bytes: number;
   last_tx_bytes: number;
   expiry_time: string | null;
@@ -225,6 +232,8 @@ export interface ClientItem {
   first_connected_at: string | null;
   max_devices: number;
   online: boolean;
+  last_online_at?: string | null;
+  online_ips?: string[];
   last_handshake: string | null;
   flapping_count: number;
   throttled: boolean;
@@ -743,10 +752,34 @@ export interface TelegramSettings {
   tg_daily_report_timezone: string;
   tg_backup_enabled: boolean;
   tg_backup_interval_hours: number;
+  tg_auto_backup_enabled?: boolean;
+  tg_backup_time?: string;
+  tg_backup_timezone?: string;
   tg_alerts_node_status: boolean;
   tg_alerts_tunnel_status: boolean;
   tg_alerts_security_ban: boolean;
   tg_alerts_client_limits: boolean;
+}
+
+export interface ReleaseEntry {
+  tag_name: string;
+  name: string;
+  published_at: string;
+  prerelease: boolean;
+  is_latest: boolean;
+  is_current: boolean;
+  direction: 'upgrade' | 'downgrade' | 'current' | string;
+}
+
+export interface SystemReleasesResponse {
+  current_panel_version: string;
+  current_xray_version: string;
+  panel_releases: ReleaseEntry[];
+  xray_releases: ReleaseEntry[];
+  panel_error?: string;
+  xray_error?: string;
+  github_repo: string;
+  xray_repo: string;
 }
 
 export interface OpenAPIParameter {

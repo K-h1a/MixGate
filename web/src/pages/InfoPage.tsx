@@ -4,24 +4,29 @@ import {
   Activity,
   AlertTriangle,
   ArchiveRestore,
+  ArrowDownCircle,
   ArrowRight,
+  ArrowUpCircle,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
   Cpu,
+  Database,
   Download,
   DownloadCloud,
+  ExternalLink,
   Globe,
   HardDrive,
   Loader2,
   MemoryStick,
   Network,
+  Package,
   Power,
   RefreshCw,
   RotateCw,
   Server,
   Shield,
-  Sparkles,
   Trash2,
   Upload,
   Users,
@@ -40,9 +45,9 @@ import { api, ApiError } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import { useTheme } from '../theme/ThemeContext';
 import { formatBytes } from '../lib/utils';
-import type { Admin, NodeServer, TunnelItem } from '../types';
+import type { Admin, NodeServer, ReleaseEntry, TunnelItem } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
-import { AutoConfigModal } from '../components/AutoConfigModal';
+import { Select } from '../components/ui/Select';
 
 function formatLocalTime(iso: string): string {
   if (!iso) return '';
@@ -86,12 +91,12 @@ function Meter({ label, value, color }: { label: string; value: number; color: s
 }
 
 export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isFa = lang === 'fa';
   const { theme } = useTheme();
   const queryClient = useQueryClient();
   const isSuper = !currentAdmin || currentAdmin.role === 'super_admin';
   const [expandedNode, setExpandedNode] = useState<number | null>(null);
-  const [autoConfigOpen, setAutoConfigOpen] = useState(false);
 
   const [opsFeedback, setOpsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
@@ -102,10 +107,24 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
   const [restartingPanel, setRestartingPanel] = useState(false);
 
+  const [panelVersionModalOpen, setPanelVersionModalOpen] = useState(false);
+  const [xrayVersionModalOpen, setXrayVersionModalOpen] = useState(false);
+  const [selectedPanelRelease, setSelectedPanelRelease] = useState<ReleaseEntry | null>(null);
+  const [selectedXrayRelease, setSelectedXrayRelease] = useState<ReleaseEntry | null>(null);
+  const [xrayTargetNodeId, setXrayTargetNodeId] = useState<string>('all');
+  const [versionApplying, setVersionApplying] = useState(false);
+
   const infoQuery = useQuery({
     queryKey: ['dashboard-info'],
     queryFn: api.dashboardInfo,
     refetchInterval: 10000,
+  });
+
+  const releasesQuery = useQuery({
+    queryKey: ['system-releases'],
+    queryFn: () => api.getSystemReleases(false),
+    enabled: isSuper && (panelVersionModalOpen || xrayVersionModalOpen),
+    staleTime: 60_000,
   });
 
   useEffect(() => {
@@ -190,6 +209,66 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     }
   };
 
+  const handleApplyPanelVersion = async () => {
+    if (!selectedPanelRelease) return;
+    setVersionApplying(true);
+    setOpsFeedback(null);
+    try {
+      await api.changePanelVersion(selectedPanelRelease.tag_name);
+      setPanelVersionModalOpen(false);
+      setSelectedPanelRelease(null);
+      setOpsFeedback({
+        type: 'ok',
+        text: isFa
+          ? `نسخه پنل به ${selectedPanelRelease.tag_name} تغییر کرد. در حال راه‌اندازی مجدد...`
+          : `Panel switched to ${selectedPanelRelease.tag_name}. Restarting service...`,
+      });
+      setRestartingPanel(true);
+    } catch (err) {
+      setOpsFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Failed to change panel version',
+      });
+    } finally {
+      setVersionApplying(false);
+    }
+  };
+
+  const handleApplyXrayVersion = async () => {
+    if (!selectedXrayRelease) return;
+    setVersionApplying(true);
+    setOpsFeedback(null);
+    try {
+      if (xrayTargetNodeId === 'all') {
+        const res = await api.setAllNodesXrayVersion(selectedXrayRelease.tag_name);
+        setOpsFeedback({
+          type: 'ok',
+          text: isFa
+            ? `دستور تغییر هسته Xray به ${selectedXrayRelease.tag_name} برای ${res.triggered.length} نود ارسال شد.`
+            : `Xray ${selectedXrayRelease.tag_name} dispatched to ${res.triggered.length} online node(s).`,
+        });
+      } else {
+        await api.setNodeXrayVersion(Number(xrayTargetNodeId), selectedXrayRelease.tag_name);
+        setOpsFeedback({
+          type: 'ok',
+          text: isFa
+            ? `دستور تغییر هسته Xray به ${selectedXrayRelease.tag_name} برای نود انتخابی ارسال شد.`
+            : `Xray ${selectedXrayRelease.tag_name} dispatched to selected node.`,
+        });
+      }
+      setXrayVersionModalOpen(false);
+      setSelectedXrayRelease(null);
+      queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
+    } catch (err) {
+      setOpsFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Failed to change Xray version',
+      });
+    } finally {
+      setVersionApplying(false);
+    }
+  };
+
   const updateNodeMutation = useMutation({
     mutationFn: (id: number) => api.updateNode(id, true),
     onSuccess: () => {
@@ -217,7 +296,10 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   });
 
   const data = infoQuery.data;
-  const masterVersion = data?.master_version ?? '';
+  const masterVersion = data?.master_version ?? 'v0.3.0';
+  const dbEngine = (data?.db_engine || 'sqlite').toLowerCase();
+  const dbEngineLabel = dbEngine === 'postgres' || dbEngine === 'postgresql' ? 'PostgreSQL' : 'SQLite';
+  const liveXrayVersion = data?.xray_version || '';
   const chartData = useMemo(
     () =>
       (data?.traffic_timeline ?? []).map((pt) => ({
@@ -486,16 +568,25 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.info.title}</h1>
-          <p className="mt-0.5 text-xs text-inkMuted">{t.info.subtitle}</p>
+          <Badge tone={dbEngineLabel === 'PostgreSQL' ? 'sky' : 'neutral'}>
+            <Database className="h-3 w-3" />
+            {dbEngineLabel}
+          </Badge>
+          <a
+            href="https://github.com/Mrzinex/MixGate"
+            target="_blank"
+            rel="noopener noreferrer"
+            dir="ltr"
+            className="inline-flex items-center gap-1 rounded-md border border-hairline bg-subtle px-2 py-0.5 font-mono text-[11px] font-medium text-inkMuted transition-colors hover:border-emerald-500/35 hover:text-ink"
+          >
+            <span>github.com/Mrzinex/MixGate</span>
+            <ExternalLink className="h-2.5 w-2.5" />
+          </a>
         </div>
         <div className="flex items-center gap-2">
-          <Button size="sm" onClick={() => setAutoConfigOpen(true)}>
-            <Sparkles className="h-3.5 w-3.5" />
-            {t.autoconfig.button}
-          </Button>
           <Button
             size="sm"
             variant="secondary"
@@ -509,60 +600,99 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
       </div>
 
       {isSuper && (
-        <Card className="flex flex-wrap items-center justify-between gap-3 p-3.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge tone="emerald">
-              <Clock className="h-3 w-3" />
-              {t.info.panelUptime}: <span dir="ltr" className="font-mono">{formatUptime(data?.panel_uptime_sec)}</span>
-            </Badge>
-            {masterVersion && (
-              <Badge tone="neutral">
-                <span dir="ltr" className="font-mono">{masterVersion}</span>
+        <Card className="p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-2 rounded-md border border-hairline bg-subtle px-2.5 py-1.5">
+                <Package className="h-3.5 w-3.5 text-emerald-500" />
+                <span className="text-xs font-medium text-inkMuted">
+                  {isFa ? 'پنل MixGate' : 'MixGate Panel'}
+                </span>
+                <span dir="ltr" className="font-mono text-xs font-semibold text-ink">
+                  {masterVersion}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedPanelRelease(null);
+                    setPanelVersionModalOpen(true);
+                  }}
+                  className="ms-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
+                >
+                  {isFa ? 'تغییر نسخه / آپدیت' : 'Change Version'}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 rounded-md border border-hairline bg-subtle px-2.5 py-1.5">
+                <Shield className="h-3.5 w-3.5 text-sky-500" />
+                <span className="text-xs font-medium text-inkMuted">
+                  {isFa ? 'هسته Xray' : 'Xray Core'}
+                </span>
+                <span dir="ltr" className="font-mono text-xs font-semibold text-ink">
+                  {liveXrayVersion || '-'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedXrayRelease(null);
+                    setXrayTargetNodeId('all');
+                    setXrayVersionModalOpen(true);
+                  }}
+                  className="ms-1 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-600 transition-colors hover:bg-sky-500/20 dark:text-sky-400"
+                >
+                  {isFa ? 'تغییر نسخه Xray' : 'Change Xray'}
+                </button>
+              </div>
+
+              <Badge tone="emerald">
+                <Clock className="h-3 w-3" />
+                {t.info.panelUptime}: <span dir="ltr" className="font-mono">{formatUptime(data?.panel_uptime_sec)}</span>
               </Badge>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={backupBusy}
-              onClick={handleQuickBackup}
-            >
-              <Download className="h-3.5 w-3.5 text-emerald-500" />
-              {t.info.quickBackup}
-            </Button>
-            <input
-              ref={restoreInputRef}
-              type="file"
-              accept=".mgbak,application/octet-stream"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0] ?? null;
-                if (f) {
-                  setRestoreFile(f);
-                  setRestoreOpen(true);
-                }
-                e.target.value = '';
-              }}
-            />
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={backupBusy}
-              onClick={() => restoreInputRef.current?.click()}
-            >
-              <Upload className="h-3.5 w-3.5 text-sky-500" />
-              {t.info.quickRestore}
-            </Button>
-            <Button
-              size="sm"
-              variant="danger"
-              disabled={restartingPanel}
-              onClick={() => setRestartConfirmOpen(true)}
-            >
-              <Power className="h-3.5 w-3.5" />
-              {t.info.restartPanel}
-            </Button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={backupBusy}
+                onClick={handleQuickBackup}
+              >
+                <Download className="h-3.5 w-3.5 text-emerald-500" />
+                {t.info.quickBackup}
+              </Button>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".mgbak,application/octet-stream"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0] ?? null;
+                  if (f) {
+                    setRestoreFile(f);
+                    setRestoreOpen(true);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={backupBusy}
+                onClick={() => restoreInputRef.current?.click()}
+              >
+                <Upload className="h-3.5 w-3.5 text-sky-500" />
+                {t.info.quickRestore}
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={restartingPanel}
+                onClick={() => setRestartConfirmOpen(true)}
+              >
+                <Power className="h-3.5 w-3.5" />
+                {t.info.restartPanel}
+              </Button>
+            </div>
           </div>
         </Card>
       )}
@@ -876,7 +1006,266 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
         </div>
       )}
 
-      <AutoConfigModal open={autoConfigOpen} onClose={() => setAutoConfigOpen(false)} />
+      <Modal
+        open={panelVersionModalOpen}
+        title={isFa ? 'مدیریت نسخه پنل MixGate' : 'MixGate Panel Version Manager'}
+        onClose={() => {
+          setPanelVersionModalOpen(false);
+          setSelectedPanelRelease(null);
+        }}
+        size="lg"
+      >
+        <div className="space-y-3.5">
+          <div className="flex items-center justify-between rounded-md border border-hairline bg-subtle px-3 py-2 text-xs">
+            <span className="text-inkMuted">
+              {isFa ? 'نسخه فعلی:' : 'Current version:'}{' '}
+              <span dir="ltr" className="font-mono font-semibold text-ink">
+                {releasesQuery.data?.current_panel_version || masterVersion}
+              </span>
+            </span>
+            <a
+              href="https://github.com/Mrzinex/MixGate/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+              dir="ltr"
+              className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-600 hover:underline dark:text-emerald-400"
+            >
+              Releases <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+
+          {releasesQuery.isLoading ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-xs text-inkMuted">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              {isFa ? 'در حال دریافت لیست نسخه‌ها از گیت‌هاب...' : 'Fetching releases from GitHub...'}
+            </div>
+          ) : releasesQuery.data?.panel_error ? (
+            <div className="rounded-md border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-400">
+              {releasesQuery.data.panel_error}
+            </div>
+          ) : (
+            <div className="max-h-72 space-y-1.5 overflow-y-auto pe-1">
+              {(releasesQuery.data?.panel_releases ?? []).map((rel) => {
+                const isSelected = selectedPanelRelease?.tag_name === rel.tag_name;
+                const isCurrent = rel.is_current || rel.direction === 'current';
+                return (
+                  <button
+                    key={rel.tag_name}
+                    type="button"
+                    disabled={isCurrent}
+                    onClick={() => setSelectedPanelRelease(rel)}
+                    className={`flex w-full items-center justify-between rounded-md border px-3 py-2 text-start transition-colors ${
+                      isCurrent
+                        ? 'cursor-default border-emerald-500/30 bg-emerald-500/5 opacity-80'
+                        : isSelected
+                          ? 'border-emerald-500 bg-emerald-500/10'
+                          : 'border-hairline bg-surface hover:border-hairlineHover hover:bg-subtle'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span dir="ltr" className="font-mono text-xs font-semibold text-ink">
+                          {rel.tag_name}
+                        </span>
+                        {rel.is_latest && <Badge tone="emerald">{isFa ? 'آخرین' : 'Latest'}</Badge>}
+                        {isCurrent && <Badge tone="neutral">{isFa ? 'فعلی' : 'Current'}</Badge>}
+                        {rel.direction === 'upgrade' && (
+                          <Badge tone="emerald">
+                            <ArrowUpCircle className="h-3 w-3" />
+                            {isFa ? 'ارتقا' : 'Upgrade'}
+                          </Badge>
+                        )}
+                        {rel.direction === 'downgrade' && (
+                          <Badge tone="amber">
+                            <ArrowDownCircle className="h-3 w-3" />
+                            {isFa ? 'تنزل نسخه' : 'Downgrade'}
+                          </Badge>
+                        )}
+                      </div>
+                      {rel.published_at && (
+                        <div dir="ltr" className="mt-0.5 font-mono text-[10px] text-inkMuted">
+                          {rel.published_at.slice(0, 10)}
+                        </div>
+                      )}
+                    </div>
+                    {isSelected && <Check className="h-4 w-4 shrink-0 text-emerald-500" />}
+                  </button>
+                );
+              })}
+              {(releasesQuery.data?.panel_releases ?? []).length === 0 && (
+                <div className="py-6 text-center text-xs text-inkMuted">{t.noData}</div>
+              )}
+            </div>
+          )}
+
+          {selectedPanelRelease && (
+            <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-300">
+              {isFa
+                ? `آیا مطمئن هستید که می‌خواهید پنل و نودهای متصل را به نسخه ${selectedPanelRelease.tag_name} تغییر دهید؟ سرویس پنل برای چند ثانیه ریستارت می‌شود.`
+                : `Switch MixGate Panel and connected agents to ${selectedPanelRelease.tag_name}? The panel service will restart briefly.`}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setPanelVersionModalOpen(false);
+                setSelectedPanelRelease(null);
+              }}
+            >
+              {t.cancel}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!selectedPanelRelease || versionApplying}
+              onClick={handleApplyPanelVersion}
+            >
+              {versionApplying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <DownloadCloud className="h-3.5 w-3.5" />}
+              {selectedPanelRelease
+                ? isFa
+                  ? `نصب ${selectedPanelRelease.tag_name}`
+                  : `Install ${selectedPanelRelease.tag_name}`
+                : isFa
+                  ? 'یک نسخه انتخاب کنید'
+                  : 'Select a version'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={xrayVersionModalOpen}
+        title={isFa ? 'تغییر نسخه هسته Xray-core' : 'Xray-core Version Manager'}
+        onClose={() => {
+          setXrayVersionModalOpen(false);
+          setSelectedXrayRelease(null);
+        }}
+        size="lg"
+      >
+        <div className="space-y-3.5">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {isFa ? 'نود هدف' : 'Target Node'}
+              </label>
+              <Select
+                value={xrayTargetNodeId}
+                onChange={setXrayTargetNodeId}
+                options={[
+                  {
+                    value: 'all',
+                    label: isFa
+                      ? `همه نودهای آنلاین (${vpnNodes.filter((n) => n.status === 'online').length})`
+                      : `All Online VPN Nodes (${vpnNodes.filter((n) => n.status === 'online').length})`,
+                  },
+                  ...vpnNodes.map((n) => ({
+                    value: String(n.id),
+                    label: `${n.name} (${n.engine_status?.xray_version || n.status})`,
+                  })),
+                ]}
+              />
+            </div>
+            <div className="flex flex-col justify-end">
+              <div className="rounded-md border border-hairline bg-subtle px-3 py-2 text-xs">
+                <span className="text-inkMuted">{isFa ? 'نسخه فعال:' : 'Active:'} </span>
+                <span dir="ltr" className="font-mono font-semibold text-ink">
+                  {liveXrayVersion || '-'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {releasesQuery.isLoading ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-xs text-inkMuted">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              {isFa ? 'در حال دریافت نسخه‌های Xray-core...' : 'Fetching Xray-core releases...'}
+            </div>
+          ) : releasesQuery.data?.xray_error ? (
+            <div className="rounded-md border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-600 dark:text-rose-400">
+              {releasesQuery.data.xray_error}
+            </div>
+          ) : (
+            <div className="max-h-72 space-y-1.5 overflow-y-auto pe-1">
+              {(releasesQuery.data?.xray_releases ?? []).map((rel) => {
+                const isSelected = selectedXrayRelease?.tag_name === rel.tag_name;
+                const isCurrent = rel.is_current || rel.direction === 'current';
+                return (
+                  <button
+                    key={rel.tag_name}
+                    type="button"
+                    onClick={() => setSelectedXrayRelease(rel)}
+                    className={`flex w-full items-center justify-between rounded-md border px-3 py-2 text-start transition-colors ${
+                      isSelected
+                        ? 'border-sky-500 bg-sky-500/10'
+                        : isCurrent
+                          ? 'border-emerald-500/30 bg-emerald-500/5 hover:border-hairlineHover'
+                          : 'border-hairline bg-surface hover:border-hairlineHover hover:bg-subtle'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span dir="ltr" className="font-mono text-xs font-semibold text-ink">
+                          {rel.tag_name}
+                        </span>
+                        {rel.is_latest && <Badge tone="emerald">{isFa ? 'آخرین' : 'Latest'}</Badge>}
+                        {isCurrent && <Badge tone="neutral">{isFa ? 'فعلی' : 'Current'}</Badge>}
+                        {rel.direction === 'upgrade' && (
+                          <Badge tone="emerald">
+                            <ArrowUpCircle className="h-3 w-3" />
+                            {isFa ? 'ارتقا' : 'Upgrade'}
+                          </Badge>
+                        )}
+                        {rel.direction === 'downgrade' && (
+                          <Badge tone="amber">
+                            <ArrowDownCircle className="h-3 w-3" />
+                            {isFa ? 'تنزل نسخه' : 'Downgrade'}
+                          </Badge>
+                        )}
+                      </div>
+                      {rel.published_at && (
+                        <div dir="ltr" className="mt-0.5 font-mono text-[10px] text-inkMuted">
+                          {rel.published_at.slice(0, 10)}
+                        </div>
+                      )}
+                    </div>
+                    {isSelected && <Check className="h-4 w-4 shrink-0 text-sky-500" />}
+                  </button>
+                );
+              })}
+              {(releasesQuery.data?.xray_releases ?? []).length === 0 && (
+                <div className="py-6 text-center text-xs text-inkMuted">{t.noData}</div>
+              )}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setXrayVersionModalOpen(false);
+                setSelectedXrayRelease(null);
+              }}
+            >
+              {t.cancel}
+            </Button>
+            <Button
+              variant="primary"
+              disabled={!selectedXrayRelease || versionApplying}
+              onClick={handleApplyXrayVersion}
+            >
+              {versionApplying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Shield className="h-3.5 w-3.5" />}
+              {selectedXrayRelease
+                ? isFa
+                  ? `اعمال Xray ${selectedXrayRelease.tag_name}`
+                  : `Apply Xray ${selectedXrayRelease.tag_name}`
+                : isFa
+                  ? 'یک نسخه انتخاب کنید'
+                  : 'Select a version'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       <Modal open={restoreOpen} title={t.settings.restoreConfirmTitle} onClose={() => setRestoreOpen(false)}>
         <div className="space-y-4">

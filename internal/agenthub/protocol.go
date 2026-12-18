@@ -25,6 +25,7 @@ const (
 	TypeSelfUpdate         = "SELF_UPDATE"
 	TypeUpdateStatus       = "UPDATE_STATUS"
 	TypeRestartEngine      = "RESTART_ENGINE"
+	TypeSetXrayVersion     = "SET_XRAY_VERSION"
 )
 
 type Envelope struct {
@@ -41,7 +42,7 @@ func IsAllowedMessageType(msgType string) bool {
 		TypeSyncTunnels, TypeTunnelTelemetry,
 		TypeProbeNetwork, TypeProbeNetworkResult,
 		TypeTestTunnel, TypeTestTunnelResult,
-		TypeSelfUpdate, TypeUpdateStatus, TypeRestartEngine:
+		TypeSelfUpdate, TypeUpdateStatus, TypeRestartEngine, TypeSetXrayVersion:
 		return true
 	default:
 		return false
@@ -69,6 +70,10 @@ type UpdateStatusPayload struct {
 
 type RestartEnginePayload struct {
 	Engine string `json:"engine,omitempty"`
+}
+
+type SetXrayVersionPayload struct {
+	Version string `json:"version"`
 }
 
 type SyncClient struct {
@@ -134,14 +139,16 @@ type SyncAckPayload struct {
 }
 
 type PeerTrafficStat struct {
-	ClientID          int64  `json:"client_id"`
-	InboundID         int64  `json:"inbound_id"`
-	Identifier        string `json:"identifier"`
-	RxBytes           int64  `json:"rx_bytes"`
-	TxBytes           int64  `json:"tx_bytes"`
-	LastHandshakeUnix int64  `json:"last_handshake_unix"`
-	EndpointIP        string `json:"endpoint_ip,omitempty"`
-	Online            bool   `json:"online"`
+	ClientID          int64    `json:"client_id"`
+	InboundID         int64    `json:"inbound_id"`
+	Identifier        string   `json:"identifier"`
+	RxBytes           int64    `json:"rx_bytes"`
+	TxBytes           int64    `json:"tx_bytes"`
+	IsDelta           bool     `json:"is_delta,omitempty"`
+	LastHandshakeUnix int64    `json:"last_handshake_unix"`
+	EndpointIP        string   `json:"endpoint_ip,omitempty"`
+	OnlineIPs         []string `json:"online_ips,omitempty"`
+	Online            bool     `json:"online"`
 }
 
 type FlappingEvent struct {

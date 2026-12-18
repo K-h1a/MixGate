@@ -492,7 +492,6 @@ export function ApiDocsPage() {
             <h1 className="text-xl font-semibold tracking-tight text-ink">{t.apiDocs.title}</h1>
             <Badge tone="emerald">OpenAPI {spec?.openapi ?? '3.1.0'}</Badge>
           </div>
-          <p className="mt-0.5 text-xs text-inkMuted">{t.apiDocs.subtitle}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="secondary" onClick={handleDownloadSpec} disabled={!spec}>

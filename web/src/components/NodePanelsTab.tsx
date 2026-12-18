@@ -37,6 +37,7 @@ import type {
 import { Badge, Button, Card, Input, Modal, UnitInput } from './ui/Primitives';
 import { Select, type SelectOption } from './ui/Select';
 import { SegmentedControl, Switch } from './ui/Controls';
+import { DateDurationPicker } from './ui/DateDurationPicker';
 
 interface NodePanelsTabProps {
   openCreateSignal?: number;
@@ -974,7 +975,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-inkSecondary">{t.nodes.fedKeyExpiry}</label>
-              <Input type="date" value={fkExpiryDate} onChange={(e) => setFkExpiryDate(e.target.value)} />
+              <DateDurationPicker value={fkExpiryDate} onChange={setFkExpiryDate} />
             </div>
             {allNodes.length > 0 && (
               <div>

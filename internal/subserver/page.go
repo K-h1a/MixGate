@@ -374,7 +374,7 @@ const pageHTML = `<!doctype html>
 </div>
 {{end}}
 </div>
-<div class="foot">{{.Brand}}</div>
+<div class="foot">{{.Brand}} · <a href="https://github.com/Mrzinex/MixGate" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;opacity:0.85">Powered by MixGate</a></div>
 </div>
 <div class="toast" id="mg-toast" role="status" aria-live="polite"></div>
 <script nonce="{{.Nonce}}">{{.Script}}</script>

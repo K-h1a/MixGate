@@ -12,21 +12,21 @@ import (
 )
 
 func (s *Store) CreateEnrollmentToken(ctx context.Context, tokenHash, targetType, nodeName string, expiresAt time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO enrollment_tokens (token_hash, target_type, node_name, expires_at, used)
 		VALUES (?, ?, ?, ?, 0)
 	`, tokenHash, targetType, nodeName, expiresAt.UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, fmt.Errorf("insert enrollment token: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) GetValidEnrollmentToken(ctx context.Context, tokenHash string) (*models.EnrollmentToken, error) {
 	var tok models.EnrollmentToken
 	var expiresRaw, createdRaw string
 	var usedInt int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT id, token_hash, target_type, node_name, expires_at, used, created_at
 		FROM enrollment_tokens
 		WHERE token_hash = ?
@@ -59,7 +59,7 @@ func (s *Store) ConsumeEnrollmentToken(ctx context.Context, tokenHash string) (*
 	var tok models.EnrollmentToken
 	var expiresRaw, createdRaw string
 	var usedInt int
-	err = tx.QueryRowContext(ctx, `
+	err = s.txQueryRow(ctx, tx, `
 		SELECT id, token_hash, target_type, node_name, expires_at, used, created_at
 		FROM enrollment_tokens
 		WHERE token_hash = ?
@@ -81,7 +81,7 @@ func (s *Store) ConsumeEnrollmentToken(ctx context.Context, tokenHash string) (*
 		return nil, errors.New("enrollment token expired")
 	}
 
-	res, err := tx.ExecContext(ctx, "UPDATE enrollment_tokens SET used = 1 WHERE id = ? AND used = 0", tok.ID)
+	res, err := s.txExec(ctx, tx, "UPDATE enrollment_tokens SET used = 1 WHERE id = ? AND used = 0", tok.ID)
 	if err != nil {
 		return nil, fmt.Errorf("mark token used: %w", err)
 	}
@@ -113,7 +113,7 @@ func (s *Store) CreateNode(ctx context.Context, node *models.Node) (int64, error
 	if node.LastSeen != nil {
 		lastSeen = node.LastSeen.UTC().Format(time.RFC3339)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO nodes (
 			node_uuid, name, host, node_role, agent_version, cert_fingerprint, status,
 			cpu_usage, ram_usage, disk_usage, net_rx_rate, net_tx_rate,
@@ -127,21 +127,21 @@ func (s *Store) CreateNode(ctx context.Context, node *models.Node) (int64, error
 	if err != nil {
 		return 0, fmt.Errorf("insert node: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) GetNodeByID(ctx context.Context, id int64) (*models.Node, error) {
-	row := s.db.QueryRowContext(ctx, nodeSelectQuery+" WHERE id = ?", id)
+	row := s.queryRow(ctx, nodeSelectQuery+" WHERE id = ?", id)
 	return scanNode(row)
 }
 
 func (s *Store) GetNodeByUUID(ctx context.Context, nodeUUID string) (*models.Node, error) {
-	row := s.db.QueryRowContext(ctx, nodeSelectQuery+" WHERE node_uuid = ?", nodeUUID)
+	row := s.queryRow(ctx, nodeSelectQuery+" WHERE node_uuid = ?", nodeUUID)
 	return scanNode(row)
 }
 
 func (s *Store) ListNodes(ctx context.Context) ([]models.Node, error) {
-	rows, err := s.db.QueryContext(ctx, nodeSelectQuery+" ORDER BY id ASC")
+	rows, err := s.query(ctx, nodeSelectQuery+" ORDER BY id ASC")
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
@@ -216,7 +216,7 @@ func (s *Store) UpdateNodeTelemetryFull(
 		errBytes = []byte("[]")
 	}
 
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		UPDATE nodes
 		SET status = 'online',
 			agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
@@ -236,12 +236,12 @@ func (s *Store) UpdateNodeTelemetryFull(
 		return fmt.Errorf("update node telemetry: %w", err)
 	}
 
-	_, _ = s.db.ExecContext(ctx, `
+	_, _ = s.exec(ctx, `
 		INSERT INTO traffic_history (node_id, rx_bytes, tx_bytes, online_clients, recorded_at)
 		VALUES (?, ?, ?, ?, ?)
 	`, nodeID, rxRate, txRate, activeClients, now)
 
-	_, _ = s.db.ExecContext(ctx, `
+	_, _ = s.exec(ctx, `
 		DELETE FROM traffic_history
 		WHERE id NOT IN (SELECT id FROM traffic_history ORDER BY id DESC LIMIT 500)
 	`)
@@ -258,18 +258,18 @@ func (s *Store) AppendNodeError(ctx context.Context, nodeID int64, errMsg string
 		logs = logs[len(logs)-20:]
 	}
 	raw, _ := json.Marshal(logs)
-	_, err = s.db.ExecContext(ctx, "UPDATE nodes SET last_error = ?, error_log_json = ? WHERE id = ?", errMsg, string(raw), nodeID)
+	_, err = s.exec(ctx, "UPDATE nodes SET last_error = ?, error_log_json = ? WHERE id = ?", errMsg, string(raw), nodeID)
 	return err
 }
 
 func (s *Store) SetNodeStatus(ctx context.Context, nodeID int64, status string) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE nodes SET status = ? WHERE id = ?", status, nodeID)
+	_, err := s.exec(ctx, "UPDATE nodes SET status = ? WHERE id = ?", status, nodeID)
 	return err
 }
 
 func (s *Store) MarkStaleNodesOffline(ctx context.Context, timeout time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-timeout).Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE nodes
 		SET status = 'offline', active_clients = 0
 		WHERE status = 'online' AND (last_seen IS NULL OR last_seen < ?)
@@ -281,7 +281,7 @@ func (s *Store) MarkStaleNodesOffline(ctx context.Context, timeout time.Duration
 }
 
 func (s *Store) DeleteNode(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM nodes WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM nodes WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete node: %w", err)
 	}
@@ -299,7 +299,7 @@ func (s *Store) ListTrafficTimeline(ctx context.Context, limit int) ([]models.Tr
 	if limit <= 0 || limit > 200 {
 		limit = 30
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT recorded_at, SUM(rx_bytes), SUM(tx_bytes), SUM(online_clients)
 		FROM traffic_history
 		GROUP BY recorded_at

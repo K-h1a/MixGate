@@ -24,7 +24,7 @@ func (s *Store) CreateClient(ctx context.Context, client *models.Client) (int64,
 	if client.GroupID != nil && *client.GroupID > 0 {
 		groupVal = *client.GroupID
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO clients (
 			admin_id, inbound_id, group_id, note, email_or_name, sub_token, config_enc,
 			traffic_limit_bytes, traffic_used_bytes, expiry_time,
@@ -38,10 +38,6 @@ func (s *Store) CreateClient(ctx context.Context, client *models.Client) (int64,
 	if err != nil {
 		return 0, fmt.Errorf("insert client: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
 	if client.InboundID > 0 {
 		_, _ = s.UpsertClientInbound(ctx, &models.ClientInbound{
 			ClientID:   id,
@@ -54,7 +50,7 @@ func (s *Store) CreateClient(ctx context.Context, client *models.Client) (int64,
 }
 
 func (s *Store) GetClientByID(ctx context.Context, id int64) (*models.Client, error) {
-	row := s.db.QueryRowContext(ctx, clientSelectQuery+" WHERE c.id = ? AND c.deleted_at IS NULL", id)
+	row := s.queryRow(ctx, clientSelectQuery+" WHERE c.id = ? AND c.deleted_at IS NULL", id)
 	c, err := s.scanClient(row)
 	if err != nil {
 		return nil, err
@@ -124,7 +120,7 @@ func (s *Store) ListClients(ctx context.Context, f ClientFilter) ([]models.Clien
 	}
 
 	q := clientSelectQuery + " WHERE " + strings.Join(conds, " AND ") + " ORDER BY c.id DESC"
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list clients: %w", err)
 	}
@@ -148,15 +144,17 @@ func (s *Store) ListClients(ctx context.Context, f ClientFilter) ([]models.Clien
 }
 
 func (s *Store) ListActiveClientsByInbound(ctx context.Context, inboundID int64) ([]models.Client, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT
 			c.id, c.admin_id, a.username, ci.inbound_id, i.tag, i.protocol,
 			i.node_id, n.name, c.group_id, COALESCE(g.name, ''), COALESCE(g.color, ''), c.note,
 			c.email_or_name, c.sub_token,
 			CASE WHEN ci.config_enc != '' THEN ci.config_enc ELSE c.config_enc END,
-			c.traffic_limit_bytes, c.traffic_used_bytes, ci.last_rx_bytes, ci.last_tx_bytes,
+			c.traffic_limit_bytes, c.traffic_used_bytes, c.upload_bytes, c.download_bytes,
+			ci.last_rx_bytes, ci.last_tx_bytes,
 			c.expiry_time, c.on_hold, c.on_hold_duration_sec, c.first_connected_at,
-			c.max_devices, c.online, c.last_handshake, c.flapping_count, c.throttled,
+			c.max_devices, c.online, c.last_online_at, c.online_ips_json, c.last_handshake,
+			c.flapping_count, c.throttled,
 			c.enabled, c.deleted_at, c.created_at
 		FROM client_inbounds ci
 		JOIN clients c ON c.id = ci.client_id
@@ -196,7 +194,7 @@ func (s *Store) UpdateClient(ctx context.Context, client *models.Client) error {
 	if client.GroupID != nil && *client.GroupID > 0 {
 		groupVal = *client.GroupID
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE clients
 		SET inbound_id = ?, group_id = ?, note = ?, email_or_name = ?, config_enc = ?, traffic_limit_bytes = ?,
 			expiry_time = ?, on_hold = ?, on_hold_duration_sec = ?,
@@ -221,9 +219,9 @@ func (s *Store) UpdateClient(ctx context.Context, client *models.Client) error {
 }
 
 func (s *Store) ResetClientTraffic(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE clients
-		SET traffic_used_bytes = 0, last_rx_bytes = 0, last_tx_bytes = 0
+		SET traffic_used_bytes = 0, upload_bytes = 0, download_bytes = 0, last_rx_bytes = 0, last_tx_bytes = 0
 		WHERE id = ? AND deleted_at IS NULL
 	`, id)
 	if err != nil {
@@ -236,12 +234,12 @@ func (s *Store) ResetClientTraffic(ctx context.Context, id int64) error {
 	if affected == 0 {
 		return ErrNotFound
 	}
-	_, _ = s.db.ExecContext(ctx, "UPDATE client_inbounds SET last_rx_bytes = 0, last_tx_bytes = 0 WHERE client_id = ?", id)
+	_, _ = s.exec(ctx, "UPDATE client_inbounds SET last_rx_bytes = 0, last_tx_bytes = 0, upload_bytes = 0, download_bytes = 0 WHERE client_id = ?", id)
 	return nil
 }
 
 func (s *Store) SetClientEnabled(ctx context.Context, id int64, enabled bool) error {
-	res, err := s.db.ExecContext(ctx, "UPDATE clients SET enabled = ? WHERE id = ? AND deleted_at IS NULL", boolToInt(enabled), id)
+	res, err := s.exec(ctx, "UPDATE clients SET enabled = ? WHERE id = ? AND deleted_at IS NULL", boolToInt(enabled), id)
 	if err != nil {
 		return err
 	}
@@ -257,7 +255,7 @@ func (s *Store) SetClientEnabled(ctx context.Context, id int64, enabled bool) er
 
 func (s *Store) SoftDeleteClient(ctx context.Context, id int64) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, "UPDATE clients SET deleted_at = ?, enabled = 0, online = 0 WHERE id = ? AND deleted_at IS NULL", now, id)
+	res, err := s.exec(ctx, "UPDATE clients SET deleted_at = ?, enabled = 0, online = 0 WHERE id = ? AND deleted_at IS NULL", now, id)
 	if err != nil {
 		return err
 	}
@@ -306,6 +304,12 @@ func (s *Store) ApplyClientTelemetryDetailed(
 	} else {
 		deltaTx = txBytes
 	}
+	if deltaRx < 0 {
+		deltaRx = 0
+	}
+	if deltaTx < 0 {
+		deltaTx = 0
+	}
 	deltaBytes = deltaRx + deltaTx
 	newUsed := c.TrafficUsedBytes + deltaBytes
 
@@ -333,7 +337,7 @@ func (s *Store) ApplyClientTelemetryDetailed(
 		disableReason = "expired"
 	}
 
-	var firstConnVal, expiryVal, handshakeVal any
+	var firstConnVal, expiryVal, handshakeVal, lastOnlineVal any
 	if firstConn != nil {
 		firstConnVal = firstConn.UTC().Format(time.RFC3339)
 	}
@@ -345,31 +349,39 @@ func (s *Store) ApplyClientTelemetryDetailed(
 	} else if c.LastHandshake != nil {
 		handshakeVal = c.LastHandshake.UTC().Format(time.RFC3339)
 	}
+	if online || deltaBytes > 0 {
+		lastOnlineVal = now.Format(time.RFC3339)
+	} else if c.LastOnlineAt != nil {
+		lastOnlineVal = c.LastOnlineAt.UTC().Format(time.RFC3339)
+	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.exec(ctx, `
 		UPDATE clients
-		SET traffic_used_bytes = ?,
+		SET traffic_used_bytes = traffic_used_bytes + ?,
+			upload_bytes = upload_bytes + ?,
+			download_bytes = download_bytes + ?,
 			last_rx_bytes = ?,
 			last_tx_bytes = ?,
 			online = ?,
+			last_online_at = ?,
 			last_handshake = ?,
 			first_connected_at = ?,
 			expiry_time = ?,
 			enabled = ?
 		WHERE id = ?
-	`, newUsed, rxBytes, txBytes, boolToInt(online), handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+	`, deltaBytes, deltaTx, deltaRx, rxBytes, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
 	if err != nil {
 		return 0, false, "", clientName, err
 	}
 
 	if deltaBytes > 0 {
-		_, _ = s.db.ExecContext(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
+		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
 	}
 	return deltaBytes, autoDisabled, disableReason, clientName, nil
 }
 
 func (s *Store) RecordClientFlapping(ctx context.Context, clientID int64, throttle bool) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		UPDATE clients
 		SET flapping_count = flapping_count + 1,
 			throttled = CASE WHEN ? = 1 THEN 1 ELSE throttled END
@@ -380,13 +392,13 @@ func (s *Store) RecordClientFlapping(ctx context.Context, clientID int64, thrott
 
 func (s *Store) CountAdminActiveClients(ctx context.Context, adminID int64) (int64, error) {
 	var count int64
-	err := s.db.QueryRowContext(ctx, "SELECT COUNT(1) FROM clients WHERE admin_id = ? AND deleted_at IS NULL", adminID).Scan(&count)
+	err := s.queryRow(ctx, "SELECT COUNT(1) FROM clients WHERE admin_id = ? AND deleted_at IS NULL", adminID).Scan(&count)
 	return count, err
 }
 
 func (s *Store) GetDashboardTotals(ctx context.Context, adminID int64) (totalUsers, onlineUsers, deletedClients, totalTraffic int64, err error) {
 	if adminID > 0 {
-		err = s.db.QueryRowContext(ctx, `
+		err = s.queryRow(ctx, `
 			SELECT
 				COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0),
 				COALESCE(SUM(CASE WHEN deleted_at IS NULL AND online = 1 THEN 1 ELSE 0 END), 0),
@@ -397,7 +409,7 @@ func (s *Store) GetDashboardTotals(ctx context.Context, adminID int64) (totalUse
 		`, adminID).Scan(&totalUsers, &onlineUsers, &deletedClients, &totalTraffic)
 		return
 	}
-	err = s.db.QueryRowContext(ctx, `
+	err = s.queryRow(ctx, `
 		SELECT
 			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN deleted_at IS NULL AND online = 1 THEN 1 ELSE 0 END), 0),
@@ -413,9 +425,11 @@ const clientSelectQuery = `
 		c.id, c.admin_id, a.username, c.inbound_id, i.tag, i.protocol,
 		i.node_id, n.name, c.group_id, COALESCE(g.name, ''), COALESCE(g.color, ''), c.note,
 		c.email_or_name, c.sub_token, c.config_enc,
-		c.traffic_limit_bytes, c.traffic_used_bytes, c.last_rx_bytes, c.last_tx_bytes,
+		c.traffic_limit_bytes, c.traffic_used_bytes, c.upload_bytes, c.download_bytes,
+		c.last_rx_bytes, c.last_tx_bytes,
 		c.expiry_time, c.on_hold, c.on_hold_duration_sec, c.first_connected_at,
-		c.max_devices, c.online, c.last_handshake, c.flapping_count, c.throttled,
+		c.max_devices, c.online, c.last_online_at, c.online_ips_json, c.last_handshake,
+		c.flapping_count, c.throttled,
 		c.enabled, c.deleted_at, c.created_at
 	FROM clients c
 	JOIN admins a ON a.id = c.admin_id
@@ -427,16 +441,18 @@ const clientSelectQuery = `
 func (s *Store) scanClient(scanner rowScanner) (*models.Client, error) {
 	var c models.Client
 	var groupID sql.NullInt64
-	var expiryRaw, firstConnRaw, handshakeRaw, deletedRaw sql.NullString
-	var createdRaw string
+	var expiryRaw, firstConnRaw, lastOnlineRaw, handshakeRaw, deletedRaw sql.NullString
+	var onlineIPsRaw, createdRaw string
 	var onHoldInt, onlineInt, throttledInt, enabledInt int
 	err := scanner.Scan(
 		&c.ID, &c.AdminID, &c.AdminUsername, &c.InboundID, &c.InboundTag, &c.InboundProtocol,
 		&c.NodeID, &c.NodeName, &groupID, &c.GroupName, &c.GroupColor, &c.Note,
 		&c.EmailOrName, &c.SubToken, &c.ConfigEnc,
-		&c.TrafficLimitBytes, &c.TrafficUsedBytes, &c.LastRxBytes, &c.LastTxBytes,
+		&c.TrafficLimitBytes, &c.TrafficUsedBytes, &c.UploadBytes, &c.DownloadBytes,
+		&c.LastRxBytes, &c.LastTxBytes,
 		&expiryRaw, &onHoldInt, &c.OnHoldDurationSec, &firstConnRaw,
-		&c.MaxDevices, &onlineInt, &handshakeRaw, &c.FlappingCount, &throttledInt,
+		&c.MaxDevices, &onlineInt, &lastOnlineRaw, &onlineIPsRaw, &handshakeRaw,
+		&c.FlappingCount, &throttledInt,
 		&enabledInt, &deletedRaw, &createdRaw,
 	)
 	if err != nil {
@@ -454,6 +470,7 @@ func (s *Store) scanClient(scanner rowScanner) (*models.Client, error) {
 	c.Throttled = throttledInt == 1
 	c.Enabled = enabledInt == 1
 	c.CreatedAt = parseSQLiteTime(createdRaw)
+	c.OnlineIPs = unmarshalStringList(onlineIPsRaw)
 	if expiryRaw.Valid && expiryRaw.String != "" {
 		t := parseSQLiteTime(expiryRaw.String)
 		if !t.IsZero() {
@@ -464,6 +481,12 @@ func (s *Store) scanClient(scanner rowScanner) (*models.Client, error) {
 		t := parseSQLiteTime(firstConnRaw.String)
 		if !t.IsZero() {
 			c.FirstConnectedAt = &t
+		}
+	}
+	if lastOnlineRaw.Valid && lastOnlineRaw.String != "" {
+		t := parseSQLiteTime(lastOnlineRaw.String)
+		if !t.IsZero() {
+			c.LastOnlineAt = &t
 		}
 	}
 	if handshakeRaw.Valid && handshakeRaw.String != "" {

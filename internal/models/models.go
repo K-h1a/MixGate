@@ -69,6 +69,7 @@ type Admin struct {
 
 type NodeEngineStatus struct {
 	XrayRunning    bool   `json:"xray_running"`
+	XrayVersion    string `json:"xray_version,omitempty"`
 	XrayError      string `json:"xray_error,omitempty"`
 	XrayInbounds   int    `json:"xray_inbounds"`
 	WGRunning      bool   `json:"wg_running"`
@@ -302,6 +303,8 @@ type ClientInbound struct {
 	ConfigJSON      string    `json:"config_json,omitempty"`
 	LastRxBytes     int64     `json:"last_rx_bytes"`
 	LastTxBytes     int64     `json:"last_tx_bytes"`
+	UploadBytes     int64     `json:"upload_bytes"`
+	DownloadBytes   int64     `json:"download_bytes"`
 	Enabled         bool      `json:"enabled"`
 	CreatedAt       time.Time `json:"created_at"`
 }
@@ -327,6 +330,8 @@ type Client struct {
 	ConfigJSON        string          `json:"config_json"`
 	TrafficLimitBytes int64           `json:"traffic_limit_bytes"`
 	TrafficUsedBytes  int64           `json:"traffic_used_bytes"`
+	UploadBytes       int64           `json:"upload_bytes"`
+	DownloadBytes     int64           `json:"download_bytes"`
 	LastRxBytes       int64           `json:"last_rx_bytes"`
 	LastTxBytes       int64           `json:"last_tx_bytes"`
 	ExpiryTime        *time.Time      `json:"expiry_time"`
@@ -335,6 +340,8 @@ type Client struct {
 	FirstConnectedAt  *time.Time      `json:"first_connected_at"`
 	MaxDevices        int             `json:"max_devices"`
 	Online            bool            `json:"online"`
+	LastOnlineAt      *time.Time      `json:"last_online_at"`
+	OnlineIPs         []string        `json:"online_ips,omitempty"`
 	LastHandshake     *time.Time      `json:"last_handshake"`
 	FlappingCount     int             `json:"flapping_count"`
 	Throttled         bool            `json:"throttled"`
@@ -352,6 +359,8 @@ type TrafficPoint struct {
 
 type DashboardInfo struct {
 	MasterVersion    string         `json:"master_version"`
+	DBEngine         string         `json:"db_engine"`
+	XrayVersion      string         `json:"xray_version,omitempty"`
 	PanelUptimeSec   int64          `json:"panel_uptime_sec"`
 	AutoUpdateAgents bool           `json:"auto_update_agents"`
 	TotalUsers       int64          `json:"total_users"`

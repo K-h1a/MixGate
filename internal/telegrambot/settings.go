@@ -44,6 +44,9 @@ type Settings struct {
 	DailyReportTimezone string   `json:"tg_daily_report_timezone"`
 	BackupEnabled       bool     `json:"tg_backup_enabled"`
 	BackupIntervalHours int      `json:"tg_backup_interval_hours"`
+	AutoBackupEnabled   bool     `json:"tg_auto_backup_enabled"`
+	BackupTime          string   `json:"tg_backup_time"`
+	BackupTimezone      string   `json:"tg_backup_timezone"`
 	AlertsNodeStatus    bool     `json:"tg_alerts_node_status"`
 	AlertsTunnelStatus  bool     `json:"tg_alerts_tunnel_status"`
 	AlertsSecurityBan   bool     `json:"tg_alerts_security_ban"`
@@ -77,21 +80,45 @@ func Load(ctx context.Context, store *database.Store) Settings {
 		interval = 24
 	}
 	token := store.GetSettingOrDefault(ctx, keyBotToken, "")
+	chatIDs := parseChatIDs(store.GetSettingOrDefault(ctx, keyChatIDs, ""))
 	base := strings.TrimRight(strings.TrimSpace(store.GetSettingOrDefault(ctx, keyAPIBaseURL, "")), "/")
 	if base == "" {
 		base = DefaultAPIBaseURL
 	}
+
+	autoBackupDefault := token != "" && len(chatIDs) > 0
+	autoBackupRaw := strings.TrimSpace(store.GetSettingOrDefault(ctx, keyAutoBackupEnabled, ""))
+	legacyBackupEnabled := boolSetting(ctx, store, keyBackupEnabled, false)
+	autoBackupEnabled := autoBackupDefault
+	if autoBackupRaw != "" {
+		autoBackupEnabled = autoBackupRaw == "true" || autoBackupRaw == "1"
+	} else if legacyBackupEnabled {
+		autoBackupEnabled = true
+	}
+
+	backupTime := strings.TrimSpace(store.GetSettingOrDefault(ctx, keyBackupTime, DefaultBackupTime))
+	if backupTime == "" {
+		backupTime = DefaultBackupTime
+	}
+	backupTZ := strings.TrimSpace(store.GetSettingOrDefault(ctx, keyBackupTimezone, DefaultBackupTimezone))
+	if backupTZ == "" {
+		backupTZ = DefaultBackupTimezone
+	}
+
 	return Settings{
 		Enabled:             boolSetting(ctx, store, keyEnabled, false),
 		BotToken:            token,
 		HasBotToken:         token != "",
-		ChatIDs:             parseChatIDs(store.GetSettingOrDefault(ctx, keyChatIDs, "")),
+		ChatIDs:             chatIDs,
 		APIBaseURL:          base,
 		DailyReportEnabled:  boolSetting(ctx, store, keyDailyEnabled, false),
 		DailyReportTime:     store.GetSettingOrDefault(ctx, keyDailyTime, "09:00"),
-		DailyReportTimezone: store.GetSettingOrDefault(ctx, keyDailyTimezone, "UTC"),
-		BackupEnabled:       boolSetting(ctx, store, keyBackupEnabled, false),
+		DailyReportTimezone: store.GetSettingOrDefault(ctx, keyDailyTimezone, "Asia/Tehran"),
+		BackupEnabled:       legacyBackupEnabled || autoBackupEnabled,
 		BackupIntervalHours: interval,
+		AutoBackupEnabled:   autoBackupEnabled,
+		BackupTime:          backupTime,
+		BackupTimezone:      backupTZ,
 		AlertsNodeStatus:    boolSetting(ctx, store, keyAlertsNodes, true),
 		AlertsTunnelStatus:  boolSetting(ctx, store, keyAlertsTunnels, true),
 		AlertsSecurityBan:   boolSetting(ctx, store, keyAlertsSecurity, true),
@@ -100,10 +127,11 @@ func Load(ctx context.Context, store *database.Store) Settings {
 }
 
 func ParseTimezone(raw string) (*time.Location, error) {
+	return resolveTimezoneLocation(raw)
+}
+
+func parseOffsetTimezone(raw string) (*time.Location, error) {
 	v := strings.TrimSpace(raw)
-	if v == "" || strings.EqualFold(v, "utc") || strings.EqualFold(v, "z") {
-		return time.UTC, nil
-	}
 	sign := 1
 	switch v[0] {
 	case '+':
@@ -112,7 +140,7 @@ func ParseTimezone(raw string) (*time.Location, error) {
 		sign = -1
 		v = v[1:]
 	default:
-		return nil, fmt.Errorf("timezone must be UTC or an offset like +03:30")
+		return nil, fmt.Errorf("timezone must be UTC, an IANA name, or an offset like +03:30")
 	}
 	parts := strings.Split(v, ":")
 	hours, err := strconv.Atoi(parts[0])
@@ -149,8 +177,20 @@ func Validate(s Settings) error {
 			return err
 		}
 	}
-	if _, err := ParseTimezone(s.DailyReportTimezone); err != nil {
-		return err
+	if strings.TrimSpace(s.DailyReportTimezone) != "" {
+		if _, err := ParseTimezone(s.DailyReportTimezone); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(s.BackupTime) != "" {
+		if _, _, err := ParseClock(s.BackupTime); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(s.BackupTimezone) != "" {
+		if _, err := ParseTimezone(s.BackupTimezone); err != nil {
+			return err
+		}
 	}
 	base := strings.TrimSpace(s.APIBaseURL)
 	if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
@@ -170,20 +210,32 @@ func Save(ctx context.Context, store *database.Store, s Settings) error {
 	if interval <= 0 {
 		interval = 24
 	}
+	backupTime := strings.TrimSpace(s.BackupTime)
+	if backupTime == "" {
+		backupTime = DefaultBackupTime
+	}
+	backupTZ := strings.TrimSpace(s.BackupTimezone)
+	if backupTZ == "" {
+		backupTZ = DefaultBackupTimezone
+	}
+	autoEnabled := s.AutoBackupEnabled || s.BackupEnabled
 	base := strings.TrimRight(strings.TrimSpace(s.APIBaseURL), "/")
 	plain := map[string]string{
-		keyEnabled:        strconv.FormatBool(s.Enabled),
-		keyChatIDs:        strings.Join(parseChatIDs(strings.Join(s.ChatIDs, ",")), ","),
-		keyAPIBaseURL:     base,
-		keyDailyEnabled:   strconv.FormatBool(s.DailyReportEnabled),
-		keyDailyTime:      strings.TrimSpace(s.DailyReportTime),
-		keyDailyTimezone:  strings.TrimSpace(s.DailyReportTimezone),
-		keyBackupEnabled:  strconv.FormatBool(s.BackupEnabled),
-		keyBackupInterval: strconv.Itoa(interval),
-		keyAlertsNodes:    strconv.FormatBool(s.AlertsNodeStatus),
-		keyAlertsTunnels:  strconv.FormatBool(s.AlertsTunnelStatus),
-		keyAlertsSecurity: strconv.FormatBool(s.AlertsSecurityBan),
-		keyAlertsClients:  strconv.FormatBool(s.AlertsClientLimits),
+		keyEnabled:           strconv.FormatBool(s.Enabled),
+		keyChatIDs:           strings.Join(parseChatIDs(strings.Join(s.ChatIDs, ",")), ","),
+		keyAPIBaseURL:        base,
+		keyDailyEnabled:      strconv.FormatBool(s.DailyReportEnabled),
+		keyDailyTime:         strings.TrimSpace(s.DailyReportTime),
+		keyDailyTimezone:     strings.TrimSpace(s.DailyReportTimezone),
+		keyBackupEnabled:     strconv.FormatBool(autoEnabled),
+		keyBackupInterval:    strconv.Itoa(interval),
+		keyAutoBackupEnabled: strconv.FormatBool(autoEnabled),
+		keyBackupTime:        backupTime,
+		keyBackupTimezone:    backupTZ,
+		keyAlertsNodes:       strconv.FormatBool(s.AlertsNodeStatus),
+		keyAlertsTunnels:     strconv.FormatBool(s.AlertsTunnelStatus),
+		keyAlertsSecurity:    strconv.FormatBool(s.AlertsSecurityBan),
+		keyAlertsClients:     strconv.FormatBool(s.AlertsClientLimits),
 	}
 	for k, v := range plain {
 		if err := store.SetSetting(ctx, k, v, false); err != nil {

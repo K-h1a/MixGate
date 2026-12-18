@@ -87,26 +87,26 @@ func (s *Store) CreateAPIKey(ctx context.Context, k *models.APIKey) (int64, erro
 	if rpm <= 0 {
 		rpm = 120
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO api_keys (admin_id, name, key_hash, key_prefix, scopes_json, rate_limit_rpm, enabled, expires_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, k.AdminID, k.Name, k.KeyHash, k.KeyPrefix, marshalStringList(k.Scopes), rpm, boolToInt(k.Enabled), nullableTime(k.ExpiresAt))
 	if err != nil {
 		return 0, fmt.Errorf("insert api key: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) GetAPIKeyByHash(ctx context.Context, hash string) (*models.APIKey, error) {
-	return scanAPIKey(s.db.QueryRowContext(ctx, apiKeySelect+" WHERE k.key_hash = ?", hash))
+	return scanAPIKey(s.queryRow(ctx, apiKeySelect+" WHERE k.key_hash = ?", hash))
 }
 
 func (s *Store) GetAPIKeyByID(ctx context.Context, id int64) (*models.APIKey, error) {
-	return scanAPIKey(s.db.QueryRowContext(ctx, apiKeySelect+" WHERE k.id = ?", id))
+	return scanAPIKey(s.queryRow(ctx, apiKeySelect+" WHERE k.id = ?", id))
 }
 
 func (s *Store) ListAPIKeys(ctx context.Context) ([]models.APIKey, error) {
-	rows, err := s.db.QueryContext(ctx, apiKeySelect+" ORDER BY k.id DESC")
+	rows, err := s.query(ctx, apiKeySelect+" ORDER BY k.id DESC")
 	if err != nil {
 		return nil, fmt.Errorf("list api keys: %w", err)
 	}
@@ -123,7 +123,7 @@ func (s *Store) ListAPIKeys(ctx context.Context) ([]models.APIKey, error) {
 }
 
 func (s *Store) UpdateAPIKey(ctx context.Context, k *models.APIKey) error {
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE api_keys SET name = ?, scopes_json = ?, rate_limit_rpm = ?, enabled = ?, expires_at = ?
 		WHERE id = ?
 	`, k.Name, marshalStringList(k.Scopes), k.RateLimitRPM, boolToInt(k.Enabled), nullableTime(k.ExpiresAt), k.ID)
@@ -138,12 +138,12 @@ func (s *Store) UpdateAPIKey(ctx context.Context, k *models.APIKey) error {
 }
 
 func (s *Store) TouchAPIKeyUsed(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE api_keys SET last_used_at = ? WHERE id = ?", time.Now().UTC().Format(time.RFC3339), id)
+	_, err := s.exec(ctx, "UPDATE api_keys SET last_used_at = ? WHERE id = ?", time.Now().UTC().Format(time.RFC3339), id)
 	return err
 }
 
 func (s *Store) DeleteAPIKey(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM api_keys WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM api_keys WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete api key: %w", err)
 	}
@@ -190,21 +190,21 @@ func (s *Store) CreateWebhook(ctx context.Context, w *models.Webhook) (int64, er
 	if err != nil {
 		return 0, fmt.Errorf("encrypt webhook secret: %w", err)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO webhooks (name, url, secret_enc, events_json, enabled) VALUES (?, ?, ?, ?, ?)
 	`, w.Name, w.URL, secretEnc, marshalStringList(w.Events), boolToInt(w.Enabled))
 	if err != nil {
 		return 0, fmt.Errorf("insert webhook: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) GetWebhookByID(ctx context.Context, id int64) (*models.Webhook, error) {
-	return s.scanWebhook(s.db.QueryRowContext(ctx, webhookSelect+" WHERE id = ?", id))
+	return s.scanWebhook(s.queryRow(ctx, webhookSelect+" WHERE id = ?", id))
 }
 
 func (s *Store) ListWebhooks(ctx context.Context) ([]models.Webhook, error) {
-	rows, err := s.db.QueryContext(ctx, webhookSelect+" ORDER BY id DESC")
+	rows, err := s.query(ctx, webhookSelect+" ORDER BY id DESC")
 	if err != nil {
 		return nil, fmt.Errorf("list webhooks: %w", err)
 	}
@@ -245,7 +245,7 @@ func (s *Store) UpdateWebhook(ctx context.Context, w *models.Webhook) error {
 	if err != nil {
 		return fmt.Errorf("encrypt webhook secret: %w", err)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE webhooks SET name = ?, url = ?, secret_enc = ?, events_json = ?, enabled = ? WHERE id = ?
 	`, w.Name, w.URL, secretEnc, marshalStringList(w.Events), boolToInt(w.Enabled), w.ID)
 	if err != nil {
@@ -259,14 +259,14 @@ func (s *Store) UpdateWebhook(ctx context.Context, w *models.Webhook) error {
 }
 
 func (s *Store) RecordWebhookDelivery(ctx context.Context, id int64, statusCode int, errMsg string) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		UPDATE webhooks SET last_status_code = ?, last_error = ?, last_triggered_at = ? WHERE id = ?
 	`, statusCode, errMsg, time.Now().UTC().Format(time.RFC3339), id)
 	return err
 }
 
 func (s *Store) DeleteWebhook(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM webhooks WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM webhooks WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete webhook: %w", err)
 	}
@@ -284,14 +284,14 @@ func (s *Store) InsertNotificationLog(ctx context.Context, channel, eventType, s
 	if len(errMsg) > 500 {
 		errMsg = errMsg[:500]
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.exec(ctx, `
 		INSERT INTO notification_logs (channel, event_type, status, summary, error_message, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, channel, eventType, status, summary, errMsg, time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		return fmt.Errorf("insert notification log: %w", err)
 	}
-	_, _ = s.db.ExecContext(ctx, `
+	_, _ = s.exec(ctx, `
 		DELETE FROM notification_logs WHERE id NOT IN (SELECT id FROM notification_logs ORDER BY id DESC LIMIT 1000)
 	`)
 	return nil
@@ -309,7 +309,7 @@ func (s *Store) ListNotificationLogs(ctx context.Context, channel string, limit 
 	}
 	query += " ORDER BY id DESC LIMIT ?"
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list notification logs: %w", err)
 	}
@@ -328,7 +328,7 @@ func (s *Store) ListNotificationLogs(ctx context.Context, channel string, limit 
 }
 
 func (s *Store) GetClientBySubToken(ctx context.Context, token string) (*models.Client, error) {
-	row := s.db.QueryRowContext(ctx, clientSelectQuery+" WHERE c.sub_token = ? AND c.deleted_at IS NULL", token)
+	row := s.queryRow(ctx, clientSelectQuery+" WHERE c.sub_token = ? AND c.deleted_at IS NULL", token)
 	c, err := s.scanClient(row)
 	if err != nil {
 		return nil, err
@@ -348,7 +348,7 @@ func (s *Store) GetClientByName(ctx context.Context, name string, adminID int64)
 		args = append(args, adminID)
 	}
 	query += " ORDER BY c.id ASC LIMIT 1"
-	c, err := s.scanClient(s.db.QueryRowContext(ctx, query, args...))
+	c, err := s.scanClient(s.queryRow(ctx, query, args...))
 	if err != nil {
 		return nil, err
 	}
@@ -370,7 +370,7 @@ func (s *Store) ReportStatsSince(ctx context.Context, since time.Time) (ReportSt
 	var st ReportStats
 	cutoff := since.UTC().Format(time.RFC3339)
 	now := time.Now().UTC().Format(time.RFC3339)
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT
 			COALESCE(SUM(CASE WHEN deleted_at IS NULL AND created_at >= ? THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN deleted_at IS NULL AND expiry_time IS NOT NULL AND expiry_time >= ? AND expiry_time <= ? THEN 1 ELSE 0 END), 0),
@@ -386,7 +386,7 @@ func (s *Store) ReportStatsSince(ctx context.Context, since time.Time) (ReportSt
 
 func (s *Store) ListStaleOnlineNodes(ctx context.Context, timeout time.Duration) ([]models.Node, error) {
 	cutoff := time.Now().UTC().Add(-timeout).Format(time.RFC3339)
-	rows, err := s.db.QueryContext(ctx, nodeSelectQuery+" WHERE n.status = 'online' AND (n.last_seen IS NULL OR n.last_seen < ?)", cutoff)
+	rows, err := s.query(ctx, nodeSelectQuery+" WHERE n.status = 'online' AND (n.last_seen IS NULL OR n.last_seen < ?)", cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -407,6 +407,17 @@ func (s *Store) VacuumInto(ctx context.Context, destPath string) error {
 		return errors.New("invalid destination path")
 	}
 	_ = os.Remove(destPath)
+	if s.Engine() == EnginePostgres {
+		tmpStore, err := Open(destPath, s.enc)
+		if err != nil {
+			return fmt.Errorf("create portable sqlite snapshot: %w", err)
+		}
+		defer tmpStore.Close()
+		if _, err := MigrateDatabase(ctx, s, tmpStore); err != nil {
+			return fmt.Errorf("export postgres to snapshot: %w", err)
+		}
+		return nil
+	}
 	quoted := "'" + strings.ReplaceAll(destPath, "'", "''") + "'"
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO "+quoted); err != nil {
 		return fmt.Errorf("vacuum into: %w", err)
@@ -417,6 +428,17 @@ func (s *Store) VacuumInto(ctx context.Context, destPath string) error {
 func (s *Store) RestoreFrom(ctx context.Context, srcPath string) error {
 	if strings.ContainsRune(srcPath, 0) {
 		return errors.New("invalid source path")
+	}
+	if s.Engine() == EnginePostgres {
+		srcStore, err := Open(srcPath, s.enc)
+		if err != nil {
+			return fmt.Errorf("open restore snapshot: %w", err)
+		}
+		defer srcStore.Close()
+		if _, err := MigrateDatabase(ctx, srcStore, s); err != nil {
+			return fmt.Errorf("restore snapshot into postgres: %w", err)
+		}
+		return nil
 	}
 	conn, err := s.db.Conn(ctx)
 	if err != nil {

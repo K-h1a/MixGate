@@ -79,7 +79,7 @@ export function UnitInput({ unit, className, ...props }: UnitInputProps) {
 }
 
 interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
-  tone?: 'emerald' | 'amber' | 'rose' | 'neutral' | 'slate';
+  tone?: 'emerald' | 'amber' | 'rose' | 'sky' | 'neutral' | 'slate';
 }
 
 export function Badge({ tone = 'neutral', className, ...props }: BadgeProps) {
@@ -87,6 +87,7 @@ export function Badge({ tone = 'neutral', className, ...props }: BadgeProps) {
     emerald: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25',
     amber: 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/25',
     rose: 'bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/25',
+    sky: 'bg-sky-500/10 text-sky-700 dark:text-sky-400 border-sky-500/25',
     neutral: 'bg-subtle text-inkSecondary border-hairline',
     slate: 'bg-subtle text-inkSecondary border-hairline',
   };

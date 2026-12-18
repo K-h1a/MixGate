@@ -7,6 +7,7 @@ CLI_PATH="/usr/local/bin/mix"
 CLI_ALIAS="/usr/local/bin/mixgate"
 DATA_DIR="${MIXGATE_DATA_DIR:-/var/lib/mixgate}"
 ENV_FILE="/etc/mixgate/master.env"
+CONFIG_ENV_FILE="/etc/mixgate/config.env"
 SERVICE_NAME="mixgate.service"
 
 RED='\033[0;31m'
@@ -66,8 +67,71 @@ pick_random_port() {
   echo "0"
 }
 
+get_current_db_type() {
+  if [[ -f "${CONFIG_ENV_FILE}" ]]; then
+    local val
+    val="$(grep -E '^DB_TYPE=' "${CONFIG_ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    if [[ -n "${val}" ]]; then
+      echo "${val}"
+      return 0
+    fi
+  fi
+  echo "sqlite"
+}
+
+get_current_db_dsn() {
+  if [[ -f "${CONFIG_ENV_FILE}" ]]; then
+    local val
+    val="$(grep -E '^DB_DSN=' "${CONFIG_ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    if [[ -n "${val}" ]]; then
+      echo "${val}"
+      return 0
+    fi
+  fi
+  echo "${DATA_DIR}/mixgate.db"
+}
+
 run_master_cli() {
-  MIXGATE_DATA_DIR="${DATA_DIR}" "${BIN_PATH}" "$@"
+  local cur_type cur_dsn
+  cur_type="$(get_current_db_type)"
+  cur_dsn="$(get_current_db_dsn)"
+  DB_TYPE="${cur_type}" DB_DSN="${cur_dsn}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" "${BIN_PATH}" "$@"
+}
+
+generate_random_password() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 12
+  else
+    tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24
+  fi
+}
+
+install_local_postgres_for_migration() {
+  log_info "Installing and configuring local PostgreSQL..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql postgresql-contrib
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q postgresql-server postgresql-contrib
+    postgresql-setup --initdb || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q postgresql-server postgresql-contrib
+    postgresql-setup initdb || true
+  else
+    log_err "Automatic PostgreSQL install unsupported on this OS."
+    return 1
+  fi
+  systemctl enable --now postgresql
+  local pg_pass
+  pg_pass="$(generate_random_password)"
+  su - postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='mixgate'\"" | grep -q 1 || \
+    su - postgres -c "psql -c \"CREATE USER mixgate WITH PASSWORD '${pg_pass}';\""
+  su - postgres -c "psql -c \"ALTER USER mixgate WITH PASSWORD '${pg_pass}';\"" >/dev/null
+  su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='mixgate'\"" | grep -q 1 || \
+    su - postgres -c "psql -c \"CREATE DATABASE mixgate OWNER mixgate;\""
+  su - postgres -c "psql -c \"GRANT ALL PRIVILEGES ON DATABASE mixgate TO mixgate;\"" >/dev/null
+  TARGET_DB_DSN="postgres://mixgate:${pg_pass}@127.0.0.1:5432/mixgate?sslmode=disable"
+  log_ok "Local PostgreSQL ready."
 }
 
 atomic_upgrade_tag() {
@@ -147,12 +211,76 @@ option_change_version() {
   else
     log_warn "Could not list GitHub releases automatically."
   fi
-  read -r -p "Enter target release tag (e.g. v0.2.0): " target_tag
+  read -r -p "Enter target release tag (e.g. v0.3.0): " target_tag
   if [[ -z "${target_tag}" ]]; then
     log_warn "Cancelled."
     return
   fi
   atomic_upgrade_tag "${target_tag}"
+}
+
+option_change_database() {
+  local cur_type cur_dsn target_type
+  cur_type="$(get_current_db_type)"
+  cur_dsn="$(get_current_db_dsn)"
+
+  printf "\n${BOLD}${CYAN}--- Database Engine Migration (SQLite <-> PostgreSQL) ---${RESET}\n"
+  printf " Active DB Engine : ${BOLD}%s${RESET}\n" "${cur_type}"
+
+  if [[ "${cur_type}" == "postgres" ]]; then
+    target_type="sqlite"
+    printf " Target DB Engine : ${BOLD}sqlite${RESET}\n"
+    read -r -p "Target SQLite file path [${DATA_DIR}/mixgate.db]: " input_sqlite
+    TARGET_DB_DSN="${input_sqlite:-${DATA_DIR}/mixgate.db}"
+  else
+    target_type="postgres"
+    printf " Target DB Engine : ${BOLD}postgres${RESET}\n"
+    printf "  a) Auto-install & configure local PostgreSQL\n"
+    printf "  b) Enter existing PostgreSQL DSN\n"
+    read -r -p "Choose option [a/b]: " pg_opt
+    if [[ "${pg_opt}" == "a" || "${pg_opt}" == "A" ]]; then
+      install_local_postgres_for_migration
+    else
+      read -r -p "Enter PostgreSQL DSN (postgres://...): " input_dsn
+      if [[ -z "${input_dsn}" || "${input_dsn}" != postgres*://* ]]; then
+        log_warn "Invalid PostgreSQL DSN. Cancelled."
+        return
+      fi
+      TARGET_DB_DSN="${input_dsn}"
+    fi
+  fi
+
+  read -r -p "Proceed with automatic backup & migration (${cur_type} -> ${target_type})? [y/N]: " confirm
+  if [[ "${confirm}" != "y" && "${confirm}" != "Y" ]]; then
+    log_info "Migration cancelled."
+    return
+  fi
+
+  log_info "Stopping ${SERVICE_NAME} during migration..."
+  systemctl stop "${SERVICE_NAME}" || true
+
+  if ! MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" "${BIN_PATH}" migrate-db \
+    --from-type "${cur_type}" --from-dsn "${cur_dsn}" \
+    --to-type "${target_type}" --to-dsn "${TARGET_DB_DSN}" \
+    --config-env "${CONFIG_ENV_FILE}"; then
+    log_err "Database migration failed! Restarting ${SERVICE_NAME} with original database..."
+    systemctl start "${SERVICE_NAME}" || true
+    return 1
+  fi
+
+  if ! grep -q "EnvironmentFile=-${CONFIG_ENV_FILE}" "/etc/systemd/system/${SERVICE_NAME}" 2>/dev/null; then
+    sed -i "/^ExecStart=/i EnvironmentFile=-${CONFIG_ENV_FILE}" "/etc/systemd/system/${SERVICE_NAME}" || true
+    systemctl daemon-reload
+  fi
+
+  log_info "Starting ${SERVICE_NAME} on ${target_type}..."
+  systemctl start "${SERVICE_NAME}"
+  sleep 1
+  if systemctl is-active --quiet "${SERVICE_NAME}"; then
+    log_ok "MixGate is now running on ${target_type}!"
+  else
+    log_err "MixGate failed to start after migration. Check: journalctl -u ${SERVICE_NAME} -n 50"
+  fi
 }
 
 option_change_panel_port() {
@@ -303,14 +431,14 @@ option_uninstall() {
   systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
   rm -f "/etc/systemd/system/${SERVICE_NAME}"
   systemctl daemon-reload
-  rm -f "${BIN_PATH}" "${CLI_PATH}" "${CLI_ALIAS}" "${ENV_FILE}"
+  rm -f "${BIN_PATH}" "${CLI_PATH}" "${CLI_ALIAS}" "${ENV_FILE}" "${CONFIG_ENV_FILE}"
   rm -rf "${DATA_DIR}" /etc/mixgate
   log_ok "MixGate Master Panel completely uninstalled."
   exit 0
 }
 
 show_menu() {
-  local svc_state ver_str
+  local svc_state ver_str db_eng
   if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
     svc_state="${GREEN}RUNNING${RESET}"
   else
@@ -321,11 +449,13 @@ show_menu() {
   else
     ver_str="not installed"
   fi
+  db_eng="$(get_current_db_type)"
 
   printf "\n${BOLD}${CYAN}==========================================${RESET}\n"
   printf "${BOLD} MixGate Master Panel CLI (mix)${RESET}\n"
-  printf " Status  : ${svc_state}\n"
-  printf " Version : %s\n" "${ver_str}"
+  printf " Status    : ${svc_state}\n"
+  printf " Version   : %s\n" "${ver_str}"
+  printf " DB Engine : %s\n" "${db_eng}"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
   printf "  1) Install / Update\n"
   printf "  2) Change Installed Version\n"
@@ -335,10 +465,11 @@ show_menu() {
   printf "  6) Set Panel Domain\n"
   printf "  7) Set Sub Link Domain\n"
   printf "  8) Change Admin Username & Password\n"
-  printf "  9) Start / Stop Panel\n"
-  printf " 10) Restart Panel\n"
-  printf " 11) Debugger\n"
-  printf " 12) Uninstall Panel\n"
+  printf "  9) Change Database Engine (SQLite <-> PostgreSQL)\n"
+  printf " 10) Start / Stop Panel\n"
+  printf " 11) Restart Panel\n"
+  printf " 12) Debugger\n"
+  printf " 13) Uninstall Panel\n"
   printf "  0) Exit\n"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
 }
@@ -347,7 +478,7 @@ main() {
   require_root
   while true; do
     show_menu
-    read -r -p "Select an option [0-12]: " choice || exit 0
+    read -r -p "Select an option [0-13]: " choice || exit 0
     case "${choice}" in
       1) option_install_update ;;
       2) option_change_version ;;
@@ -357,10 +488,11 @@ main() {
       6) option_set_panel_domain ;;
       7) option_set_sub_domain ;;
       8) option_reset_admin ;;
-      9) option_toggle_service ;;
-      10) option_restart_service ;;
-      11) option_debugger ;;
-      12) option_uninstall ;;
+      9) option_change_database ;;
+      10) option_toggle_service ;;
+      11) option_restart_service ;;
+      12) option_debugger ;;
+      13) option_uninstall ;;
       0) exit 0 ;;
       *) log_warn "Invalid choice." ;;
     esac

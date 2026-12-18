@@ -26,7 +26,7 @@ func EngineForProtocol(protocol string) (string, error) {
 
 func (s *Store) CheckPortConflict(ctx context.Context, nodeID int64, listenPort int, excludeInboundID int64) (bool, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.queryRow(ctx, `
 		SELECT COUNT(1) FROM inbounds
 		WHERE node_id = ? AND listen_port = ? AND id != ?
 	`, nodeID, listenPort, excludeInboundID).Scan(&count)
@@ -38,18 +38,18 @@ func (s *Store) CreateInbound(ctx context.Context, inb *models.Inbound) (int64, 
 	if err != nil {
 		return 0, fmt.Errorf("encrypt inbound settings: %w", err)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO inbounds (node_id, tag, protocol, engine, listen_port, settings_enc, enabled)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, inb.NodeID, inb.Tag, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.Enabled))
 	if err != nil {
 		return 0, fmt.Errorf("insert inbound: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) GetInboundByID(ctx context.Context, id int64) (*models.Inbound, error) {
-	row := s.db.QueryRowContext(ctx, inboundSelectQuery+" WHERE i.id = ?", id)
+	row := s.queryRow(ctx, inboundSelectQuery+" WHERE i.id = ?", id)
 	return s.scanInbound(row)
 }
 
@@ -62,7 +62,7 @@ func (s *Store) ListInbounds(ctx context.Context, nodeID int64) ([]models.Inboun
 	}
 	q += " ORDER BY i.id ASC"
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list inbounds: %w", err)
 	}
@@ -84,7 +84,7 @@ func (s *Store) UpdateInbound(ctx context.Context, inb *models.Inbound) error {
 	if err != nil {
 		return fmt.Errorf("encrypt inbound settings: %w", err)
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE inbounds
 		SET tag = ?, protocol = ?, engine = ?, listen_port = ?, settings_enc = ?, enabled = ?
 		WHERE id = ?
@@ -103,7 +103,7 @@ func (s *Store) UpdateInbound(ctx context.Context, inb *models.Inbound) error {
 }
 
 func (s *Store) DeleteInbound(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM inbounds WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM inbounds WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete inbound: %w", err)
 	}

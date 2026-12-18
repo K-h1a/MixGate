@@ -154,8 +154,7 @@ func (s *Service) SendBackup(ctx context.Context) error {
 		s.logResult(ctx, "backup", "encrypted backup", err)
 		return err
 	}
-	caption := fmt.Sprintf("🗄 <b>MixGate encrypted backup</b>\n🕒 %s\n🏷 Version: <code>%s</code>\n🔑 SHA-256: <code>%s</code>",
-		html.EscapeString(res.Created.UTC().Format("2006-01-02 15:04:05 UTC")), html.EscapeString(s.version), res.SHA256)
+	caption := FormatBackupCaption(ctx, s.store, s.version, cfg.BackupTimezone, res)
 	err = sendDocument(ctx, s.hc, cfg, res.Filename, res.Data, caption)
 	s.logResult(ctx, "backup", res.Filename+" sha256:"+res.SHA256[:16], err)
 	if err == nil {
@@ -186,17 +185,12 @@ func (s *Service) Tick(ctx context.Context) {
 		}
 	}
 
-	if cfg.BackupEnabled {
-		interval := time.Duration(cfg.BackupIntervalHours) * time.Hour
-		var lastAt time.Time
-		if raw := s.store.GetSettingOrDefault(ctx, keyLastBackupAt, ""); raw != "" {
-			lastAt, _ = time.Parse(time.RFC3339, raw)
-		}
-		if lastAt.IsZero() || now.Sub(lastAt) >= interval {
+	if cfg.AutoBackupEnabled || cfg.BackupEnabled {
+		lastDate := s.store.GetSettingOrDefault(ctx, keyLastBackupDate, "")
+		due, today, err := ShouldTriggerNightlyBackup(now, cfg.BackupTime, cfg.BackupTimezone, lastDate)
+		if err == nil && due {
+			_ = s.store.SetSetting(ctx, keyLastBackupDate, today, false)
 			_ = s.SendBackup(ctx)
-			if lastAt.IsZero() || now.Sub(lastAt) >= interval {
-				_ = s.store.SetSetting(ctx, keyLastBackupAt, now.UTC().Format(time.RFC3339), false)
-			}
 		}
 	}
 }

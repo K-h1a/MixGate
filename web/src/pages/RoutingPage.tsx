@@ -414,8 +414,7 @@ export function RoutingPage({ currentAdmin }: RoutingPageProps) {
     <div className="space-y-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-lg font-semibold text-ink">{t.routing.title}</h1>
-          <p className="mt-0.5 text-xs text-inkMuted">{t.routing.subtitle}</p>
+          <h1 className="text-xl font-semibold tracking-tight text-ink">{t.routing.title}</h1>
         </div>
         <div className="flex items-center gap-2">
           <Button

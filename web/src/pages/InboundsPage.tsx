@@ -9,6 +9,7 @@ import {
   Dice5,
   Info,
   KeyRound,
+  LayoutGrid,
   Loader2,
   Pencil,
   Plus,
@@ -18,6 +19,7 @@ import {
   Shuffle,
   Sliders,
   Sparkles,
+  Table2,
   Trash2,
   UserPlus,
   Wifi,
@@ -48,6 +50,7 @@ import { Badge, Button, Card, Input, Modal, UnitInput } from '../components/ui/P
 import { Combobox, Select, type SelectOption } from '../components/ui/Select';
 import { MultiSelect, TagChips } from '../components/ui/MultiSelect';
 import { Accordion, SegmentedControl, Switch } from '../components/ui/Controls';
+import { DateDurationPicker } from '../components/ui/DateDurationPicker';
 import { AutoConfigModal } from '../components/AutoConfigModal';
 
 interface InboundsPageProps {
@@ -197,6 +200,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
   const queryClient = useQueryClient();
 
   const [nodeFilter, setNodeFilter] = useState<string>('');
+  const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
   const [autoConfigOpen, setAutoConfigOpen] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<ModalTab>('basic');
@@ -1061,13 +1065,15 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.inbounds.title}</h1>
-          <p className="mt-0.5 text-xs text-inkMuted">{t.inbounds.subtitle}</p>
+          <Badge tone="neutral" className="font-mono">
+            {inbounds.length}
+          </Badge>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="w-48">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="w-44">
             <Select
               value={nodeFilter}
               onChange={setNodeFilter}
@@ -1077,10 +1083,34 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
               ]}
             />
           </div>
+          <div className="inline-flex rounded-md border border-hairline bg-subtle p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              title={lang === 'fa' ? 'نمای جدول' : 'Table View'}
+              className={cn(
+                'rounded px-2 py-1 text-xs transition-colors',
+                viewMode === 'table' ? 'bg-surface text-ink shadow-sm' : 'text-inkMuted hover:text-ink',
+              )}
+            >
+              <Table2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('cards')}
+              title={lang === 'fa' ? 'نمای کارت' : 'Card View'}
+              className={cn(
+                'rounded px-2 py-1 text-xs transition-colors',
+                viewMode === 'cards' ? 'bg-surface text-ink shadow-sm' : 'text-inkMuted hover:text-ink',
+              )}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+            </button>
+          </div>
           {canManage && (
             <>
               <Button size="sm" variant="secondary" onClick={() => setAutoConfigOpen(true)}>
-                <Sparkles className="h-3.5 w-3.5" />
+                <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
                 {t.autoconfig.button}
               </Button>
               <Button size="sm" onClick={openCreate}>
@@ -1092,69 +1122,161 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
         </div>
       </div>
 
-      <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
-        {inbounds.map((inb) => (
-          <Card key={inb.id} className="flex flex-col justify-between p-4">
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-sm font-semibold text-ink">{inb.tag}</div>
-                  <div className="mt-0.5 text-xs text-inkMuted">
-                    {inb.node_name} · <span dir="ltr" className="font-mono">:{inb.listen_port}</span>
+      {viewMode === 'table' ? (
+        <Card className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-start text-xs">
+              <thead>
+                <tr className="border-b border-hairline bg-subtle/60 text-[11px] font-medium uppercase tracking-wider text-inkMuted">
+                  <th className="px-4 py-2.5 text-start">{lang === 'fa' ? 'تگ' : 'Tag'}</th>
+                  <th className="px-4 py-2.5 text-start">{lang === 'fa' ? 'سرور' : 'Node'}</th>
+                  <th className="px-4 py-2.5 text-start">{lang === 'fa' ? 'پروتکل' : 'Protocol'}</th>
+                  <th className="px-4 py-2.5 text-start">{lang === 'fa' ? 'پورت' : 'Port'}</th>
+                  <th className="px-4 py-2.5 text-start">{t.inbounds.clientsCount}</th>
+                  <th className="px-4 py-2.5 text-start">{lang === 'fa' ? 'وضعیت' : 'Status'}</th>
+                  <th className="px-4 py-2.5 text-end">{lang === 'fa' ? 'عملیات' : 'Actions'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-hairline">
+                {inbounds.map((inb) => (
+                  <tr key={inb.id} className="transition-colors hover:bg-subtle/40">
+                    <td className="px-4 py-2.5 font-semibold text-ink">{inb.tag}</td>
+                    <td className="px-4 py-2.5 text-inkSecondary">{inb.node_name}</td>
+                    <td className="px-4 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone="neutral" className="font-mono">
+                          {inb.protocol.toUpperCase()}
+                        </Badge>
+                        {engineBadge(inb.engine)}
+                      </div>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <span dir="ltr" className="font-mono text-ink">
+                        :{inb.listen_port}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-inkSecondary">{inb.client_count}</td>
+                    <td className="px-4 py-2.5">
+                      <Badge tone={inb.enabled ? 'emerald' : 'rose'}>
+                        <span
+                          className={cn(
+                            'h-1.5 w-1.5 rounded-full',
+                            inb.enabled ? 'bg-emerald-500' : 'bg-rose-500',
+                          )}
+                        />
+                        {inb.enabled ? t.active : t.disabled}
+                      </Badge>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <div className="flex items-center justify-end gap-1.5">
+                        {canCreateClient && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            title={t.inbounds.quickAddClient}
+                            onClick={() => navigate(`/clients?createInbound=${inb.id}`)}
+                          >
+                            <UserPlus className="h-3.5 w-3.5 text-emerald-500" />
+                          </Button>
+                        )}
+                        {canManage && (
+                          <>
+                            <Button size="sm" variant="secondary" onClick={() => openEdit(inb)}>
+                              <Pencil className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              onClick={() => {
+                                if (window.confirm(`${t.confirmDelete} (${inb.tag})`)) {
+                                  deleteMutation.mutate(inb.id);
+                                }
+                              }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {inbounds.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-10 text-center text-xs text-inkMuted">
+                      {t.inbounds.noInbounds}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : (
+        <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+          {inbounds.map((inb) => (
+            <Card key={inb.id} className="flex flex-col justify-between p-4">
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-ink">{inb.tag}</div>
+                    <div className="mt-0.5 text-xs text-inkMuted">
+                      {inb.node_name} · <span dir="ltr" className="font-mono">:{inb.listen_port}</span>
+                    </div>
                   </div>
+                  <Badge tone={inb.enabled ? 'emerald' : 'rose'}>
+                    {inb.enabled ? t.active : t.disabled}
+                  </Badge>
                 </div>
-                <Badge tone={inb.enabled ? 'emerald' : 'rose'}>
-                  {inb.enabled ? t.active : t.disabled}
-                </Badge>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="neutral" className="font-mono">{inb.protocol.toUpperCase()}</Badge>
+                  {engineBadge(inb.engine)}
+                  <Badge tone="neutral">
+                    {t.inbounds.clientsCount}: <span className="font-mono">{inb.client_count}</span>
+                  </Badge>
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Badge tone="neutral" className="font-mono">{inb.protocol.toUpperCase()}</Badge>
-                {engineBadge(inb.engine)}
-                <Badge tone="neutral">
-                  {t.inbounds.clientsCount}: <span className="font-mono">{inb.client_count}</span>
-                </Badge>
-              </div>
-            </div>
-
-            <div className="mt-4 flex flex-wrap items-center justify-end gap-1.5 border-t border-hairline pt-3">
-              {canCreateClient && (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => navigate(`/clients?createInbound=${inb.id}`)}
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  {t.inbounds.quickAddClient}
-                </Button>
-              )}
-              {canManage && (
-                <>
-                  <Button size="sm" variant="secondary" onClick={() => openEdit(inb)}>
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
+              <div className="mt-4 flex flex-wrap items-center justify-end gap-1.5 border-t border-hairline pt-3">
+                {canCreateClient && (
                   <Button
                     size="sm"
-                    variant="danger"
-                    onClick={() => {
-                      if (window.confirm(`${t.confirmDelete} (${inb.tag})`)) {
-                        deleteMutation.mutate(inb.id);
-                      }
-                    }}
+                    variant="primary"
+                    onClick={() => navigate(`/clients?createInbound=${inb.id}`)}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <UserPlus className="h-3.5 w-3.5" />
+                    {t.inbounds.quickAddClient}
                   </Button>
-                </>
-              )}
-            </div>
-          </Card>
-        ))}
-        {inbounds.length === 0 && (
-          <Card className="col-span-full p-8 text-center text-xs text-inkMuted">
-            {t.inbounds.noInbounds}
-          </Card>
-        )}
-      </div>
+                )}
+                {canManage && (
+                  <>
+                    <Button size="sm" variant="secondary" onClick={() => openEdit(inb)}>
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      onClick={() => {
+                        if (window.confirm(`${t.confirmDelete} (${inb.tag})`)) {
+                          deleteMutation.mutate(inb.id);
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </>
+                )}
+              </div>
+            </Card>
+          ))}
+          {inbounds.length === 0 && (
+            <Card className="col-span-full p-8 text-center text-xs text-inkMuted">
+              {t.inbounds.noInbounds}
+            </Card>
+          )}
+        </div>
+      )}
 
       <Modal
         open={modalOpen}
@@ -1364,11 +1486,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
                       <label className="mb-1 block text-xs font-medium text-inkSecondary">
                         {t.inbounds.expiryDate}
                       </label>
-                      <Input
-                        type="date"
-                        value={expiryDate}
-                        onChange={(e) => setExpiryDate(e.target.value)}
-                      />
+                      <DateDurationPicker value={expiryDate} onChange={setExpiryDate} />
                     </div>
                   </>
                 )}

@@ -447,7 +447,6 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.hosts.title}</h1>
-          <p className="mt-0.5 text-xs text-inkMuted">{t.hosts.subtitle}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="w-56">

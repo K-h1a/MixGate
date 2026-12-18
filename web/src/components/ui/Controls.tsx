@@ -1,6 +1,46 @@
 import React, { useState } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { Check, ChevronDown } from 'lucide-react';
 import { cn } from '../../lib/utils';
+
+interface CheckboxProps {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  label?: string;
+  disabled?: boolean;
+  className?: string;
+}
+
+export function Checkbox({ checked, onChange, label, disabled = false, className }: CheckboxProps) {
+  return (
+    <label
+      className={cn(
+        'inline-flex cursor-pointer items-center gap-2 select-none',
+        disabled && 'cursor-not-allowed opacity-50',
+        className,
+      )}
+    >
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!disabled) onChange(!checked);
+        }}
+        className={cn(
+          'flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors focus:outline-none focus:ring-2 focus:ring-accent/30',
+          checked
+            ? 'border-accent bg-accent text-white'
+            : 'border-hairlineHover bg-subtle hover:border-accent/60',
+        )}
+      >
+        {checked && <Check className="h-3 w-3 stroke-[2.75]" />}
+      </button>
+      {label && <span className="text-xs font-medium text-ink">{label}</span>}
+    </label>
+  );
+}
 
 interface SwitchProps {
   checked: boolean;

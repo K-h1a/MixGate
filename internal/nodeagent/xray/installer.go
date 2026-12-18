@@ -23,7 +23,52 @@ const (
 	legacyXrayAssetDir    = "/usr/local/share/xray"
 )
 
-var engineAliasRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,31}$`)
+var (
+	engineAliasRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,31}$`)
+	xrayTagRe     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$`)
+	xrayVerOutRe  = regexp.MustCompile(`(?i)Xray\s+([0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?)`)
+)
+
+func ValidateXrayVersion(v string) (string, error) {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" || strings.EqualFold(trimmed, "latest") {
+		return "latest", nil
+	}
+	if !strings.HasPrefix(trimmed, "v") {
+		trimmed = "v" + trimmed
+	}
+	if !xrayTagRe.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid xray version tag %q", v)
+	}
+	return trimmed, nil
+}
+
+func ParseXrayVersionOutput(raw string) string {
+	m := xrayVerOutRe.FindStringSubmatch(raw)
+	if len(m) >= 2 && m[1] != "" {
+		return "v" + strings.TrimPrefix(m[1], "v")
+	}
+	return ""
+}
+
+func DetectBinaryVersion(binPath string) string {
+	resolved := strings.TrimSpace(binPath)
+	if resolved == "" {
+		resolved = StealthBinaryPath(DefaultStealthAlias)
+	}
+	if !strings.HasPrefix(resolved, "/") {
+		if p, err := exec.LookPath(resolved); err == nil {
+			resolved = p
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, resolved, "version").CombinedOutput()
+	if err != nil && len(out) == 0 {
+		return ""
+	}
+	return ParseXrayVersionOutput(string(out))
+}
 
 func IsValidEngineAlias(alias string) bool {
 	return engineAliasRe.MatchString(strings.TrimSpace(alias))
@@ -144,20 +189,39 @@ func xrayReleaseAssetName(goarch string) (string, error) {
 }
 
 func installXrayLinux(ctx context.Context, targetBinPath string) (string, error) {
-	asset, err := xrayReleaseAssetName(runtime.GOARCH)
+	return InstallXrayVersionLinux(ctx, "latest", targetBinPath)
+}
+
+func BuildXrayReleaseURL(targetVersion, goarch string) (string, error) {
+	cleanVer, err := ValidateXrayVersion(targetVersion)
 	if err != nil {
 		return "", err
 	}
-	dlURL := "https://github.com/XTLS/Xray-core/releases/latest/download/" + asset
+	asset, err := xrayReleaseAssetName(goarch)
+	if err != nil {
+		return "", err
+	}
+	if cleanVer == "latest" {
+		return "https://github.com/XTLS/Xray-core/releases/latest/download/" + asset, nil
+	}
+	return fmt.Sprintf("https://github.com/XTLS/Xray-core/releases/download/%s/%s", cleanVer, asset), nil
+}
 
-	dlCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+func InstallXrayVersionLinux(ctx context.Context, targetVersion, targetBinPath string) (string, error) {
+	dlURL, err := BuildXrayReleaseURL(targetVersion, runtime.GOARCH)
+	if err != nil {
+		return "", err
+	}
+	asset, _ := xrayReleaseAssetName(runtime.GOARCH)
+
+	dlCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("build xray download request: %w", err)
 	}
-	req.Header.Set("User-Agent", "MixGate-node_mix/0.2.0")
+	req.Header.Set("User-Agent", "MixGate-node_mix/0.3.0")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

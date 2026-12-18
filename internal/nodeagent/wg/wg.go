@@ -184,16 +184,22 @@ type EngineStatus struct {
 	LastError  string
 }
 
+type peerCounter struct {
+	RxBytes int64
+	TxBytes int64
+}
+
 type Manager struct {
 	driver    Driver
 	pbrDriver PBRDriver
 	detector  *FlappingDetector
 
-	mu         sync.Mutex
-	active     map[string]InterfaceSpec
-	activePBR  map[int64]PBRBridgeSpec
-	peerLookup map[string]PeerSpec
-	lastError  string
+	mu           sync.Mutex
+	active       map[string]InterfaceSpec
+	activePBR    map[int64]PBRBridgeSpec
+	peerLookup   map[string]PeerSpec
+	lastCounters map[string]peerCounter
+	lastError    string
 }
 
 func NewManager(driver Driver) *Manager {
@@ -201,12 +207,13 @@ func NewManager(driver Driver) *Manager {
 		driver = NewDefaultDriver()
 	}
 	return &Manager{
-		driver:     driver,
-		pbrDriver:  NewDefaultPBRDriver(),
-		detector:   NewFlappingDetector(60*time.Second, 3),
-		active:     make(map[string]InterfaceSpec),
-		activePBR:  make(map[int64]PBRBridgeSpec),
-		peerLookup: make(map[string]PeerSpec),
+		driver:       driver,
+		pbrDriver:    NewDefaultPBRDriver(),
+		detector:     NewFlappingDetector(60*time.Second, 3),
+		active:       make(map[string]InterfaceSpec),
+		activePBR:    make(map[int64]PBRBridgeSpec),
+		peerLookup:   make(map[string]PeerSpec),
+		lastCounters: make(map[string]peerCounter),
 	}
 }
 
@@ -360,6 +367,16 @@ func (m *Manager) Status() EngineStatus {
 	}
 }
 
+func computeCounterDelta(current, last int64) int64 {
+	if current < 0 {
+		return 0
+	}
+	if current >= last {
+		return current - last
+	}
+	return current
+}
+
 func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.FlappingEvent) {
 	m.mu.Lock()
 	activeCopy := make(map[string]InterfaceSpec, len(m.active))
@@ -386,6 +403,18 @@ func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.Flappin
 			if !ok {
 				continue
 			}
+
+			counterKey := ifaceName + "|" + obs.PublicKey
+			m.mu.Lock()
+			prev := m.lastCounters[counterKey]
+			deltaRx := computeCounterDelta(obs.RxBytes, prev.RxBytes)
+			deltaTx := computeCounterDelta(obs.TxBytes, prev.TxBytes)
+			m.lastCounters[counterKey] = peerCounter{
+				RxBytes: obs.RxBytes,
+				TxBytes: obs.TxBytes,
+			}
+			m.mu.Unlock()
+
 			online := !obs.LastHandshake.IsZero() && now.Sub(obs.LastHandshake) < 3*time.Minute
 			stat, exists := aggByClient[ps.ClientID]
 			if !exists {
@@ -394,16 +423,29 @@ func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.Flappin
 					InboundID:  spec.InboundID,
 					Identifier: obs.PublicKey,
 					EndpointIP: obs.EndpointIP,
+					IsDelta:    true,
 				}
 				aggByClient[ps.ClientID] = stat
 			}
-			stat.RxBytes += obs.RxBytes
-			stat.TxBytes += obs.TxBytes
+			stat.RxBytes += deltaRx
+			stat.TxBytes += deltaTx
 			if obs.LastHandshake.Unix() > stat.LastHandshakeUnix {
 				stat.LastHandshakeUnix = obs.LastHandshake.Unix()
 			}
 			if online {
 				stat.Online = true
+				if obs.EndpointIP != "" {
+					seen := false
+					for _, ip := range stat.OnlineIPs {
+						if ip == obs.EndpointIP {
+							seen = true
+							break
+						}
+					}
+					if !seen {
+						stat.OnlineIPs = append(stat.OnlineIPs, obs.EndpointIP)
+					}
+				}
 			}
 			if distinct, flapping := m.detector.Observe(obs.PublicKey, obs.EndpointIP, now); flapping {
 				flaps = append(flaps, agenthub.FlappingEvent{

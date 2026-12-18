@@ -3,21 +3,29 @@ package main
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/google/uuid"
+
+	"mixgate/internal/backup"
 	"mixgate/internal/config"
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
 	"mixgate/internal/models"
+	"mixgate/internal/nodeagent"
 	"mixgate/internal/pki"
 	"mixgate/internal/subserver"
 	"mixgate/internal/tlsmgr"
@@ -51,6 +59,10 @@ func runCLI(cfg *config.Config, args []string, stdout io.Writer) error {
 		return cliShowInfo(cfg, stdout)
 	case "debug-check":
 		return cliDebugCheck(cfg, stdout)
+	case "migrate-db":
+		return cliMigrateDB(cfg, args[1:], stdout)
+	case "enroll-local-node":
+		return cliEnrollLocalNode(cfg, args[1:], stdout)
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
@@ -65,7 +77,11 @@ func openStoreForCLI(cfg *config.Config) (*database.Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init encryptor: %w", err)
 	}
-	store, err := database.Open(cfg.DBPath, enc)
+	store, err := database.OpenWithConfig(database.OpenConfig{
+		Type: cfg.DBType,
+		DSN:  cfg.DBDSN,
+		Path: cfg.DBPath,
+	}, enc)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
@@ -379,6 +395,7 @@ func cliShowInfo(cfg *config.Config, stdout io.Writer) error {
 	tlsMode := store.GetSettingOrDefault(ctx, "ssl_mode", "none")
 
 	_, _ = fmt.Fprintf(stdout, "Version     : %s\n", version.Version)
+	_, _ = fmt.Fprintf(stdout, "DB Engine   : %s\n", store.Engine())
 	_, _ = fmt.Fprintf(stdout, "Panel URL   : %s\n", panelURL)
 	_, _ = fmt.Fprintf(stdout, "Secret Path : %s\n", super.CustomPath)
 	_, _ = fmt.Fprintf(stdout, "Sub URL     : %s\n", subURL)
@@ -406,15 +423,24 @@ func cliDebugCheck(cfg *config.Config, stdout io.Writer) error {
 
 	_, _ = fmt.Fprintf(tw, "version\tOK\t%s\n", version.Info())
 
-	var integrity string
-	if qErr := store.DB().QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&integrity); qErr != nil {
-		_, _ = fmt.Fprintf(tw, "sqlite_integrity\tFAIL\t%v\n", qErr)
-	} else {
-		st := "OK"
-		if strings.ToLower(integrity) != "ok" {
-			st = "FAIL"
+	if store.Engine() == database.EnginePostgres {
+		var one int
+		if qErr := store.DB().QueryRowContext(ctx, "SELECT 1").Scan(&one); qErr != nil {
+			_, _ = fmt.Fprintf(tw, "postgres_health\tFAIL\t%v\n", qErr)
+		} else {
+			_, _ = fmt.Fprintf(tw, "postgres_health\tOK\tconnected\n")
 		}
-		_, _ = fmt.Fprintf(tw, "sqlite_integrity\t%s\t%s\n", st, integrity)
+	} else {
+		var integrity string
+		if qErr := store.DB().QueryRowContext(ctx, "PRAGMA integrity_check;").Scan(&integrity); qErr != nil {
+			_, _ = fmt.Fprintf(tw, "sqlite_integrity\tFAIL\t%v\n", qErr)
+		} else {
+			st := "OK"
+			if strings.ToLower(integrity) != "ok" {
+				st = "FAIL"
+			}
+			_, _ = fmt.Fprintf(tw, "sqlite_integrity\t%s\t%s\n", st, integrity)
+		}
 	}
 
 	caCertPEM, _, caErr := store.GetSetting(ctx, pki.SettingCACertPEM)
@@ -522,4 +548,254 @@ func applyDBSettingsToConfig(ctx context.Context, store *database.Store, cfg *co
 	if val, _, err := store.GetSetting(ctx, "sub_domain"); err == nil {
 		cfg.SubDomain = strings.TrimSpace(val)
 	}
+}
+
+func cliMigrateDB(cfg *config.Config, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("migrate-db", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fromType := fs.String("from-type", cfg.DBType, "Source database engine (sqlite|postgres)")
+	fromDSN := fs.String("from-dsn", cfg.DBDSN, "Source database DSN or SQLite file path")
+	toType := fs.String("to-type", "", "Target database engine (sqlite|postgres)")
+	toDSN := fs.String("to-dsn", "", "Target database DSN or SQLite file path")
+	configEnv := fs.String("config-env", cfg.ConfigEnvPath, "Path to config.env file to update")
+	skipConfigWrite := fs.Bool("no-config-update", false, "Skip updating active config files")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	srcEngine := database.NormalizeEngine(*fromType)
+	dstEngine := database.NormalizeEngine(*toType)
+	srcDSN := strings.TrimSpace(*fromDSN)
+	dstDSN := strings.TrimSpace(*toDSN)
+
+	if strings.TrimSpace(*toType) == "" || dstDSN == "" {
+		return errors.New("usage: mixgate-master migrate-db --from-type <sqlite|postgres> --from-dsn <dsn> --to-type <sqlite|postgres> --to-dsn <dsn>")
+	}
+	if srcEngine == database.EngineSQLite && srcDSN == "" {
+		srcDSN = cfg.DBPath
+	}
+	if srcEngine == dstEngine && srcDSN == dstDSN {
+		return errors.New("source and target database are identical")
+	}
+
+	masterKey, err := crypto.LoadOrCreateMasterKey(cfg.MasterKeyHex, cfg.MasterKeyPath)
+	if err != nil {
+		return fmt.Errorf("load master key: %w", err)
+	}
+	enc, err := crypto.NewEncryptor(masterKey)
+	if err != nil {
+		return fmt.Errorf("init encryptor: %w", err)
+	}
+
+	srcStore, err := database.OpenWithConfig(database.OpenConfig{
+		Type: srcEngine,
+		DSN:  srcDSN,
+		Path: srcDSN,
+	}, enc)
+	if err != nil {
+		return fmt.Errorf("open source %s database: %w", srcEngine, err)
+	}
+	defer srcStore.Close()
+
+	ctx := context.Background()
+	backupDir := filepath.Join(cfg.DataDir, "backups")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return fmt.Errorf("create backup directory: %w", err)
+	}
+	passphrase := srcStore.GetSettingOrDefault(ctx, "backup_passphrase", "")
+	bakRes, err := backup.Create(ctx, srcStore, passphrase)
+	if err != nil {
+		return fmt.Errorf("create pre-migration safety backup: %w", err)
+	}
+	bakPath := filepath.Join(backupDir, "pre-migrate-"+bakRes.Filename)
+	if err := os.WriteFile(bakPath, bakRes.Data, 0o600); err != nil {
+		return fmt.Errorf("write pre-migration backup: %w", err)
+	}
+	_, _ = fmt.Fprintf(stdout, "Safety backup created : %s (sha256=%s)\n", bakPath, bakRes.SHA256[:16])
+
+	if dstEngine == database.EngineSQLite {
+		if err := os.MkdirAll(filepath.Dir(dstDSN), 0o700); err != nil {
+			return fmt.Errorf("create target sqlite dir: %w", err)
+		}
+	}
+
+	dstStore, err := database.OpenWithConfig(database.OpenConfig{
+		Type: dstEngine,
+		DSN:  dstDSN,
+		Path: dstDSN,
+	}, enc)
+	if err != nil {
+		return fmt.Errorf("open target %s database: %w", dstEngine, err)
+	}
+	defer dstStore.Close()
+
+	report, err := database.MigrateDatabase(ctx, srcStore, dstStore)
+	if err != nil {
+		return fmt.Errorf("migrate data: %w", err)
+	}
+
+	if !*skipConfigWrite {
+		envTarget := strings.TrimSpace(*configEnv)
+		if err := config.PersistDBConfig(cfg.DataDir, envTarget, dstEngine, dstDSN); err != nil {
+			if err2 := config.PersistDBConfig(cfg.DataDir, "", dstEngine, dstDSN); err2 != nil {
+				return fmt.Errorf("persist db config: %w", err)
+			}
+			_, _ = fmt.Fprintf(stdout, "Warning: could not write %s (%v); persisted to %s/db_config.json\n", envTarget, err, cfg.DataDir)
+		}
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Database migration complete: %s -> %s (%d total rows verified)\n", report.FromEngine, report.ToEngine, report.TotalRows)
+	return nil
+}
+
+func cliEnrollLocalNode(cfg *config.Config, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("enroll-local-node", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	nameFlag := fs.String("name", "Local Server", "Node display name")
+	outputDir := fs.String("output-dir", "/etc/mixgate/node_mix", "Directory to write node_mix credentials")
+	publicIPFlag := fs.String("public-ip", "", "Public IPv4 or hostname for client configs")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	nodeName := strings.TrimSpace(*nameFlag)
+	if nodeName == "" {
+		nodeName = "Local Server"
+	}
+	credDir := strings.TrimSpace(*outputDir)
+	if credDir == "" {
+		credDir = "/etc/mixgate/node_mix"
+	}
+
+	store, err := openStoreForCLI(cfg)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	applyDBSettingsToConfig(ctx, store, cfg)
+
+	pubHost := strings.TrimSpace(*publicIPFlag)
+	if pubHost == "" {
+		pubHost = strings.TrimSpace(cfg.PublicIP)
+	}
+	if pubHost == "" {
+		pubHost = detectPublicIPv4CLI()
+	}
+	if pubHost == "" {
+		pubHost = "127.0.0.1"
+	}
+
+	ca, err := pki.EnsureCA(ctx, store, cfg.PanelDomain, pubHost)
+	if err != nil {
+		return fmt.Errorf("ensure master CA: %w", err)
+	}
+
+	keyPEM, csrPEM, err := pki.GenerateClientKeyAndCSR("node_mix", pki.DefaultRSAKeyBits)
+	if err != nil {
+		return fmt.Errorf("generate local node key and CSR: %w", err)
+	}
+
+	nodeUUID := uuid.NewString()
+	clientCertPEM, fingerprint, err := ca.SignAgentCSRWithRole(csrPEM, nodeUUID, models.NodeRoleMix, 365*24*time.Hour)
+	if err != nil {
+		return fmt.Errorf("sign local node cert: %w", err)
+	}
+
+	existingNodes, _ := store.ListNodes(ctx)
+	var existingID int64
+	for _, n := range existingNodes {
+		if strings.EqualFold(n.Name, nodeName) {
+			existingID = n.ID
+			break
+		}
+	}
+	if existingID > 0 {
+		_ = store.DeleteNode(ctx, existingID)
+	}
+
+	node := &models.Node{
+		NodeUUID:        nodeUUID,
+		Name:            nodeName,
+		Host:            pubHost,
+		NodeRole:        models.NodeRoleMix,
+		AgentVersion:    version.Version,
+		CertFingerprint: fingerprint,
+		Status:          "offline",
+		ErrorLogs:       []string{},
+	}
+	nodeID, err := store.CreateNode(ctx, node)
+	if err != nil {
+		return fmt.Errorf("register local node in database: %w", err)
+	}
+
+	if err := os.MkdirAll(credDir, 0o700); err != nil {
+		return fmt.Errorf("create node_mix credential dir: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, "agent.key"), keyPEM, 0o600); err != nil {
+		return fmt.Errorf("write agent.key: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, "agent.crt"), clientCertPEM, 0o644); err != nil {
+		return fmt.Errorf("write agent.crt: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(credDir, "ca.crt"), ca.CertPEM, 0o644); err != nil {
+		return fmt.Errorf("write ca.crt: %w", err)
+	}
+
+	agentCfg := &nodeagent.Config{
+		NodeID:      nodeID,
+		NodeUUID:    nodeUUID,
+		MasterHost:  "127.0.0.1",
+		MasterURL:   fmt.Sprintf("http://127.0.0.1:%d", cfg.PanelPort),
+		ControlPort: cfg.ControlPort,
+		ServerName:  "mixgate-master",
+	}
+	cfgBytes, _ := json.MarshalIndent(agentCfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(credDir, "agent.json"), cfgBytes, 0o600); err != nil {
+		return fmt.Errorf("write agent.json: %w", err)
+	}
+
+	_ = store.InsertAuditLog(ctx, nil, "cli.enroll_local_node", "node", strconv.FormatInt(nodeID, 10), "127.0.0.1", map[string]any{
+		"node_name": nodeName,
+		"node_uuid": nodeUUID,
+		"host":      pubHost,
+	})
+
+	_, _ = fmt.Fprintf(stdout, "NODE_ID=%d\nNODE_UUID=%s\nNODE_NAME=%s\nPUBLIC_HOST=%s\nCRED_DIR=%s\n", nodeID, nodeUUID, nodeName, pubHost, credDir)
+	return nil
+}
+
+func detectPublicIPv4CLI() string {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("https://api.ipify.org")
+	if err == nil {
+		defer resp.Body.Close()
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, 64))
+		if rErr == nil {
+			ip := net.ParseIP(strings.TrimSpace(string(raw)))
+			if ip != nil && ip.To4() != nil {
+				return ip.String()
+			}
+		}
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP != nil && ipNet.IP.To4() != nil && !ipNet.IP.IsLoopback() {
+				return ipNet.IP.String()
+			}
+		}
+	}
+	return ""
 }

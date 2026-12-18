@@ -303,7 +303,9 @@ func TestManagedHostsCRUDAndMultiHostExports(t *testing.T) {
 		Configs []exportedConfigItem `json:"configs"`
 	}
 	_ = json.Unmarshal(mtExp.Body.Bytes(), &mtExpData)
-	if len(mtExpData.Configs) != 1 || !strings.Contains(mtExpData.Configs[0].ShareURI, "tg://proxy?server=tg.relay.ir&port=9443&secret=") {
-		t.Fatalf("expected MTProto tg://proxy override, got %+v", mtExpData.Configs)
+	if len(mtExpData.Configs) != 2 ||
+		!strings.Contains(mtExpData.Configs[0].ShareURI, "tg://proxy?server=tg.relay.ir&port=9443&secret=") ||
+		!strings.Contains(mtExpData.Configs[1].ShareURI, "https://t.me/proxy?server=tg.relay.ir&port=9443&secret=") {
+		t.Fatalf("expected MTProto tg://proxy and https://t.me/proxy overrides, got %+v", mtExpData.Configs)
 	}
 }

@@ -514,6 +514,34 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 					Payload: ackRaw,
 				})
 			}(env.Seq, restartReq.Engine)
+		} else if env.Type == agenthub.TypeSetXrayVersion {
+			var xrayReq agenthub.SetXrayVersionPayload
+			if err := json.Unmarshal(env.Payload, &xrayReq); err != nil {
+				continue
+			}
+			go func(seq int64, targetVer string) {
+				verCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
+				defer cancel()
+				installedVer, err := a.xrayMgr.InstallVersion(verCtx, targetVer)
+				ack := agenthub.SyncAckPayload{
+					Version: seq,
+					Success: err == nil,
+				}
+				if err != nil {
+					ack.Message = "set xray version failed: " + err.Error()
+					a.recordError(ack.Message)
+				} else {
+					a.loadAndApplyPersistedState()
+					ack.Message = "xray updated to " + installedVer
+				}
+				ackRaw, _ := json.Marshal(ack)
+				_ = sendEnvelope(agenthub.Envelope{
+					Type:    agenthub.TypeSyncAck,
+					Seq:     seq,
+					Payload: ackRaw,
+				})
+				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+			}(env.Seq, xrayReq.Version)
 		}
 	}
 }
@@ -572,7 +600,8 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	snap := a.telemetry.Sample()
 	wgStats, flaps := a.wgMgr.CollectStats()
 	xrayStats := a.xrayMgr.CollectStats()
-	allStats := append(wgStats, xrayStats...)
+	mtStats := a.mtMgr.CollectStats()
+	allStats := append(append(wgStats, xrayStats...), mtStats...)
 
 	activeConns := a.mtMgr.ActiveConnections()
 	for _, s := range allStats {
@@ -582,6 +611,7 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	}
 
 	xraySt := a.xrayMgr.Status()
+	xrayVer := a.xrayMgr.BinaryVersion()
 	wgSt := a.wgMgr.Status()
 	a.errMu.Lock()
 	activeInbounds := a.activeInbounds
@@ -606,6 +636,7 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		ActiveConnections: activeConns,
 		EngineStatus: models.NodeEngineStatus{
 			XrayRunning:    xraySt.Running,
+			XrayVersion:    xrayVer,
 			XrayError:      xraySt.LastError,
 			XrayInbounds:   xraySt.ActiveInbounds,
 			WGRunning:      wgSt.Running,

@@ -45,12 +45,12 @@ func (s *Store) CreateInboundHost(ctx context.Context, host *models.InboundHost)
 
 	if host.SortOrder == 0 {
 		var maxSort int
-		_ = s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM inbound_hosts WHERE inbound_id = ?", host.InboundID).Scan(&maxSort)
+		_ = s.queryRow(ctx, "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM inbound_hosts WHERE inbound_id = ?", host.InboundID).Scan(&maxSort)
 		host.SortOrder = maxSort
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.exec(ctx, `
 		INSERT INTO inbound_hosts (
 			id, inbound_id, remark, address, port, security, sni, http_host,
 			path, fingerprint, alpn_json, pinned_cert_sha256, ech_config_list,
@@ -70,7 +70,7 @@ func (s *Store) CreateInboundHost(ctx context.Context, host *models.InboundHost)
 }
 
 func (s *Store) GetInboundHostByID(ctx context.Context, id string) (*models.InboundHost, error) {
-	row := s.db.QueryRowContext(ctx, inboundHostSelectQuery+" WHERE h.id = ?", id)
+	row := s.queryRow(ctx, inboundHostSelectQuery+" WHERE h.id = ?", id)
 	return scanInboundHost(row)
 }
 
@@ -83,7 +83,7 @@ func (s *Store) ListInboundHosts(ctx context.Context, inboundID int64) ([]models
 	}
 	q += " ORDER BY h.inbound_id ASC, h.sort_order ASC, h.created_at ASC"
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list inbound hosts: %w", err)
 	}
@@ -102,7 +102,7 @@ func (s *Store) ListInboundHosts(ctx context.Context, inboundID int64) ([]models
 
 func (s *Store) ListEnabledInboundHosts(ctx context.Context, inboundID int64) ([]models.InboundHost, error) {
 	q := inboundHostSelectQuery + " WHERE h.inbound_id = ? AND h.enabled = 1 ORDER BY h.sort_order ASC, h.created_at ASC"
-	rows, err := s.db.QueryContext(ctx, q, inboundID)
+	rows, err := s.query(ctx, q, inboundID)
 	if err != nil {
 		return nil, fmt.Errorf("list enabled inbound hosts: %w", err)
 	}
@@ -129,7 +129,7 @@ func (s *Store) UpdateInboundHost(ctx context.Context, host *models.InboundHost)
 		return fmt.Errorf("marshal alpn: %w", err)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE inbound_hosts
 		SET inbound_id = ?, remark = ?, address = ?, port = ?, security = ?,
 			sni = ?, http_host = ?, path = ?, fingerprint = ?, alpn_json = ?,
@@ -163,7 +163,7 @@ func (s *Store) ToggleInboundHost(ctx context.Context, id string) (bool, error) 
 	}
 	nextEnabled := !existing.Enabled
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = s.db.ExecContext(ctx, "UPDATE inbound_hosts SET enabled = ?, updated_at = ? WHERE id = ?", boolToInt(nextEnabled), now, id)
+	_, err = s.exec(ctx, "UPDATE inbound_hosts SET enabled = ?, updated_at = ? WHERE id = ?", boolToInt(nextEnabled), now, id)
 	if err != nil {
 		return false, fmt.Errorf("toggle inbound_host: %w", err)
 	}
@@ -171,7 +171,7 @@ func (s *Store) ToggleInboundHost(ctx context.Context, id string) (bool, error) 
 }
 
 func (s *Store) DeleteInboundHost(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM inbound_hosts WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM inbound_hosts WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete inbound_host: %w", err)
 	}
@@ -193,9 +193,9 @@ func (s *Store) ReorderInboundHosts(ctx context.Context, inboundID int64, ordere
 	now := time.Now().UTC().Format(time.RFC3339)
 	for idx, hostID := range orderedIDs {
 		if inboundID > 0 {
-			_, err = tx.ExecContext(ctx, "UPDATE inbound_hosts SET sort_order = ?, updated_at = ? WHERE id = ? AND inbound_id = ?", idx, now, hostID, inboundID)
+			_, err = s.txExec(ctx, tx, "UPDATE inbound_hosts SET sort_order = ?, updated_at = ? WHERE id = ? AND inbound_id = ?", idx, now, hostID, inboundID)
 		} else {
-			_, err = tx.ExecContext(ctx, "UPDATE inbound_hosts SET sort_order = ?, updated_at = ? WHERE id = ?", idx, now, hostID)
+			_, err = s.txExec(ctx, tx, "UPDATE inbound_hosts SET sort_order = ?, updated_at = ? WHERE id = ?", idx, now, hostID)
 		}
 		if err != nil {
 			_ = tx.Rollback()

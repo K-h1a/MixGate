@@ -29,6 +29,7 @@ import { cn } from '../lib/utils';
 import type { Admin, SSLMode, SubTheme, TelegramSettings } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
 import { Switch } from '../components/ui/Controls';
+import { DateDurationPicker } from '../components/ui/DateDurationPicker';
 import { Select } from '../components/ui/Select';
 import { MultiSelect, TagChips } from '../components/ui/MultiSelect';
 
@@ -59,8 +60,21 @@ const TIMEZONE_OPTIONS = [
   { value: '-08:00', label: 'PST (-08:00)' },
 ];
 
+const BACKUP_TIMEZONE_OPTIONS = [
+  { value: 'Asia/Tehran', label: 'Asia/Tehran (UTC+03:30)' },
+  { value: 'UTC', label: 'UTC (+00:00)' },
+  { value: 'Europe/Berlin', label: 'Europe/Berlin (UTC+01:00)' },
+  { value: 'Europe/Istanbul', label: 'Europe/Istanbul (UTC+03:00)' },
+  { value: 'Asia/Dubai', label: 'Asia/Dubai (UTC+04:00)' },
+  { value: 'Europe/London', label: 'Europe/London (UTC+00:00)' },
+  { value: 'America/New_York', label: 'America/New_York (UTC-05:00)' },
+  { value: 'America/Los_Angeles', label: 'America/Los_Angeles (UTC-08:00)' },
+  { value: 'Asia/Singapore', label: 'Asia/Singapore (UTC+08:00)' },
+];
+
 export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isFa = lang === 'fa';
   const queryClient = useQueryClient();
   const isSuper = currentAdmin.role === 'super_admin';
 
@@ -122,6 +136,9 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     tg_daily_report_timezone: 'UTC',
     tg_backup_enabled: false,
     tg_backup_interval_hours: 24,
+    tg_auto_backup_enabled: true,
+    tg_backup_time: '01:00',
+    tg_backup_timezone: 'Asia/Tehran',
     tg_alerts_node_status: true,
     tg_alerts_tunnel_status: true,
     tg_alerts_security_ban: true,
@@ -235,6 +252,9 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     if (!tg) return;
     setTgForm({
       ...tg,
+      tg_auto_backup_enabled: tg.tg_auto_backup_enabled ?? true,
+      tg_backup_time: tg.tg_backup_time || '01:00',
+      tg_backup_timezone: tg.tg_backup_timezone || 'Asia/Tehran',
       tg_bot_token: '',
     });
   }, [tgQuery.data]);
@@ -551,7 +571,6 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     <div className="space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-ink">{t.settings.title}</h1>
-        <p className="mt-0.5 text-xs text-inkMuted">{t.settings.subtitle}</p>
       </div>
 
       <div className="flex flex-wrap gap-1.5 border-b border-hairline pb-3">
@@ -1442,32 +1461,56 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               </div>
             </div>
 
-            <div className="grid gap-3.5 rounded-lg border border-hairline bg-subtle p-3.5 md:grid-cols-2">
-              <div className="flex items-center">
+            <div className="space-y-3 rounded-lg border border-hairline bg-subtle p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <Switch
-                  checked={tgForm.tg_backup_enabled}
-                  onChange={(v) => setTgForm((p) => ({ ...p, tg_backup_enabled: v }))}
-                  label={t.settings.tgBackupEnable}
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.tgBackupInterval}
-                </label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={720}
-                  dir="ltr"
-                  className="font-mono"
-                  value={String(tgForm.tg_backup_interval_hours)}
-                  onChange={(e) =>
+                  checked={tgForm.tg_auto_backup_enabled ?? true}
+                  onChange={(v) =>
                     setTgForm((p) => ({
                       ...p,
-                      tg_backup_interval_hours: Math.max(1, Number(e.target.value) || 24),
+                      tg_auto_backup_enabled: v,
+                      tg_backup_enabled: v,
                     }))
                   }
+                  label={
+                    isFa
+                      ? 'بکاپ خودکار شبانه در تلگرام (روزانه ساعت 01:00)'
+                      : 'Automated Nightly Telegram Backup (.mgbak)'
+                  }
                 />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={sendTgBackupMutation.isPending}
+                  onClick={() => sendTgBackupMutation.mutate()}
+                >
+                  <DatabaseBackup className="h-3.5 w-3.5 text-emerald-500" />
+                  {isFa ? 'ارسال بکاپ به تلگرام همین حالا' : 'Send Backup to Telegram Now'}
+                </Button>
+              </div>
+              <div className="grid gap-3.5 md:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {isFa ? 'ساعت اجرای شبانه (HH:MM)' : 'Nightly Backup Time (HH:MM)'}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    className="font-mono"
+                    value={tgForm.tg_backup_time || '01:00'}
+                    onChange={(e) => setTgForm((p) => ({ ...p, tg_backup_time: e.target.value }))}
+                    placeholder="01:00"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {isFa ? 'منطقه زمانی بکاپ' : 'Backup Timezone'}
+                  </label>
+                  <Select
+                    value={tgForm.tg_backup_timezone || 'Asia/Tehran'}
+                    onChange={(v) => setTgForm((p) => ({ ...p, tg_backup_timezone: v }))}
+                    options={BACKUP_TIMEZONE_OPTIONS}
+                  />
+                </div>
               </div>
             </div>
 
@@ -1887,11 +1930,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
             <label className="mb-1 block text-xs font-medium text-inkSecondary">
               {t.settings.expiresAtOptional}
             </label>
-            <Input
-              type="date"
-              value={newKeyExpiry}
-              onChange={(e) => setNewKeyExpiry(e.target.value)}
-            />
+            <DateDurationPicker value={newKeyExpiry} onChange={setNewKeyExpiry} />
           </div>
         </div>
       </Modal>

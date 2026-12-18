@@ -41,6 +41,7 @@ type Server struct {
 	startedAt time.Time
 	restartFn func()
 	migCache  *migrationPreviewCache
+	relCache  *releaseCacheState
 }
 
 func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager, limiter *auth.RateLimiter, webFS fs.FS) *Server {
@@ -64,6 +65,7 @@ func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager,
 		tlsMgr:    tm,
 		startedAt: time.Now().UTC(),
 		migCache:  newMigrationPreviewCache(),
+		relCache:  newReleaseCacheState(),
 	}
 	srv.pubAPI = publicapi.New(publicapi.Deps{
 		Store:                store,
@@ -190,6 +192,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/settings/telegram", superOnly(s.handleUpdateTelegramSettings))
 	mux.Handle("POST /api/settings/telegram/test-report", superOnly(s.handleTelegramTestReport))
 	mux.Handle("POST /api/settings/telegram/send-backup", superOnly(s.handleTelegramSendBackup))
+	mux.Handle("POST /api/settings/telegram/backup-now", superOnly(s.handleTelegramSendBackup))
+	mux.Handle("GET /api/system/releases", superOnly(s.handleGetSystemReleases))
+	mux.Handle("POST /api/system/panel-version", superOnly(s.handleChangePanelVersion))
 	mux.Handle("GET /api/settings/notifications", superOnly(s.handleListNotifications))
 	mux.Handle("GET /api/settings/backup", superOnly(s.handleGetBackupInfo))
 	mux.Handle("PUT /api/settings/backup/passphrase", superOnly(s.handleUpdateBackupPassphrase))
@@ -223,7 +228,9 @@ func (s *Server) Handler() http.Handler {
 	}, s.handleListNodes))
 	mux.Handle("POST /api/nodes/enroll-token", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleCreateEnrollToken))
 	mux.Handle("POST /api/nodes/update-all", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateAllNodes))
+	mux.Handle("POST /api/nodes/xray-version-all", superOnly(s.handleSetAllNodesXrayVersion))
 	mux.Handle("POST /api/nodes/{id}/update", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateNode))
+	mux.Handle("POST /api/nodes/{id}/xray-version", superOnly(s.handleSetNodeXrayVersion))
 	mux.Handle("POST /api/nodes/{id}/restart-engine", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleRestartNodeEngine))
 	mux.Handle("DELETE /api/nodes/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleDeleteNode))
 

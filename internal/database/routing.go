@@ -63,7 +63,7 @@ func (s *Store) UpsertRoutingRule(ctx context.Context, rule *models.RoutingRule)
 		return nil, err
 	}
 
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO routing_rules (
 			node_id, inbound_id, outbound_id, use_warp, warp_outbound_id,
 			warp_mode, warp_domains_json, ip_blacklist_json, ip_whitelist_json,
@@ -79,20 +79,16 @@ func (s *Store) UpsertRoutingRule(ctx context.Context, rule *models.RoutingRule)
 	if err != nil {
 		return nil, fmt.Errorf("insert routing rule: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
 	return s.GetRoutingRuleByID(ctx, id)
 }
 
 func (s *Store) GetRoutingRuleByID(ctx context.Context, id int64) (*models.RoutingRule, error) {
-	row := s.db.QueryRowContext(ctx, routingRuleSelectQuery+" WHERE r.id = ?", id)
+	row := s.queryRow(ctx, routingRuleSelectQuery+" WHERE r.id = ?", id)
 	return scanRoutingRule(row)
 }
 
 func (s *Store) GetRoutingRuleByInboundID(ctx context.Context, inboundID int64) (*models.RoutingRule, error) {
-	row := s.db.QueryRowContext(ctx, routingRuleSelectQuery+" WHERE r.inbound_id = ?", inboundID)
+	row := s.queryRow(ctx, routingRuleSelectQuery+" WHERE r.inbound_id = ?", inboundID)
 	return scanRoutingRule(row)
 }
 
@@ -113,7 +109,7 @@ func (s *Store) ListRoutingRules(ctx context.Context, nodeID int64, inboundID in
 	}
 	q += " ORDER BY r.id ASC"
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list routing rules: %w", err)
 	}
@@ -154,7 +150,7 @@ func (s *Store) UpdateRoutingRule(ctx context.Context, rule *models.RoutingRule)
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE routing_rules
 		SET node_id = ?, inbound_id = ?, outbound_id = ?, use_warp = ?, warp_outbound_id = ?,
 			warp_mode = ?, warp_domains_json = ?, ip_blacklist_json = ?, ip_whitelist_json = ?,
@@ -181,7 +177,7 @@ func (s *Store) UpdateRoutingRule(ctx context.Context, rule *models.RoutingRule)
 }
 
 func (s *Store) DeleteRoutingRule(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM routing_rules WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM routing_rules WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete routing rule: %w", err)
 	}

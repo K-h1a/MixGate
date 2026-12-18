@@ -7,6 +7,7 @@ import { bytesToGB, formatBytes, gbToBytes } from '../lib/utils';
 import type { Admin, AdminPermissions } from '../types';
 import { Badge, Button, Card, Input, Modal, UnitInput } from '../components/ui/Primitives';
 import { Switch } from '../components/ui/Controls';
+import { DateDurationPicker } from '../components/ui/DateDurationPicker';
 
 interface AdminsPageProps {
   currentAdmin: Admin;
@@ -205,7 +206,6 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.admins.title}</h1>
-          <p className="mt-0.5 text-xs text-inkMuted">{t.admins.subtitle}</p>
         </div>
         <Button size="sm" onClick={openCreate}>
           <Plus className="h-3.5 w-3.5" />
@@ -401,10 +401,9 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
               <label className="mb-1 block text-xs font-medium text-inkSecondary">
                 {t.admins.expiryOptional}
               </label>
-              <Input
-                type="date"
+              <DateDurationPicker
                 value={form.expires_at}
-                onChange={(e) => setForm({ ...form, expires_at: e.target.value })}
+                onChange={(val) => setForm({ ...form, expires_at: val })}
               />
             </div>
           </div>

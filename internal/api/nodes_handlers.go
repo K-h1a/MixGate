@@ -328,6 +328,8 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, models.DashboardInfo{
 		MasterVersion:    version.Version,
+		DBEngine:         s.store.Engine(),
+		XrayVersion:      s.detectActiveXrayVersion(r.Context()),
 		PanelUptimeSec:   uptimeSec,
 		AutoUpdateAgents: autoUpdate,
 		TotalUsers:       totalUsers,

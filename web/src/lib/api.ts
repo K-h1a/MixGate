@@ -40,6 +40,7 @@ import type {
   SSLCertStatus,
   SSLMode,
   SSLSettings,
+  SystemReleasesResponse,
   TelegramSettings,
   TestOutboundResponse,
   ThreeXUIAPIGeneration,
@@ -1004,7 +1005,34 @@ export const api = {
     request<{ status: string }>('/api/settings/telegram/test-report', { method: 'POST' }),
 
   sendTelegramBackup: () =>
-    request<{ status: string }>('/api/settings/telegram/send-backup', { method: 'POST' }),
+    request<{ status: string }>('/api/settings/telegram/backup-now', { method: 'POST' }),
+
+  getSystemReleases: (refresh = false) =>
+    request<SystemReleasesResponse>(`/api/system/releases${refresh ? '?refresh=true' : ''}`),
+
+  changePanelVersion: (version: string) =>
+    request<{ status: string; direction: string; target_version: string; synced_agents?: number[] }>(
+      '/api/system/panel-version',
+      {
+        method: 'POST',
+        body: JSON.stringify({ version }),
+      },
+    ),
+
+  setNodeXrayVersion: (id: number, version: string) =>
+    request<{ status: string; node_id: number; target_version: string }>(`/api/nodes/${id}/xray-version`, {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    }),
+
+  setAllNodesXrayVersion: (version: string) =>
+    request<{ status: string; target_version: string; triggered: number[]; skipped: number[]; errors: Record<string, string> }>(
+      '/api/nodes/xray-version-all',
+      {
+        method: 'POST',
+        body: JSON.stringify({ version }),
+      },
+    ),
 
   listNotifications: (channel = '', limit = 50) => {
     const qs = new URLSearchParams({ limit: String(limit) });

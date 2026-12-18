@@ -62,6 +62,18 @@ check_zero_native_select() {
   fi
 }
 
+check_zero_native_date_input() {
+  local hits
+  hits="$(grep -rnE 'type=["'\'']date["'\'']' web/src/ 2>/dev/null || true)"
+  if [[ -n "${hits}" ]]; then
+    echo "FAILED: Native <input type=\"date\"> detected in web/src/:"
+    echo "${hits}"
+    FAILURES=$((FAILURES + 1))
+  else
+    echo "PASS: Zero native <input type=\"date\"> controls in web/src/."
+  fi
+}
+
 check_bash_syntax() {
   local f err=0
   while IFS= read -r -d '' f; do
@@ -80,6 +92,7 @@ check_bash_syntax() {
 
 check_zero_comments
 check_zero_native_select
+check_zero_native_date_input
 check_bash_syntax
 
 if [[ "${FAILURES}" -gt 0 ]]; then

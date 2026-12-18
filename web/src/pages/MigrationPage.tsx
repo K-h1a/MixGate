@@ -173,7 +173,6 @@ export function MigrationPage() {
     <div className="space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight text-ink">{t.migration.title}</h1>
-        <p className="mt-0.5 text-xs text-inkMuted">{t.migration.subtitle}</p>
       </div>
 
       <div className="grid gap-2 sm:grid-cols-3">

@@ -37,7 +37,7 @@ func ExtractSearchQuery(raw string) (query string, extractedSubToken string) {
 }
 
 func (s *Store) backfillClientInbounds(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT ci.id, ci.config_enc
 		FROM client_inbounds ci
 		WHERE ci.config_enc != ''
@@ -73,7 +73,7 @@ func (s *Store) backfillClientInbounds(ctx context.Context) error {
 		if fields.WGPrivateKey != "" {
 			wgPrivEnc, _ = s.enc.Encrypt(fields.WGPrivateKey)
 		}
-		_, _ = s.db.ExecContext(ctx, `
+		_, _ = s.exec(ctx, `
 			UPDATE client_inbounds
 			SET uuid = ?, password = ?, wg_private_key_enc = ?, wg_public_key = ?, wg_ip = ?, flow = ?
 			WHERE id = ?
@@ -142,28 +142,28 @@ func (s *Store) CreateClientGroup(ctx context.Context, g *models.ClientGroup) (i
 	if color == "" {
 		color = "#10b981"
 	}
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO client_groups (name, color, description, default_inbound_ids_json)
 		VALUES (?, ?, ?, ?)
 	`, strings.TrimSpace(g.Name), color, strings.TrimSpace(g.Description), string(rawIDs))
 	if err != nil {
 		return 0, fmt.Errorf("insert client group: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) GetClientGroupByID(ctx context.Context, id int64) (*models.ClientGroup, error) {
-	row := s.db.QueryRowContext(ctx, clientGroupSelectQuery+" WHERE g.id = ?", id)
+	row := s.queryRow(ctx, clientGroupSelectQuery+" WHERE g.id = ?", id)
 	return scanClientGroup(row)
 }
 
 func (s *Store) GetClientGroupByName(ctx context.Context, name string) (*models.ClientGroup, error) {
-	row := s.db.QueryRowContext(ctx, clientGroupSelectQuery+" WHERE LOWER(g.name) = LOWER(?)", strings.TrimSpace(name))
+	row := s.queryRow(ctx, clientGroupSelectQuery+" WHERE LOWER(g.name) = LOWER(?)", strings.TrimSpace(name))
 	return scanClientGroup(row)
 }
 
 func (s *Store) ListClientGroups(ctx context.Context) ([]models.ClientGroup, error) {
-	rows, err := s.db.QueryContext(ctx, clientGroupSelectQuery+" ORDER BY g.name ASC")
+	rows, err := s.query(ctx, clientGroupSelectQuery+" ORDER BY g.name ASC")
 	if err != nil {
 		return nil, fmt.Errorf("list client groups: %w", err)
 	}
@@ -189,7 +189,7 @@ func (s *Store) UpdateClientGroup(ctx context.Context, g *models.ClientGroup) er
 	if color == "" {
 		color = "#10b981"
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.exec(ctx, `
 		UPDATE client_groups
 		SET name = ?, color = ?, description = ?, default_inbound_ids_json = ?
 		WHERE id = ?
@@ -205,7 +205,7 @@ func (s *Store) UpdateClientGroup(ctx context.Context, g *models.ClientGroup) er
 }
 
 func (s *Store) DeleteClientGroup(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM client_groups WHERE id = ?", id)
+	res, err := s.exec(ctx, "DELETE FROM client_groups WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete client group: %w", err)
 	}
@@ -279,7 +279,7 @@ func (s *Store) UpsertClientInbound(ctx context.Context, ci *models.ClientInboun
 		}
 	}
 
-	res, err := s.db.ExecContext(ctx, `
+	id, err := s.insertID(ctx, `
 		INSERT INTO client_inbounds (
 			client_id, inbound_id, uuid, password, wg_private_key_enc, wg_public_key, wg_ip, flow, config_enc, enabled
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -299,20 +299,21 @@ func (s *Store) UpsertClientInbound(ctx context.Context, ci *models.ClientInboun
 	if err != nil {
 		return 0, fmt.Errorf("upsert client_inbound: %w", err)
 	}
-	return res.LastInsertId()
+	return id, nil
 }
 
 func (s *Store) DeleteClientInbound(ctx context.Context, clientID, inboundID int64) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM client_inbounds WHERE client_id = ? AND inbound_id = ?", clientID, inboundID)
+	_, err := s.exec(ctx, "DELETE FROM client_inbounds WHERE client_id = ? AND inbound_id = ?", clientID, inboundID)
 	return err
 }
 
 func (s *Store) ListClientInboundsByClient(ctx context.Context, clientID int64) ([]models.ClientInbound, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT
 			ci.id, ci.client_id, ci.inbound_id, i.tag, i.protocol, i.node_id, n.name,
 			ci.uuid, ci.password, ci.wg_private_key_enc, ci.wg_public_key, ci.wg_ip,
-			ci.flow, ci.config_enc, ci.last_rx_bytes, ci.last_tx_bytes, ci.enabled, ci.created_at
+			ci.flow, ci.config_enc, ci.last_rx_bytes, ci.last_tx_bytes,
+			ci.upload_bytes, ci.download_bytes, ci.enabled, ci.created_at
 		FROM client_inbounds ci
 		JOIN inbounds i ON i.id = ci.inbound_id
 		JOIN nodes n ON n.id = i.node_id
@@ -336,11 +337,12 @@ func (s *Store) ListClientInboundsByClient(ctx context.Context, clientID int64) 
 }
 
 func (s *Store) ListClientInboundsByInbound(ctx context.Context, inboundID int64) ([]models.ClientInbound, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT
 			ci.id, ci.client_id, ci.inbound_id, i.tag, i.protocol, i.node_id, n.name,
 			ci.uuid, ci.password, ci.wg_private_key_enc, ci.wg_public_key, ci.wg_ip,
-			ci.flow, ci.config_enc, ci.last_rx_bytes, ci.last_tx_bytes, ci.enabled, ci.created_at
+			ci.flow, ci.config_enc, ci.last_rx_bytes, ci.last_tx_bytes,
+			ci.upload_bytes, ci.download_bytes, ci.enabled, ci.created_at
 		FROM client_inbounds ci
 		JOIN clients c ON c.id = ci.client_id
 		JOIN inbounds i ON i.id = ci.inbound_id
@@ -365,7 +367,7 @@ func (s *Store) ListClientInboundsByInbound(ctx context.Context, inboundID int64
 }
 
 func (s *Store) ListNodeIDsForClient(ctx context.Context, clientID int64) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.query(ctx, `
 		SELECT DISTINCT i.node_id
 		FROM client_inbounds ci
 		JOIN inbounds i ON i.id = ci.inbound_id
@@ -408,14 +410,15 @@ func (s *Store) hydrateClientsInbounds(ctx context.Context, clients []models.Cli
 		SELECT
 			ci.id, ci.client_id, ci.inbound_id, i.tag, i.protocol, i.node_id, n.name,
 			ci.uuid, ci.password, ci.wg_private_key_enc, ci.wg_public_key, ci.wg_ip,
-			ci.flow, ci.config_enc, ci.last_rx_bytes, ci.last_tx_bytes, ci.enabled, ci.created_at
+			ci.flow, ci.config_enc, ci.last_rx_bytes, ci.last_tx_bytes,
+			ci.upload_bytes, ci.download_bytes, ci.enabled, ci.created_at
 		FROM client_inbounds ci
 		JOIN inbounds i ON i.id = ci.inbound_id
 		JOIN nodes n ON n.id = i.node_id
 		WHERE ci.client_id IN (%s)
 		ORDER BY ci.id ASC
 	`, strings.Join(placeholders, ","))
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.query(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -445,7 +448,8 @@ func (s *Store) scanClientInbound(scanner rowScanner) (*models.ClientInbound, er
 	err := scanner.Scan(
 		&ci.ID, &ci.ClientID, &ci.InboundID, &ci.InboundTag, &ci.InboundProtocol, &ci.NodeID, &ci.NodeName,
 		&ci.UUID, &ci.Password, &ci.WGPrivateKeyEnc, &ci.WGPublicKey, &ci.WGIP,
-		&ci.Flow, &ci.ConfigEnc, &ci.LastRxBytes, &ci.LastTxBytes, &enabledInt, &createdRaw,
+		&ci.Flow, &ci.ConfigEnc, &ci.LastRxBytes, &ci.LastTxBytes,
+		&ci.UploadBytes, &ci.DownloadBytes, &enabledInt, &createdRaw,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -471,6 +475,111 @@ func (s *Store) scanClientInbound(scanner rowScanner) (*models.ClientInbound, er
 	return &ci, nil
 }
 
+func (s *Store) ApplyClientInboundDeltaTelemetry(
+	ctx context.Context,
+	clientID int64,
+	inboundID int64,
+	deltaRxBytes, deltaTxBytes int64,
+	online bool,
+	onlineIPs []string,
+	handshake *time.Time,
+) (deltaBytes int64, autoDisabled bool, disableReason string, clientName string, err error) {
+	if deltaRxBytes < 0 {
+		deltaRxBytes = 0
+	}
+	if deltaTxBytes < 0 {
+		deltaTxBytes = 0
+	}
+	c, err := s.GetClientByID(ctx, clientID)
+	if err != nil {
+		return 0, false, "", "", err
+	}
+	clientName = c.EmailOrName
+	deltaBytes = deltaRxBytes + deltaTxBytes
+	newUsed := c.TrafficUsedBytes + deltaBytes
+
+	now := time.Now().UTC()
+	firstConn := c.FirstConnectedAt
+	expiry := c.ExpiryTime
+	if c.OnHold && firstConn == nil && (deltaBytes > 0 || (handshake != nil && !handshake.IsZero()) || online) {
+		t := now
+		firstConn = &t
+		if c.OnHoldDurationSec > 0 {
+			exp := now.Add(time.Duration(c.OnHoldDurationSec) * time.Second)
+			expiry = &exp
+		}
+	}
+
+	enabled := c.Enabled
+	if enabled && c.TrafficLimitBytes > 0 && newUsed >= c.TrafficLimitBytes {
+		enabled = false
+		autoDisabled = true
+		disableReason = "quota_reached"
+	}
+	if enabled && expiry != nil && now.After(*expiry) {
+		enabled = false
+		autoDisabled = true
+		disableReason = "expired"
+	}
+
+	var firstConnVal, expiryVal, handshakeVal, lastOnlineVal any
+	if firstConn != nil {
+		firstConnVal = firstConn.UTC().Format(time.RFC3339)
+	}
+	if expiry != nil {
+		expiryVal = expiry.UTC().Format(time.RFC3339)
+	}
+	if handshake != nil && !handshake.IsZero() {
+		handshakeVal = handshake.UTC().Format(time.RFC3339)
+	} else if c.LastHandshake != nil {
+		handshakeVal = c.LastHandshake.UTC().Format(time.RFC3339)
+	}
+	if online || deltaBytes > 0 {
+		lastOnlineVal = now.Format(time.RFC3339)
+	} else if c.LastOnlineAt != nil {
+		lastOnlineVal = c.LastOnlineAt.UTC().Format(time.RFC3339)
+	}
+
+	ipsToStore := onlineIPs
+	if !online {
+		ipsToStore = []string{}
+	} else if ipsToStore == nil {
+		ipsToStore = c.OnlineIPs
+	}
+
+	if inboundID > 0 && deltaBytes > 0 {
+		_, _ = s.exec(ctx, `
+			UPDATE client_inbounds
+			SET upload_bytes = upload_bytes + ?,
+				download_bytes = download_bytes + ?
+			WHERE client_id = ? AND inbound_id = ?
+		`, deltaTxBytes, deltaRxBytes, clientID, inboundID)
+	}
+
+	_, err = s.exec(ctx, `
+		UPDATE clients
+		SET traffic_used_bytes = traffic_used_bytes + ?,
+			upload_bytes = upload_bytes + ?,
+			download_bytes = download_bytes + ?,
+			online = ?,
+			last_online_at = ?,
+			online_ips_json = ?,
+			last_handshake = ?,
+			first_connected_at = ?,
+			expiry_time = ?,
+			enabled = ?
+		WHERE id = ?
+	`, deltaBytes, deltaTxBytes, deltaRxBytes, boolToInt(online), lastOnlineVal, marshalStringList(ipsToStore), handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+	if err != nil {
+		return 0, false, "", clientName, err
+	}
+
+	if deltaBytes > 0 {
+		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
+	}
+	return deltaBytes, autoDisabled, disableReason, clientName, nil
+}
+
 func (s *Store) ApplyClientInboundTelemetryDetailed(
 	ctx context.Context,
 	clientID int64,
@@ -490,7 +599,7 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 
 	var prevRx, prevTx int64
 	hasJoinRow := true
-	err = s.db.QueryRowContext(ctx, `
+	err = s.queryRow(ctx, `
 		SELECT last_rx_bytes, last_tx_bytes FROM client_inbounds WHERE client_id = ? AND inbound_id = ?
 	`, clientID, inboundID).Scan(&prevRx, &prevTx)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -511,6 +620,12 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 		deltaTx = txBytes - prevTx
 	} else {
 		deltaTx = txBytes
+	}
+	if deltaRx < 0 {
+		deltaRx = 0
+	}
+	if deltaTx < 0 {
+		deltaTx = 0
 	}
 	deltaBytes = deltaRx + deltaTx
 	newUsed := c.TrafficUsedBytes + deltaBytes
@@ -539,7 +654,7 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 		disableReason = "expired"
 	}
 
-	var firstConnVal, expiryVal, handshakeVal any
+	var firstConnVal, expiryVal, handshakeVal, lastOnlineVal any
 	if firstConn != nil {
 		firstConnVal = firstConn.UTC().Format(time.RFC3339)
 	}
@@ -551,33 +666,43 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 	} else if c.LastHandshake != nil {
 		handshakeVal = c.LastHandshake.UTC().Format(time.RFC3339)
 	}
-
-	if hasJoinRow {
-		_, _ = s.db.ExecContext(ctx, `
-			UPDATE client_inbounds
-			SET last_rx_bytes = ?, last_tx_bytes = ?
-			WHERE client_id = ? AND inbound_id = ?
-		`, rxBytes, txBytes, clientID, inboundID)
+	if online || deltaBytes > 0 {
+		lastOnlineVal = now.Format(time.RFC3339)
+	} else if c.LastOnlineAt != nil {
+		lastOnlineVal = c.LastOnlineAt.UTC().Format(time.RFC3339)
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	if hasJoinRow {
+		_, _ = s.exec(ctx, `
+			UPDATE client_inbounds
+			SET last_rx_bytes = ?, last_tx_bytes = ?,
+				upload_bytes = upload_bytes + ?,
+				download_bytes = download_bytes + ?
+			WHERE client_id = ? AND inbound_id = ?
+		`, rxBytes, txBytes, deltaTx, deltaRx, clientID, inboundID)
+	}
+
+	_, err = s.exec(ctx, `
 		UPDATE clients
-		SET traffic_used_bytes = ?,
+		SET traffic_used_bytes = traffic_used_bytes + ?,
+			upload_bytes = upload_bytes + ?,
+			download_bytes = download_bytes + ?,
 			last_rx_bytes = CASE WHEN inbound_id = ? THEN ? ELSE last_rx_bytes END,
 			last_tx_bytes = CASE WHEN inbound_id = ? THEN ? ELSE last_tx_bytes END,
 			online = ?,
+			last_online_at = ?,
 			last_handshake = ?,
 			first_connected_at = ?,
 			expiry_time = ?,
 			enabled = ?
 		WHERE id = ?
-	`, newUsed, inboundID, rxBytes, inboundID, txBytes, boolToInt(online), handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+	`, deltaBytes, deltaTx, deltaRx, inboundID, rxBytes, inboundID, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
 	if err != nil {
 		return 0, false, "", clientName, err
 	}
 
 	if deltaBytes > 0 {
-		_, _ = s.db.ExecContext(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
+		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
 	}
 	return deltaBytes, autoDisabled, disableReason, clientName, nil
 }

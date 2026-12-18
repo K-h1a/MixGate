@@ -13,7 +13,9 @@ import {
   ExternalLink,
   FolderPlus,
   HardDrive,
+  Info,
   Layers,
+  LayoutGrid,
   Link2,
   Pencil,
   Plus,
@@ -24,6 +26,7 @@ import {
   Smartphone,
   Square,
   StickyNote,
+  Table2,
   Tag,
   Trash2,
   X,
@@ -35,7 +38,9 @@ import { bytesToGB, cn, formatBytes, gbToBytes } from '../lib/utils';
 import type { Admin, ClientExportResponse, ClientGroup, ClientItem, Inbound } from '../types';
 import { Badge, Button, Card, Input, Modal, UnitInput } from '../components/ui/Primitives';
 import { Select } from '../components/ui/Select';
-import { Switch } from '../components/ui/Controls';
+import { Checkbox, Switch } from '../components/ui/Controls';
+import { DateDurationPicker } from '../components/ui/DateDurationPicker';
+import { ClientInfoDrawer } from '../components/ClientInfoDrawer';
 
 interface ClientsPageProps {
   currentAdmin: Admin;
@@ -149,9 +154,13 @@ function InboundMultiPicker({
 }
 
 export function ClientsPage({ currentAdmin }: ClientsPageProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isFa = lang === 'fa';
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
+
+  const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
+  const [infoClientId, setInfoClientId] = useState<number | null>(null);
 
   const [search, setSearch] = useState('');
   const [nodeFilter, setNodeFilter] = useState('');
@@ -485,19 +494,49 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   };
 
   const activeConfig = exportData?.configs?.[exportIndex];
+  const infoClient = useMemo(
+    () => (infoClientId !== null ? clients.find((c) => c.id === infoClientId) ?? null : null),
+    [clients, infoClientId],
+  );
   const subBaseUrl =
     settingsQuery.data?.settings.effective_sub_url ||
     (typeof window !== 'undefined' ? `${window.location.protocol}//${window.location.hostname}:2096` : '');
   const buildClientSubUrl = (token: string) => `${subBaseUrl}/sub/${token}`;
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.clients.title}</h1>
-          <p className="mt-0.5 text-xs text-inkMuted">{t.clients.subtitle}</p>
+          <Badge tone="neutral" className="font-mono">
+            {clients.length}
+          </Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-md border border-hairline bg-subtle p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              title={isFa ? 'نمای جدول' : 'Table View'}
+              className={cn(
+                'rounded px-2 py-1 text-xs transition-colors',
+                viewMode === 'table' ? 'bg-surface text-ink shadow-sm' : 'text-inkMuted hover:text-ink',
+              )}
+            >
+              <Table2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('cards')}
+              title={isFa ? 'نمای کارت' : 'Card View'}
+              className={cn(
+                'rounded px-2 py-1 text-xs transition-colors',
+                viewMode === 'cards' ? 'bg-surface text-ink shadow-sm' : 'text-inkMuted hover:text-ink',
+              )}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+            </button>
+          </div>
           {(canCreate || canEdit) && (
             <Button
               size="sm"
@@ -728,6 +767,233 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
         </Card>
       )}
 
+      {viewMode === 'table' ? (
+        <Card className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-start text-xs">
+              <thead>
+                <tr className="border-b border-hairline bg-subtle/60 text-[11px] font-medium uppercase tracking-wider text-inkMuted">
+                  {(canEdit || canDelete) && (
+                    <th className="w-9 px-3 py-2.5">
+                      <Checkbox checked={allVisibleSelected} onChange={() => toggleSelectAllVisible()} />
+                    </th>
+                  )}
+                  <th className="px-3 py-2.5 text-start">{t.clients.emailOrName}</th>
+                  <th className="px-3 py-2.5 text-start">{isFa ? 'وضعیت' : 'Status'}</th>
+                  <th className="px-3 py-2.5 text-start">{t.info.activeInbounds}</th>
+                  <th className="min-w-[170px] px-3 py-2.5 text-start">{t.clients.traffic}</th>
+                  <th className="px-3 py-2.5 text-start">{t.clients.expiry}</th>
+                  <th className="px-3 py-2.5 text-end">{t.actions}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-hairline">
+                {clients.map((cl) => {
+                  const trafficPct =
+                    cl.traffic_limit_bytes > 0
+                      ? Math.min(100, Math.round((cl.traffic_used_bytes / cl.traffic_limit_bytes) * 100))
+                      : 0;
+                  const isWaitingHold = cl.on_hold && !cl.first_connected_at;
+                  const isSelected = selectedIds.includes(cl.id);
+                  const attached = cl.attached_inbounds ?? [];
+                  const expired = cl.expiry_time ? new Date(cl.expiry_time).getTime() < Date.now() : false;
+                  const depleted = cl.traffic_limit_bytes > 0 && cl.traffic_used_bytes >= cl.traffic_limit_bytes;
+
+                  return (
+                    <tr
+                      key={cl.id}
+                      className={cn(
+                        'transition-colors hover:bg-subtle/40',
+                        isSelected && 'bg-emerald-500/5',
+                      )}
+                    >
+                      {(canEdit || canDelete) && (
+                        <td className="px-3 py-2.5">
+                          <Checkbox checked={isSelected} onChange={() => toggleSelectClient(cl.id)} />
+                        </td>
+                      )}
+                      <td className="px-3 py-2.5">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${cl.online ? 'bg-emerald-500' : 'bg-zinc-500/50'}`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setInfoClientId(cl.id)}
+                            className="truncate text-start font-semibold text-ink hover:text-emerald-600 dark:hover:text-emerald-400"
+                          >
+                            {cl.email_or_name}
+                          </button>
+                          {cl.group_name && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-inkSecondary">
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ backgroundColor: cl.group_color || '#10b981' }}
+                              />
+                              {cl.group_name}
+                            </span>
+                          )}
+                        </div>
+                        {cl.note && (
+                          <div className="mt-0.5 max-w-[240px] truncate text-[10px] text-inkMuted">
+                            {cl.note}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {!cl.enabled ? (
+                            <Badge tone="rose">{t.disabled}</Badge>
+                          ) : depleted ? (
+                            <Badge tone="rose">{isFa ? 'اتمام حجم' : 'Depleted'}</Badge>
+                          ) : expired ? (
+                            <Badge tone="rose">{isFa ? 'منقضی' : 'Expired'}</Badge>
+                          ) : isWaitingHold ? (
+                            <Badge tone="amber">{t.clients.onHold}</Badge>
+                          ) : cl.online ? (
+                            <Badge tone="emerald">{t.online}</Badge>
+                          ) : (
+                            <Badge tone="emerald">{t.active}</Badge>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {attached.slice(0, 2).map((ai) => (
+                            <Badge key={ai.inbound_id} tone="neutral" className="font-mono text-[10px]">
+                              {ai.inbound_tag}
+                            </Badge>
+                          ))}
+                          {attached.length > 2 && (
+                            <Badge tone="neutral" className="font-mono text-[10px]">
+                              +{attached.length - 2}
+                            </Badge>
+                          )}
+                          {attached.length === 0 && (
+                            <span className="text-inkMuted">{cl.inbound_tag || '-'}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="space-y-1">
+                          <div dir="ltr" className="font-mono text-[11px] text-ink">
+                            {formatBytes(cl.traffic_used_bytes)}{' '}
+                            <span className="text-inkMuted">
+                              / {cl.traffic_limit_bytes === 0 ? t.unlimited : formatBytes(cl.traffic_limit_bytes)}
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-hairline">
+                            <div
+                              className={`h-full rounded-full ${trafficPct >= 90 ? 'bg-rose-500' : 'bg-emerald-500'}`}
+                              style={{ width: `${cl.traffic_limit_bytes === 0 ? 8 : trafficPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <span dir="ltr" className="font-mono text-[11px] text-inkSecondary">
+                          {isWaitingHold
+                            ? `${Math.round(cl.on_hold_duration_sec / 86400)}d (${t.clients.onHold})`
+                            : cl.expiry_time
+                              ? cl.expiry_time.slice(0, 10)
+                              : t.unlimited}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <div className="flex items-center justify-end gap-0.5">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 w-7 p-0 text-sky-500 hover:bg-sky-500/10"
+                            title={isFa ? 'جزئیات کاربر' : 'Client Info'}
+                            onClick={() => setInfoClientId(cl.id)}
+                          >
+                            <Info className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 w-7 p-0"
+                            title={t.clients.exportConfig}
+                            onClick={() => openExport(cl)}
+                          >
+                            <QrCode className="h-3.5 w-3.5 text-emerald-500" />
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 w-7 p-0"
+                            title={t.clients.copySubLink}
+                            onClick={() => handleCopy(`row-sub-${cl.id}`, buildClientSubUrl(cl.sub_token))}
+                          >
+                            {copiedKey === `row-sub-${cl.id}` ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-500" />
+                            ) : (
+                              <Link2 className="h-3.5 w-3.5" />
+                            )}
+                          </Button>
+                          {canEdit && (
+                            <>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 w-7 p-0"
+                                title={t.clients.toggleEnable}
+                                onClick={() => toggleMutation.mutate(cl.id)}
+                              >
+                                <Power className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 w-7 p-0"
+                                title={t.clients.resetTraffic}
+                                onClick={() => resetMutation.mutate(cl.id)}
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 w-7 p-0"
+                                title={t.edit}
+                                onClick={() => openEdit(cl)}
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </Button>
+                            </>
+                          )}
+                          {canDelete && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 w-7 p-0 text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
+                              title={t.delete}
+                              onClick={() => {
+                                if (window.confirm(`${t.confirmDelete} (${cl.email_or_name})`)) {
+                                  deleteMutation.mutate(cl.id);
+                                }
+                              }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {clients.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-10 text-center text-xs text-inkMuted">
+                      {t.clients.noClients}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      ) : (
       <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
         {clients.map((cl) => {
           const trafficPct =
@@ -750,24 +1016,22 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex min-w-0 items-start gap-2">
                     {(canEdit || canDelete) && (
-                      <button
-                        type="button"
-                        onClick={() => toggleSelectClient(cl.id)}
-                        className="mt-0.5 shrink-0 text-inkMuted hover:text-emerald-500"
-                      >
-                        {isSelected ? (
-                          <CheckSquare className="h-4 w-4 text-emerald-500" />
-                        ) : (
-                          <Square className="h-4 w-4" />
-                        )}
-                      </button>
+                      <div className="mt-0.5 shrink-0">
+                        <Checkbox checked={isSelected} onChange={() => toggleSelectClient(cl.id)} />
+                      </div>
                     )}
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <span
                           className={`h-2 w-2 shrink-0 rounded-full ${cl.online ? 'bg-emerald-500' : 'bg-zinc-500'}`}
                         />
-                        <span className="truncate text-sm font-semibold text-ink">{cl.email_or_name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setInfoClientId(cl.id)}
+                          className="truncate text-start text-sm font-semibold text-ink hover:text-emerald-600 dark:hover:text-emerald-400"
+                        >
+                          {cl.email_or_name}
+                        </button>
                       </div>
                       <div className="mt-0.5 text-xs text-inkMuted">
                         {attached.length > 1
@@ -776,9 +1040,20 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                       </div>
                     </div>
                   </div>
-                  <Badge tone={cl.enabled ? 'emerald' : 'rose'}>
-                    {cl.enabled ? t.active : t.disabled}
-                  </Badge>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 w-7 p-0 text-sky-500 hover:bg-sky-500/10"
+                      title={isFa ? 'جزئیات کاربر' : 'Client Info'}
+                      onClick={() => setInfoClientId(cl.id)}
+                    >
+                      <Info className="h-3.5 w-3.5" />
+                    </Button>
+                    <Badge tone={cl.enabled ? 'emerald' : 'rose'}>
+                      {cl.enabled ? t.active : t.disabled}
+                    </Badge>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
@@ -955,6 +1230,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
           </Card>
         )}
       </div>
+      )}
 
       <Modal
         open={modalOpen}
@@ -1072,7 +1348,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               <label className="mb-1 block text-xs font-medium text-inkSecondary">
                 {t.clients.expiryDate}
               </label>
-              <Input type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} />
+              <DateDurationPicker value={expiryDate} onChange={setExpiryDate} />
             </div>
           )}
 
@@ -1542,6 +1818,25 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
           </div>
         )}
       </Modal>
+
+      <ClientInfoDrawer
+        client={infoClient}
+        onClose={() => setInfoClientId(null)}
+        onEdit={(cl) => {
+          setInfoClientId(null);
+          openEdit(cl);
+        }}
+        onToggle={(cl) => toggleMutation.mutate(cl.id)}
+        onResetTraffic={(cl) => resetMutation.mutate(cl.id)}
+        onAddDays={(cl, days) =>
+          bulkMutation.mutate({
+            action: 'adjust_expiry',
+            client_ids: [cl.id],
+            days,
+          })
+        }
+        canEdit={canEdit}
+      />
     </div>
   );
 }
