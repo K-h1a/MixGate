@@ -98,6 +98,13 @@ func run() error {
 
 	apiServer := api.NewServer(cfg, store, authMgr, limiter, webFS)
 	apiServer.SetControlPlane(ca, hub)
+	restartCh := make(chan struct{}, 1)
+	apiServer.SetRestartFunc(func() {
+		select {
+		case restartCh <- struct{}{}:
+		default:
+		}
+	})
 	hooks := apiServer.EnableWebhooks(2)
 	defer hooks.Stop()
 
@@ -172,6 +179,8 @@ func run() error {
 	select {
 	case sig := <-sigCh:
 		log.Printf("Received signal %s, shutting down...", sig)
+	case <-restartCh:
+		log.Printf("Panel restart requested via dashboard, exiting cleanly for supervisor restart...")
 	case serveErr := <-errCh:
 		return serveErr
 	}

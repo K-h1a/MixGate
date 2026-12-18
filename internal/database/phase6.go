@@ -329,7 +329,15 @@ func (s *Store) ListNotificationLogs(ctx context.Context, channel string, limit 
 
 func (s *Store) GetClientBySubToken(ctx context.Context, token string) (*models.Client, error) {
 	row := s.db.QueryRowContext(ctx, clientSelectQuery+" WHERE c.sub_token = ? AND c.deleted_at IS NULL", token)
-	return s.scanClient(row)
+	c, err := s.scanClient(row)
+	if err != nil {
+		return nil, err
+	}
+	slice := []models.Client{*c}
+	if hErr := s.hydrateClientsInbounds(ctx, slice); hErr == nil {
+		*c = slice[0]
+	}
+	return c, nil
 }
 
 func (s *Store) GetClientByName(ctx context.Context, name string, adminID int64) (*models.Client, error) {
@@ -340,7 +348,15 @@ func (s *Store) GetClientByName(ctx context.Context, name string, adminID int64)
 		args = append(args, adminID)
 	}
 	query += " ORDER BY c.id ASC LIMIT 1"
-	return s.scanClient(s.db.QueryRowContext(ctx, query, args...))
+	c, err := s.scanClient(s.db.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		return nil, err
+	}
+	slice := []models.Client{*c}
+	if hErr := s.hydrateClientsInbounds(ctx, slice); hErr == nil {
+		*c = slice[0]
+	}
+	return c, nil
 }
 
 type ReportStats struct {

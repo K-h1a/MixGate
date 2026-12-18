@@ -93,6 +93,10 @@ option_update_sync() {
   install -m 0755 "${tmp_dir}/${asset}" "${BIN_PATH}.new"
   mv -f "${BIN_PATH}.new" "${BIN_PATH}"
 
+  if curl -fsSL "${base_url}/mixel_menu.sh" -o "${tmp_dir}/mixel_menu.sh"; then
+    install -m 0755 "${tmp_dir}/mixel_menu.sh" "${CLI_PATH}"
+  fi
+
   if ! systemctl restart "${SERVICE_NAME}"; then
     log_err "Failed to restart ${SERVICE_NAME}; rolling back..."
     if [[ -f "${backup_bin}" ]]; then
@@ -103,6 +107,29 @@ option_update_sync() {
   fi
   rm -f "${backup_bin}"
   log_ok "mixel updated and synced: $("${BIN_PATH}" version)"
+}
+
+option_toggle_service() {
+  if systemctl is-active --quiet "${SERVICE_NAME}"; then
+    systemctl stop "${SERVICE_NAME}"
+    log_warn "mixel agent stopped."
+  else
+    systemctl start "${SERVICE_NAME}"
+    log_ok "mixel agent started."
+  fi
+  systemctl --no-pager -l status "${SERVICE_NAME}" || true
+}
+
+option_restart_service() {
+  log_info "Restarting ${SERVICE_NAME}..."
+  systemctl restart "${SERVICE_NAME}"
+  sleep 1
+  if systemctl is-active --quiet "${SERVICE_NAME}"; then
+    log_ok "mixel agent restarted and is active."
+  else
+    log_err "mixel agent failed to start after restart."
+  fi
+  systemctl --no-pager -l status "${SERVICE_NAME}" || true
 }
 
 option_view_tunnels() {
@@ -157,21 +184,25 @@ show_menu() {
   printf " Version : %s\n" "${ver_str}"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
   printf "  1) Update & Sync with Master Panel Version\n"
-  printf "  2) View Active Tunnels & Latency\n"
-  printf "  3) Troubleshoot / Diagnostics\n"
-  printf "  4) Uninstall Tunnel Agent\n"
+  printf "  2) Start / Stop Tunnel Agent\n"
+  printf "  3) Restart Tunnel Agent\n"
+  printf "  4) View Active Tunnels & Latency\n"
+  printf "  5) Troubleshoot / Diagnostics\n"
+  printf "  6) Uninstall Tunnel Agent\n"
   printf "  0) Exit\n"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
 }
 
 while true; do
   show_menu
-  read -r -p "Select an option [0-4]: " choice || exit 0
+  read -r -p "Select an option [0-6]: " choice || exit 0
   case "${choice}" in
     1) option_update_sync ;;
-    2) option_view_tunnels ;;
-    3) option_troubleshoot ;;
-    4) option_uninstall ;;
+    2) option_toggle_service ;;
+    3) option_restart_service ;;
+    4) option_view_tunnels ;;
+    5) option_troubleshoot ;;
+    6) option_uninstall ;;
     0) exit 0 ;;
     *) log_warn "Invalid choice." ;;
   esac

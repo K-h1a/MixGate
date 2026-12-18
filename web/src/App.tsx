@@ -17,6 +17,7 @@ import { ClientsPage } from './pages/ClientsPage';
 import { AdminsPage } from './pages/AdminsPage';
 import { OutboundsPage } from './pages/OutboundsPage';
 import { RoutingPage } from './pages/RoutingPage';
+import { MigrationPage } from './pages/MigrationPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { ApiDocsPage } from './pages/ApiDocsPage';
 
@@ -78,7 +79,7 @@ export function App() {
               path="/"
               element={
                 <PermissionGuard admin={currentAdmin} section="info">
-                  <InfoPage />
+                  <InfoPage currentAdmin={currentAdmin} />
                 </PermissionGuard>
               }
             />
@@ -135,6 +136,14 @@ export function App() {
               element={
                 <PermissionGuard admin={currentAdmin} section="nodes">
                   <NodesPage />
+                </PermissionGuard>
+              }
+            />
+            <Route
+              path="/migration"
+              element={
+                <PermissionGuard admin={currentAdmin} section="migration">
+                  <MigrationPage />
                 </PermissionGuard>
               }
             />

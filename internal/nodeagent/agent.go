@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"mixgate/internal/nodeagent/wg"
 	"mixgate/internal/nodeagent/xray"
 	"mixgate/internal/pki"
+	"mixgate/internal/selfupdate"
 	"mixgate/internal/tunnelengine"
 	"mixgate/internal/version"
 )
@@ -168,6 +170,11 @@ type Agent struct {
 	errMu          sync.Mutex
 	recentErrs     []string
 	activeInbounds int
+	updateMu       sync.Mutex
+	updating       bool
+	updateStatus   *agenthub.UpdateStatusPayload
+	releaseBaseURL string
+	exitFn         func(int)
 }
 
 func NewAgent(dataDir string) (*Agent, error) {
@@ -199,22 +206,24 @@ func NewAgent(dataDir string) (*Agent, error) {
 	}
 
 	return &Agent{
-		dataDir:   dataDir,
-		cfg:       &cfg,
-		tlsConfig: tlsCfg,
-		wgMgr:      wg.NewManager(nil),
-		xrayMgr:    xray.NewManager(dataDir, "xray", 10085),
-		mtMgr:      mtproto.NewManager(),
-		classicMgr: classicvpn.NewManager(dataDir, nil),
-		tunnelMgr:  tunnelengine.NewManager(dataDir),
-		telemetry:  telemetry.NewCollector(),
+		dataDir:        dataDir,
+		cfg:            &cfg,
+		tlsConfig:      tlsCfg,
+		wgMgr:          wg.NewManager(nil),
+		xrayMgr:        xray.NewManager(dataDir, xray.StealthBinaryPath(xray.DefaultStealthAlias), 10085),
+		mtMgr:          mtproto.NewManager(),
+		classicMgr:     classicvpn.NewManager(dataDir, nil),
+		tunnelMgr:      tunnelengine.NewManager(dataDir),
+		telemetry:      telemetry.NewCollector(),
+		releaseBaseURL: selfupdate.DefaultReleaseBaseURL,
+		exitFn:         os.Exit,
 	}, nil
 }
 
 func (a *Agent) Run(ctx context.Context) error {
 	go func() {
-		if _, err := xray.EnsureBinary(ctx, "xray"); err != nil {
-			log.Printf("node_mix startup xray check warning: %v", err)
+		if _, err := xray.EnsureBinary(ctx, ""); err != nil {
+			log.Printf("node_mix startup engine check warning: %v", err)
 		}
 	}()
 	a.loadAndApplyPersistedState()
@@ -277,7 +286,15 @@ func (a *Agent) ApplySyncState(state agenthub.SyncStatePayload) error {
 	if err := a.wgMgr.ReconcilePBR(state.Inbounds, state.RoutingRules); err != nil {
 		errs = append(errs, "kernel_wg_pbr: "+err.Error())
 	}
-	if err := a.xrayMgr.ReconcileState(state.Inbounds, state.Outbounds, state.RoutingRules); err != nil {
+	antiBan := state.AntiBan
+	if antiBan == nil {
+		antiBan = &agenthub.AntiBanPolicy{
+			BlockPrivate:    true,
+			BlockBitTorrent: true,
+			BlockAbusePorts: true,
+		}
+	}
+	if err := a.xrayMgr.ReconcileStateWithPolicy(state.Inbounds, state.Outbounds, state.RoutingRules, state.EngineAlias, antiBan); err != nil {
 		errs = append(errs, "xray: "+err.Error())
 	}
 	if err := a.mtMgr.Reconcile(state.Inbounds); err != nil {
@@ -468,7 +485,86 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 					Payload: respRaw,
 				})
 			}(testReq)
+		} else if env.Type == agenthub.TypeSelfUpdate {
+			var upReq agenthub.SelfUpdatePayload
+			if err := json.Unmarshal(env.Payload, &upReq); err != nil {
+				continue
+			}
+			go a.handleSelfUpdate(ctx, upReq, sendEnvelope)
+		} else if env.Type == agenthub.TypeRestartEngine {
+			var restartReq agenthub.RestartEnginePayload
+			_ = json.Unmarshal(env.Payload, &restartReq)
+			go func(seq int64, eng string) {
+				if eng == "" || eng == "all" || eng == "xray" {
+					a.xrayMgr.ForceRestart()
+				}
+				if eng == "" || eng == "all" || eng == "tunnels" {
+					a.tunnelMgr.StopAll()
+					_ = a.tunnelMgr.LoadPersistedState()
+				}
+				a.loadAndApplyPersistedState()
+				ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
+					Version: seq,
+					Success: true,
+					Message: "engine restarted",
+				})
+				_ = sendEnvelope(agenthub.Envelope{
+					Type:    agenthub.TypeSyncAck,
+					Seq:     seq,
+					Payload: ackRaw,
+				})
+			}(env.Seq, restartReq.Engine)
 		}
+	}
+}
+
+func (a *Agent) handleSelfUpdate(ctx context.Context, req agenthub.SelfUpdatePayload, sendEnvelope func(agenthub.Envelope) error) {
+	a.updateMu.Lock()
+	if a.updating {
+		a.updateMu.Unlock()
+		return
+	}
+	a.updating = true
+	a.updateMu.Unlock()
+	defer func() {
+		a.updateMu.Lock()
+		a.updating = false
+		a.updateMu.Unlock()
+	}()
+
+	reportStatus := func(status, msg string) {
+		payload := agenthub.UpdateStatusPayload{
+			Status:        status,
+			TargetVersion: req.TargetVersion,
+			Message:       msg,
+			UpdatedAtUnix: time.Now().UTC().Unix(),
+		}
+		a.updateMu.Lock()
+		a.updateStatus = &payload
+		a.updateMu.Unlock()
+		raw, _ := json.Marshal(payload)
+		_ = sendEnvelope(agenthub.Envelope{
+			Type:    agenthub.TypeUpdateStatus,
+			Payload: raw,
+		})
+	}
+
+	err := selfupdate.ApplyUpdate(ctx, selfupdate.UpdateOptions{
+		BinaryName:     "node_mix",
+		TargetVersion:  req.TargetVersion,
+		ExpectedSHA256: req.ExpectedSHA256,
+		MenuScriptPath: "/usr/local/bin/node_mix",
+		ReleaseBaseURL: a.releaseBaseURL,
+		OnStatus:       reportStatus,
+	})
+	if err != nil {
+		a.recordError("self-update: " + err.Error())
+		return
+	}
+	time.Sleep(250 * time.Millisecond)
+	a.Stop()
+	if a.exitFn != nil {
+		a.exitFn(0)
 	}
 }
 
@@ -491,8 +587,17 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	activeInbounds := a.activeInbounds
 	a.errMu.Unlock()
 
+	a.updateMu.Lock()
+	var upSt *agenthub.UpdateStatusPayload
+	if a.updateStatus != nil {
+		cp := *a.updateStatus
+		upSt = &cp
+	}
+	a.updateMu.Unlock()
+
 	hb := agenthub.HeartbeatPayload{
 		AgentVersion:      AgentVersion,
+		AgentArch:         runtime.GOARCH,
 		CPUUsage:          snap.CPUUsage,
 		RAMUsage:          snap.RAMUsage,
 		DiskUsage:         snap.DiskUsage,
@@ -510,6 +615,7 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 			ActiveInbounds: activeInbounds,
 			UptimeSec:      snap.UptimeSec,
 		},
+		UpdateStatus:   upSt,
 		PeerStats:      allStats,
 		FlappingEvents: flaps,
 		Errors:         a.drainErrors(),

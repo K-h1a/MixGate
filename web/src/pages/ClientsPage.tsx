@@ -1,14 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import QRCode from 'qrcode';
 import {
   AlertTriangle,
+  CalendarPlus,
   Check,
+  CheckSquare,
   Clock,
   Copy,
   Download,
   ExternalLink,
+  FolderPlus,
+  HardDrive,
+  Layers,
   Link2,
   Pencil,
   Plus,
@@ -17,19 +22,130 @@ import {
   RotateCcw,
   Search,
   Smartphone,
+  Square,
+  StickyNote,
+  Tag,
   Trash2,
+  X,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { bytesToGB, cn, formatBytes, gbToBytes } from '../lib/utils';
-import type { Admin, ClientExportResponse, ClientItem } from '../types';
+import type { Admin, ClientExportResponse, ClientGroup, ClientItem, Inbound } from '../types';
 import { Badge, Button, Card, Input, Modal, UnitInput } from '../components/ui/Primitives';
 import { Select } from '../components/ui/Select';
 import { Switch } from '../components/ui/Controls';
 
 interface ClientsPageProps {
   currentAdmin: Admin;
+}
+
+const GROUP_COLORS = ['#10b981', '#0ea5e9', '#f59e0b', '#ec4899', '#8b5cf6', '#ef4444', '#14b8a6', '#71717a'];
+
+type BulkModalKind = '' | 'attach_inbounds' | 'detach_inbounds' | 'adjust_expiry' | 'adjust_traffic' | 'set_group';
+
+function InboundMultiPicker({
+  inbounds,
+  selectedIds,
+  onChange,
+  selectAllLabel,
+  clearAllLabel,
+  selectedLabel,
+}: {
+  inbounds: Inbound[];
+  selectedIds: number[];
+  onChange: (next: number[]) => void;
+  selectAllLabel: string;
+  clearAllLabel: string;
+  selectedLabel: string;
+}) {
+  const grouped = useMemo(() => {
+    const map = new Map<string, Inbound[]>();
+    for (const inb of inbounds) {
+      const key = inb.node_name || `Node #${inb.node_id}`;
+      const list = map.get(key) ?? [];
+      list.push(inb);
+      map.set(key, list);
+    }
+    return Array.from(map.entries());
+  }, [inbounds]);
+
+  const toggle = (id: number) => {
+    if (selectedIds.includes(id)) {
+      onChange(selectedIds.filter((x) => x !== id));
+    } else {
+      onChange([...selectedIds, id]);
+    }
+  };
+
+  return (
+    <div className="space-y-2 rounded-lg border border-hairline bg-subtle p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
+        <span className="text-[11px] font-medium text-inkMuted">
+          {selectedIds.length} / {inbounds.length} {selectedLabel}
+        </span>
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => onChange(inbounds.map((i) => i.id))}
+          >
+            {selectAllLabel}
+          </Button>
+          <Button type="button" size="sm" variant="ghost" onClick={() => onChange([])}>
+            {clearAllLabel}
+          </Button>
+        </div>
+      </div>
+      <div className="max-h-52 space-y-2.5 overflow-y-auto pe-1">
+        {grouped.map(([nodeName, list]) => (
+          <div key={nodeName} className="space-y-1">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-inkMuted">
+              {nodeName}
+            </div>
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              {list.map((inb) => {
+                const checked = selectedIds.includes(inb.id);
+                return (
+                  <button
+                    key={inb.id}
+                    type="button"
+                    onClick={() => toggle(inb.id)}
+                    className={cn(
+                      'flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-start text-xs transition-colors',
+                      checked
+                        ? 'border-emerald-500/45 bg-emerald-500/10 text-ink'
+                        : 'border-hairline bg-surface text-inkSecondary hover:border-hairlineHover',
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      {checked ? (
+                        <CheckSquare className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                      ) : (
+                        <Square className="h-3.5 w-3.5 shrink-0 text-inkMuted" />
+                      )}
+                      <span className="truncate font-medium">{inb.tag}</span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      <Badge tone={checked ? 'emerald' : 'neutral'}>{inb.protocol.toUpperCase()}</Badge>
+                      <span dir="ltr" className="font-mono text-[10px] text-inkMuted">
+                        :{inb.listen_port}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+        {inbounds.length === 0 && (
+          <div className="py-3 text-center text-xs text-inkMuted">--</div>
+        )}
+      </div>
+    </div>
+  );
 }
 
 export function ClientsPage({ currentAdmin }: ClientsPageProps) {
@@ -41,12 +157,31 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const [nodeFilter, setNodeFilter] = useState('');
   const [inboundFilter, setInboundFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [groupFilter, setGroupFilter] = useState<string>('');
+
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [bulkModal, setBulkModal] = useState<BulkModalKind>('');
+  const [bulkInboundIds, setBulkInboundIds] = useState<number[]>([]);
+  const [bulkDays, setBulkDays] = useState('30');
+  const [bulkTrafficGB, setBulkTrafficGB] = useState('10');
+  const [bulkTargetGroup, setBulkTargetGroup] = useState('');
+  const [bulkFeedback, setBulkFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<ClientGroup | null>(null);
+  const [grpName, setGrpName] = useState('');
+  const [grpColor, setGrpColor] = useState(GROUP_COLORS[0]);
+  const [grpDesc, setGrpDesc] = useState('');
+  const [grpDefaultInbounds, setGrpDefaultInbounds] = useState<number[]>([]);
+  const [grpError, setGrpError] = useState('');
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ClientItem | null>(null);
   const [formError, setFormError] = useState('');
 
-  const [inboundId, setInboundId] = useState('');
+  const [selectedInboundIds, setSelectedInboundIds] = useState<number[]>([]);
+  const [groupId, setGroupId] = useState('');
+  const [note, setNote] = useState('');
   const [emailOrName, setEmailOrName] = useState('');
   const [trafficLimitGB, setTrafficLimitGB] = useState('0');
   const [expiryDate, setExpiryDate] = useState('');
@@ -63,15 +198,17 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
 
   const nodesQuery = useQuery({ queryKey: ['nodes'], queryFn: api.listNodes });
   const inboundsQuery = useQuery({ queryKey: ['inbounds'], queryFn: () => api.listInbounds() });
+  const groupsQuery = useQuery({ queryKey: ['client-groups'], queryFn: api.listClientGroups });
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
   const clientsQuery = useQuery({
-    queryKey: ['clients', nodeFilter, inboundFilter, statusFilter, search],
+    queryKey: ['clients', nodeFilter, inboundFilter, groupFilter, statusFilter, search],
     queryFn: () =>
       api.listClients({
         node_id: nodeFilter ? Number(nodeFilter) : undefined,
         inbound_id: inboundFilter ? Number(inboundFilter) : undefined,
+        group_id: groupFilter ? Number(groupFilter) : undefined,
         status: statusFilter || undefined,
-        search: search.trim() || undefined,
+        q: search.trim() || undefined,
       }),
     refetchInterval: 15000,
   });
@@ -85,7 +222,9 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     if (prefillInbound && canCreate) {
       setEditing(null);
       setFormError('');
-      setInboundId(prefillInbound);
+      setSelectedInboundIds([Number(prefillInbound)]);
+      setGroupId('');
+      setNote('');
       setEmailOrName('');
       setTrafficLimitGB('0');
       setExpiryDate('');
@@ -118,6 +257,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['clients'] });
       queryClient.invalidateQueries({ queryKey: ['inbounds'] });
+      queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       setModalOpen(false);
     },
     onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to create client'),
@@ -128,6 +268,8 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       api.updateClient(id, payload),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['clients'] });
+      queryClient.invalidateQueries({ queryKey: ['inbounds'] });
+      queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       setModalOpen(false);
     },
     onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to update client'),
@@ -147,15 +289,87 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     mutationFn: api.deleteClient,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['clients'] });
+      queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     },
   });
 
+  const bulkMutation = useMutation({
+    mutationFn: api.bulkClientAction,
+    onSuccess: (res) => {
+      setBulkModal('');
+      setSelectedIds([]);
+      setBulkFeedback({
+        type: 'ok',
+        text: `${t.clients.bulkSuccess}: ${res.affected} (${res.skipped} skipped)`,
+      });
+      queryClient.invalidateQueries({ queryKey: ['clients'] });
+      queryClient.invalidateQueries({ queryKey: ['inbounds'] });
+      queryClient.invalidateQueries({ queryKey: ['client-groups'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
+    },
+    onError: (err) =>
+      setBulkFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Bulk action failed',
+      }),
+  });
+
+  const saveGroupMutation = useMutation({
+    mutationFn: async () => {
+      const payload = {
+        name: grpName.trim(),
+        color: grpColor,
+        description: grpDesc.trim(),
+        default_inbound_ids: grpDefaultInbounds,
+      };
+      if (editingGroup) {
+        return api.updateClientGroup(editingGroup.id, payload);
+      }
+      return api.createClientGroup(payload);
+    },
+    onSuccess: () => {
+      setEditingGroup(null);
+      setGrpName('');
+      setGrpDesc('');
+      setGrpColor(GROUP_COLORS[0]);
+      setGrpDefaultInbounds([]);
+      setGrpError('');
+      queryClient.invalidateQueries({ queryKey: ['client-groups'] });
+      queryClient.invalidateQueries({ queryKey: ['clients'] });
+    },
+    onError: (err) => setGrpError(err instanceof ApiError ? err.message : 'Failed to save group'),
+  });
+
+  const deleteGroupMutation = useMutation({
+    mutationFn: api.deleteClientGroup,
+    onSuccess: () => {
+      if (groupFilter && !groups.some((g) => String(g.id) === groupFilter)) {
+        setGroupFilter('');
+      }
+      queryClient.invalidateQueries({ queryKey: ['client-groups'] });
+      queryClient.invalidateQueries({ queryKey: ['clients'] });
+    },
+  });
+
+  const nodes = nodesQuery.data?.nodes ?? [];
+  const inbounds = inboundsQuery.data?.inbounds ?? [];
+  const groups = groupsQuery.data?.groups ?? [];
+  const clients = clientsQuery.data?.clients ?? [];
+
   const openCreate = () => {
     setEditing(null);
     setFormError('');
-    const firstInb = inboundsQuery.data?.inbounds?.[0];
-    setInboundId(firstInb ? String(firstInb.id) : '');
+    const firstInb = inbounds[0];
+    setSelectedInboundIds(firstInb ? [firstInb.id] : []);
+    setGroupId(groupFilter || '');
+    if (groupFilter) {
+      const g = groups.find((x) => String(x.id) === groupFilter);
+      if (g && g.default_inbound_ids.length > 0) {
+        setSelectedInboundIds(g.default_inbound_ids);
+      }
+    }
+    setNote('');
     setEmailOrName('');
     setTrafficLimitGB('0');
     setExpiryDate('');
@@ -169,7 +383,11 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const openEdit = (cl: ClientItem) => {
     setEditing(cl);
     setFormError('');
-    setInboundId(String(cl.inbound_id));
+    const attachedIds =
+      cl.inbound_ids && cl.inbound_ids.length > 0 ? cl.inbound_ids : [cl.inbound_id];
+    setSelectedInboundIds(attachedIds);
+    setGroupId(cl.group_id ? String(cl.group_id) : '');
+    setNote(cl.note || '');
     setEmailOrName(cl.email_or_name);
     setTrafficLimitGB(String(bytesToGB(cl.traffic_limit_bytes)));
     setExpiryDate(cl.expiry_time ? cl.expiry_time.slice(0, 10) : '');
@@ -211,15 +429,23 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
+    if (selectedInboundIds.length === 0) {
+      setFormError('Select at least one inbound');
+      return;
+    }
     const trafficBytes = gbToBytes(Number(trafficLimitGB) || 0);
     const holdSec = onHold ? Math.max(1, Number(onHoldDays) || 30) * 86400 : 0;
-    const expiryIso = !onHold && expiryDate ? `${expiryDate}T23:59:59Z` : undefined;
+    const expiryIso = !onHold && expiryDate ? `${expiryDate}T23:59:59Z` : '';
     const devLimit = Math.min(10, Math.max(1, Number(maxDevices) || 1));
+    const parsedGroupId = groupId ? Number(groupId) : 0;
 
     if (editing) {
       updateMutation.mutate({
         id: editing.id,
         payload: {
+          inbound_ids: selectedInboundIds,
+          group_id: parsedGroupId,
+          note: note.trim(),
           email_or_name: emailOrName.trim(),
           traffic_limit_bytes: trafficBytes,
           expiry_time: expiryIso,
@@ -231,10 +457,12 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       });
     } else {
       createMutation.mutate({
-        inbound_id: Number(inboundId),
+        inbound_ids: selectedInboundIds,
+        group_id: parsedGroupId > 0 ? parsedGroupId : null,
+        note: note.trim(),
         email_or_name: emailOrName.trim(),
         traffic_limit_bytes: trafficBytes,
-        expiry_time: expiryIso,
+        expiry_time: expiryIso || undefined,
         on_hold: onHold,
         on_hold_duration_sec: holdSec,
         max_devices: devLimit,
@@ -243,9 +471,19 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     }
   };
 
-  const nodes = nodesQuery.data?.nodes ?? [];
-  const inbounds = inboundsQuery.data?.inbounds ?? [];
-  const clients = clientsQuery.data?.clients ?? [];
+  const toggleSelectClient = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const allVisibleSelected = clients.length > 0 && clients.every((c) => selectedIds.includes(c.id));
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(clients.map((c) => c.id));
+    }
+  };
+
   const activeConfig = exportData?.configs?.[exportIndex];
   const subBaseUrl =
     settingsQuery.data?.settings.effective_sub_url ||
@@ -259,17 +497,72 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.clients.title}</h1>
           <p className="mt-0.5 text-xs text-inkMuted">{t.clients.subtitle}</p>
         </div>
-        {canCreate && (
-          <Button size="sm" onClick={openCreate}>
-            <Plus className="h-3.5 w-3.5" />
-            {t.clients.addClient}
-          </Button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {(canCreate || canEdit) && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setEditingGroup(null);
+                setGrpName('');
+                setGrpDesc('');
+                setGrpColor(GROUP_COLORS[0]);
+                setGrpDefaultInbounds([]);
+                setGrpError('');
+                setGroupModalOpen(true);
+              }}
+            >
+              <FolderPlus className="h-3.5 w-3.5 text-emerald-500" />
+              {t.clients.manageGroups}
+            </Button>
+          )}
+          {canCreate && (
+            <Button size="sm" onClick={openCreate}>
+              <Plus className="h-3.5 w-3.5" />
+              {t.clients.addClient}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setGroupFilter('')}
+          className={cn(
+            'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+            groupFilter === ''
+              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              : 'border-hairline bg-surface text-inkSecondary hover:border-hairlineHover hover:text-ink',
+          )}
+        >
+          <Tag className="h-3 w-3" />
+          <span>{t.clients.allGroups}</span>
+        </button>
+        {groups.map((g) => (
+          <button
+            key={g.id}
+            type="button"
+            onClick={() => setGroupFilter(String(g.id))}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+              groupFilter === String(g.id)
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                : 'border-hairline bg-surface text-inkSecondary hover:border-hairlineHover hover:text-ink',
+            )}
+          >
+            <span className="h-2 w-2 rounded-full" style={{ backgroundColor: g.color || '#10b981' }} />
+            <span>{g.name}</span>
+            <span className="rounded-full bg-subtle px-1.5 py-0.2 font-mono text-[10px] text-inkMuted">
+              {g.client_count}
+            </span>
+          </button>
+        ))}
       </div>
 
       <Card className="p-3.5">
-        <div className="grid gap-2.5 md:grid-cols-4">
-          <div className="relative">
+        <div className="grid gap-2.5 md:grid-cols-12">
+          <div className="relative md:col-span-5">
             <Search className="pointer-events-none absolute start-2.5 top-2 h-4 w-4 text-inkMuted" />
             <Input
               value={search}
@@ -278,35 +571,162 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               className="ps-8"
             />
           </div>
-          <Select
-            value={nodeFilter}
-            onChange={setNodeFilter}
-            options={[
-              { value: '', label: t.inbounds.allNodes },
-              ...nodes.map((n) => ({ value: String(n.id), label: n.name })),
-            ]}
-          />
-          <Select
-            value={inboundFilter}
-            onChange={setInboundFilter}
-            options={[
-              { value: '', label: t.clients.allInbounds },
-              ...inbounds.map((i) => ({ value: String(i.id), label: `${i.tag} (${i.protocol.toUpperCase()})` })),
-            ]}
-          />
-          <Select
-            value={statusFilter}
-            onChange={setStatusFilter}
-            options={[
-              { value: '', label: t.clients.allStatuses },
-              { value: 'active', label: t.active },
-              { value: 'disabled', label: t.disabled },
-              { value: 'online', label: t.online },
-              { value: 'on_hold', label: t.clients.onHold },
-            ]}
-          />
+          <div className="md:col-span-2">
+            <Select
+              value={nodeFilter}
+              onChange={setNodeFilter}
+              options={[
+                { value: '', label: t.inbounds.allNodes },
+                ...nodes.map((n) => ({ value: String(n.id), label: n.name })),
+              ]}
+            />
+          </div>
+          <div className="md:col-span-2">
+            <Select
+              value={inboundFilter}
+              onChange={setInboundFilter}
+              options={[
+                { value: '', label: t.clients.allInbounds },
+                ...inbounds.map((i) => ({ value: String(i.id), label: `${i.tag} (${i.protocol.toUpperCase()})` })),
+              ]}
+            />
+          </div>
+          <div className="md:col-span-2">
+            <Select
+              value={statusFilter}
+              onChange={setStatusFilter}
+              options={[
+                { value: '', label: t.clients.allStatuses },
+                { value: 'active', label: t.active },
+                { value: 'disabled', label: t.disabled },
+                { value: 'online', label: t.online },
+                { value: 'on_hold', label: t.clients.onHold },
+              ]}
+            />
+          </div>
+          <div className="flex items-center justify-end md:col-span-1">
+            {(canEdit || canDelete) && clients.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant={allVisibleSelected ? 'primary' : 'secondary'}
+                onClick={toggleSelectAllVisible}
+                title={t.clients.selectAll}
+                className="w-full"
+              >
+                {allVisibleSelected ? <CheckSquare className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
+                {t.all}
+              </Button>
+            )}
+          </div>
         </div>
       </Card>
+
+      {bulkFeedback && (
+        <div
+          className={
+            bulkFeedback.type === 'ok'
+              ? 'flex items-center justify-between rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-700 dark:text-emerald-400'
+              : 'flex items-center justify-between rounded-md border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-600 dark:text-rose-400'
+          }
+        >
+          <span>{bulkFeedback.text}</span>
+          <button type="button" onClick={() => setBulkFeedback(null)} className="p-0.5 hover:opacity-75">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {selectedIds.length > 0 && (canEdit || canDelete) && (
+        <Card className="sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2 border-emerald-500/40 bg-panel/95 p-3 shadow-lg backdrop-blur-sm">
+          <div className="flex items-center gap-2">
+            <Badge tone="emerald">
+              {selectedIds.length} {t.clients.selectedCount}
+            </Badge>
+            <Button size="sm" variant="ghost" onClick={() => setSelectedIds([])}>
+              {t.clients.clearAll}
+            </Button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {canEdit && (
+              <>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setBulkInboundIds([]);
+                    setBulkModal('attach_inbounds');
+                  }}
+                >
+                  <Layers className="h-3.5 w-3.5 text-emerald-500" />
+                  {t.clients.bulkAttachInbounds}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setBulkInboundIds([]);
+                    setBulkModal('detach_inbounds');
+                  }}
+                >
+                  {t.clients.bulkDetachInbounds}
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => setBulkModal('adjust_expiry')}>
+                  <CalendarPlus className="h-3.5 w-3.5 text-sky-500" />
+                  {t.clients.bulkAdjustDays}
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => setBulkModal('adjust_traffic')}>
+                  <HardDrive className="h-3.5 w-3.5 text-amber-500" />
+                  {t.clients.bulkAdjustTraffic}
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => setBulkModal('set_group')}>
+                  <Tag className="h-3.5 w-3.5" />
+                  {t.clients.bulkMoveGroup}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={bulkMutation.isPending}
+                  onClick={() => bulkMutation.mutate({ action: 'enable', client_ids: selectedIds })}
+                >
+                  {t.clients.bulkEnable}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={bulkMutation.isPending}
+                  onClick={() => bulkMutation.mutate({ action: 'disable', client_ids: selectedIds })}
+                >
+                  {t.clients.bulkDisable}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={bulkMutation.isPending}
+                  onClick={() => bulkMutation.mutate({ action: 'reset_traffic', client_ids: selectedIds })}
+                >
+                  {t.clients.bulkResetTraffic}
+                </Button>
+              </>
+            )}
+            {canDelete && (
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={bulkMutation.isPending}
+                onClick={() => {
+                  if (window.confirm(`${t.confirmDelete} (${selectedIds.length})`)) {
+                    bulkMutation.mutate({ action: 'delete', client_ids: selectedIds });
+                  }
+                }}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {t.clients.bulkDelete}
+              </Button>
+            )}
+          </div>
+        </Card>
+      )}
 
       <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
         {clients.map((cl) => {
@@ -315,20 +735,45 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               ? Math.min(100, Math.round((cl.traffic_used_bytes / cl.traffic_limit_bytes) * 100))
               : 0;
           const isWaitingHold = cl.on_hold && !cl.first_connected_at;
+          const isSelected = selectedIds.includes(cl.id);
+          const attached = cl.attached_inbounds ?? [];
 
           return (
-            <Card key={cl.id} className="flex flex-col justify-between p-4">
+            <Card
+              key={cl.id}
+              className={cn(
+                'flex flex-col justify-between p-4 transition-colors',
+                isSelected && 'border-emerald-500/50 ring-1 ring-emerald-500/30',
+              )}
+            >
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${cl.online ? 'bg-emerald-500' : 'bg-zinc-500'}`}
-                      />
-                      <span className="truncate text-sm font-semibold text-ink">{cl.email_or_name}</span>
-                    </div>
-                    <div className="mt-0.5 text-xs text-inkMuted">
-                      {cl.node_name} · {cl.inbound_tag} ({cl.inbound_protocol?.toUpperCase()})
+                  <div className="flex min-w-0 items-start gap-2">
+                    {(canEdit || canDelete) && (
+                      <button
+                        type="button"
+                        onClick={() => toggleSelectClient(cl.id)}
+                        className="mt-0.5 shrink-0 text-inkMuted hover:text-emerald-500"
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="h-4 w-4 text-emerald-500" />
+                        ) : (
+                          <Square className="h-4 w-4" />
+                        )}
+                      </button>
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${cl.online ? 'bg-emerald-500' : 'bg-zinc-500'}`}
+                        />
+                        <span className="truncate text-sm font-semibold text-ink">{cl.email_or_name}</span>
+                      </div>
+                      <div className="mt-0.5 text-xs text-inkMuted">
+                        {attached.length > 1
+                          ? `${attached.length} ${t.info.activeInbounds}`
+                          : `${cl.node_name} · ${cl.inbound_tag} (${cl.inbound_protocol?.toUpperCase()})`}
+                      </div>
                     </div>
                   </div>
                   <Badge tone={cl.enabled ? 'emerald' : 'rose'}>
@@ -337,6 +782,21 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
+                  {cl.group_name && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-subtle px-2 py-0.5 text-[10px] font-semibold text-ink">
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: cl.group_color || '#10b981' }}
+                      />
+                      {cl.group_name}
+                    </span>
+                  )}
+                  {attached.slice(0, 4).map((ai) => (
+                    <Badge key={ai.inbound_id} tone="neutral">
+                      {ai.inbound_tag} · {ai.inbound_protocol?.toUpperCase()}
+                    </Badge>
+                  ))}
+                  {attached.length > 4 && <Badge tone="neutral">+{attached.length - 4}</Badge>}
                   <Badge tone="neutral">
                     <Smartphone className="h-3 w-3" /> {cl.max_devices} {t.clients.devicesBadge}
                   </Badge>
@@ -351,6 +811,13 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                     </Badge>
                   )}
                 </div>
+
+                {cl.note && (
+                  <div className="flex items-center gap-1.5 truncate rounded border border-hairline bg-subtle/60 px-2 py-1 text-[11px] text-inkSecondary">
+                    <StickyNote className="h-3 w-3 shrink-0 text-inkMuted" />
+                    <span className="truncate">{cl.note}</span>
+                  </div>
+                )}
 
                 <div className="space-y-2 rounded-md border border-hairline bg-subtle p-2.5 text-xs">
                   <div>
@@ -398,7 +865,8 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                     variant="secondary"
                     className={cn(
                       'w-full justify-center whitespace-nowrap px-2',
-                      copiedKey === `row-sub-${cl.id}` && 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+                      copiedKey === `row-sub-${cl.id}` &&
+                        'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
                     )}
                     onClick={() => handleCopy(`row-sub-${cl.id}`, buildClientSubUrl(cl.sub_token))}
                   >
@@ -407,7 +875,9 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                     ) : (
                       <Link2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
                     )}
-                    <span className="truncate">{copiedKey === `row-sub-${cl.id}` ? t.copied : t.clients.copySubLink}</span>
+                    <span className="truncate">
+                      {copiedKey === `row-sub-${cl.id}` ? t.copied : t.clients.copySubLink}
+                    </span>
                   </Button>
                   <a
                     href={`${buildClientSubUrl(cl.sub_token)}?format=html`}
@@ -488,35 +958,68 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
 
       <Modal
         open={modalOpen}
+        size="lg"
         title={editing ? `${t.clients.editClient}: ${editing.email_or_name}` : t.clients.addClient}
         onClose={() => setModalOpen(false)}
       >
         <form onSubmit={handleSubmit} className="space-y-4">
-          {!editing && (
+          <div className="grid gap-3.5 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium text-inkSecondary">{t.inbound}</label>
-              <Select
-                value={inboundId}
-                onChange={setInboundId}
-                placeholder="--"
-                options={inbounds.map((i) => ({
-                  value: String(i.id),
-                  label: `${i.tag} — ${i.node_name ?? ''}`,
-                  description: i.protocol.toUpperCase(),
-                }))}
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {t.clients.emailOrName}
+              </label>
+              <Input
+                required
+                value={emailOrName}
+                onChange={(e) => setEmailOrName(e.target.value)}
+                placeholder="user@example.com"
               />
             </div>
-          )}
+            <div>
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {t.clients.selectGroup}
+              </label>
+              <Select
+                value={groupId}
+                onChange={(val) => {
+                  setGroupId(val);
+                  if (!editing && val) {
+                    const grp = groups.find((g) => String(g.id) === val);
+                    if (grp && grp.default_inbound_ids.length > 0) {
+                      setSelectedInboundIds(grp.default_inbound_ids);
+                    }
+                  }
+                }}
+                options={[
+                  { value: '', label: t.clients.noGroup },
+                  ...groups.map((g) => ({ value: String(g.id), label: g.name })),
+                ]}
+              />
+            </div>
+          </div>
 
           <div>
             <label className="mb-1 block text-xs font-medium text-inkSecondary">
-              {t.clients.emailOrName}
+              {t.clients.attachedInboundsLabel}
+            </label>
+            <InboundMultiPicker
+              inbounds={inbounds}
+              selectedIds={selectedInboundIds}
+              onChange={setSelectedInboundIds}
+              selectAllLabel={t.clients.selectAll}
+              clearAllLabel={t.clients.clearAll}
+              selectedLabel={t.clients.inboundsSelected}
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium text-inkSecondary">
+              {t.clients.noteLabel}
             </label>
             <Input
-              required
-              value={emailOrName}
-              onChange={(e) => setEmailOrName(e.target.value)}
-              placeholder="user@example.com"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder={t.clients.notePlaceholder}
             />
           </div>
 
@@ -592,6 +1095,255 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
         </form>
       </Modal>
 
+      <Modal
+        open={groupModalOpen}
+        size="lg"
+        title={t.clients.manageGroups}
+        onClose={() => setGroupModalOpen(false)}
+      >
+        <div className="space-y-4">
+          <div className="space-y-2">
+            {groups.length === 0 ? (
+              <div className="rounded-md border border-hairline bg-subtle p-4 text-center text-xs text-inkMuted">
+                {t.clients.noGroups}
+              </div>
+            ) : (
+              groups.map((g) => (
+                <div
+                  key={g.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-subtle px-3 py-2 text-xs"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="h-3 w-3 rounded-full" style={{ backgroundColor: g.color || '#10b981' }} />
+                    <span className="font-semibold text-ink">{g.name}</span>
+                    <Badge tone="neutral">{g.client_count}</Badge>
+                    {g.description && <span className="text-inkMuted">· {g.description}</span>}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setEditingGroup(g);
+                        setGrpName(g.name);
+                        setGrpColor(g.color || GROUP_COLORS[0]);
+                        setGrpDesc(g.description || '');
+                        setGrpDefaultInbounds(g.default_inbound_ids ?? []);
+                        setGrpError('');
+                      }}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-rose-500"
+                      onClick={() => {
+                        if (window.confirm(`${t.confirmDelete} (${g.name})`)) {
+                          deleteGroupMutation.mutate(g.id);
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="space-y-3 border-t border-hairline pt-4">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.clients.groupName}
+                </label>
+                <Input value={grpName} onChange={(e) => setGrpName(e.target.value)} placeholder="VIP" />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.clients.groupColor}
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  {GROUP_COLORS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setGrpColor(c)}
+                      className={cn(
+                        'h-6 w-6 rounded-full border-2 transition-transform',
+                        grpColor === c ? 'scale-110 border-white ring-2 ring-emerald-500' : 'border-transparent',
+                      )}
+                      style={{ backgroundColor: c }}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {t.clients.groupDesc}
+              </label>
+              <Input value={grpDesc} onChange={(e) => setGrpDesc(e.target.value)} />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {t.clients.groupDefaultInbounds}
+              </label>
+              <InboundMultiPicker
+                inbounds={inbounds}
+                selectedIds={grpDefaultInbounds}
+                onChange={setGrpDefaultInbounds}
+                selectAllLabel={t.clients.selectAll}
+                clearAllLabel={t.clients.clearAll}
+                selectedLabel={t.clients.inboundsSelected}
+              />
+            </div>
+
+            {grpError && (
+              <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+                {grpError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              {editingGroup && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => {
+                    setEditingGroup(null);
+                    setGrpName('');
+                    setGrpDesc('');
+                    setGrpDefaultInbounds([]);
+                  }}
+                >
+                  {t.cancel}
+                </Button>
+              )}
+              <Button
+                type="button"
+                disabled={!grpName.trim() || saveGroupMutation.isPending}
+                onClick={() => saveGroupMutation.mutate()}
+              >
+                {editingGroup ? t.saveChanges : t.create}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={bulkModal !== ''}
+        title={
+          bulkModal === 'attach_inbounds'
+            ? t.clients.bulkAttachInbounds
+            : bulkModal === 'detach_inbounds'
+              ? t.clients.bulkDetachInbounds
+              : bulkModal === 'adjust_expiry'
+                ? t.clients.bulkAdjustDays
+                : bulkModal === 'adjust_traffic'
+                  ? t.clients.bulkAdjustTraffic
+                  : t.clients.bulkMoveGroup
+        }
+        onClose={() => setBulkModal('')}
+      >
+        <div className="space-y-4">
+          {(bulkModal === 'attach_inbounds' || bulkModal === 'detach_inbounds') && (
+            <InboundMultiPicker
+              inbounds={inbounds}
+              selectedIds={bulkInboundIds}
+              onChange={setBulkInboundIds}
+              selectAllLabel={t.clients.selectAll}
+              clearAllLabel={t.clients.clearAll}
+              selectedLabel={t.clients.inboundsSelected}
+            />
+          )}
+          {bulkModal === 'adjust_expiry' && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {t.clients.bulkDaysLabel}
+              </label>
+              <Input
+                type="number"
+                dir="ltr"
+                className="font-mono"
+                value={bulkDays}
+                onChange={(e) => setBulkDays(e.target.value)}
+              />
+            </div>
+          )}
+          {bulkModal === 'adjust_traffic' && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {t.clients.bulkTrafficLabel}
+              </label>
+              <UnitInput
+                unit="GB"
+                type="number"
+                step="0.5"
+                value={bulkTrafficGB}
+                onChange={(e) => setBulkTrafficGB(e.target.value)}
+              />
+            </div>
+          )}
+          {bulkModal === 'set_group' && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                {t.clients.selectGroup}
+              </label>
+              <Select
+                value={bulkTargetGroup}
+                onChange={setBulkTargetGroup}
+                options={[
+                  { value: '', label: t.clients.noGroup },
+                  ...groups.map((g) => ({ value: String(g.id), label: g.name })),
+                ]}
+              />
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setBulkModal('')}>
+              {t.cancel}
+            </Button>
+            <Button
+              disabled={bulkMutation.isPending}
+              onClick={() => {
+                if (bulkModal === 'attach_inbounds' || bulkModal === 'detach_inbounds') {
+                  bulkMutation.mutate({
+                    action: bulkModal,
+                    client_ids: selectedIds,
+                    inbound_ids: bulkInboundIds,
+                  });
+                } else if (bulkModal === 'adjust_expiry') {
+                  bulkMutation.mutate({
+                    action: 'adjust_expiry',
+                    client_ids: selectedIds,
+                    days: Number(bulkDays),
+                  });
+                } else if (bulkModal === 'adjust_traffic') {
+                  bulkMutation.mutate({
+                    action: 'adjust_traffic',
+                    client_ids: selectedIds,
+                    traffic_gb: Number(bulkTrafficGB),
+                  });
+                } else if (bulkModal === 'set_group') {
+                  bulkMutation.mutate({
+                    action: 'set_group',
+                    client_ids: selectedIds,
+                    target_group_id: bulkTargetGroup ? Number(bulkTargetGroup) : 0,
+                  });
+                }
+              }}
+            >
+              {t.clients.bulkApply} ({selectedIds.length})
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
       <Modal open={exportModalOpen} size="lg" title={t.clients.exportTitle} onClose={() => setExportModalOpen(false)}>
         {exportData && (
           <div className="space-y-4">
@@ -599,7 +1351,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               <div className="flex flex-wrap gap-1.5 border-b border-hairline pb-3">
                 {exportData.configs.map((cfg, idx) => (
                   <button
-                    key={`${cfg.host_id ?? idx}-${cfg.label}`}
+                    key={`${cfg.inbound_id ?? ''}-${cfg.host_id ?? idx}-${cfg.label}`}
                     type="button"
                     onClick={() => setExportIndex(idx)}
                     className={cn(
@@ -658,10 +1410,13 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
             )}
 
             {activeConfig && (() => {
-              const proto = (activeConfig.is_remote ? activeConfig.remote_protocol : exportData.protocol) || exportData.protocol;
+              const proto =
+                (activeConfig.is_remote ? activeConfig.remote_protocol : activeConfig.protocol) ||
+                exportData.protocol;
               const isWG = !activeConfig.is_remote && (proto === 'wireguard' || proto === 'amneziawg');
               const isOvpn = !activeConfig.is_remote && proto === 'openvpn';
-              const isMobileConfig = !activeConfig.is_remote && activeConfig.filename.toLowerCase().endsWith('.mobileconfig');
+              const isMobileConfig =
+                !activeConfig.is_remote && activeConfig.filename.toLowerCase().endsWith('.mobileconfig');
               const canDownloadFile = isWG || isOvpn || isMobileConfig;
               const downloadLabel = isOvpn ? t.clients.downloadOvpn : isWG ? t.clients.downloadConf : t.download;
 
@@ -690,7 +1445,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-panel px-3 py-2 text-xs">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge tone="emerald">{proto.toUpperCase()}</Badge>
+                      <Badge tone="emerald">{String(proto).toUpperCase()}</Badge>
                       {securityLabel && securityLabel !== 'NONE' && (
                         <Badge tone={securityLabel === 'REALITY' ? 'amber' : 'neutral'}>{securityLabel}</Badge>
                       )}
@@ -738,11 +1493,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                         variant={copiedKey === 'cfg' ? 'primary' : 'secondary'}
                         onClick={() => handleCopy('cfg', activeConfig.content)}
                       >
-                        {copiedKey === 'cfg' ? (
-                          <Check className="h-3.5 w-3.5" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
+                        {copiedKey === 'cfg' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                         {copiedKey === 'cfg' ? t.copied : t.copy}
                       </Button>
                       {canDownloadFile && (
@@ -770,7 +1521,11 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                   variant="secondary"
                   onClick={() => handleCopy('sub', exportData.sub_url)}
                 >
-                  {copiedKey === 'sub' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedKey === 'sub' ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
                   {copiedKey === 'sub' ? t.copied : t.clients.copySubLink}
                 </Button>
                 <a

@@ -20,32 +20,57 @@ func (s *Store) CreateClient(ctx context.Context, client *models.Client) (int64,
 	if client.ExpiryTime != nil {
 		expiryVal = client.ExpiryTime.UTC().Format(time.RFC3339)
 	}
+	var groupVal any
+	if client.GroupID != nil && *client.GroupID > 0 {
+		groupVal = *client.GroupID
+	}
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO clients (
-			admin_id, inbound_id, email_or_name, sub_token, config_enc,
+			admin_id, inbound_id, group_id, note, email_or_name, sub_token, config_enc,
 			traffic_limit_bytes, traffic_used_bytes, expiry_time,
 			on_hold, on_hold_duration_sec, max_devices, enabled
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
-		client.AdminID, client.InboundID, client.EmailOrName, client.SubToken, encCfg,
+		client.AdminID, client.InboundID, groupVal, strings.TrimSpace(client.Note), client.EmailOrName, client.SubToken, encCfg,
 		client.TrafficLimitBytes, client.TrafficUsedBytes, expiryVal,
 		boolToInt(client.OnHold), client.OnHoldDurationSec, client.MaxDevices, boolToInt(client.Enabled),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("insert client: %w", err)
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if client.InboundID > 0 {
+		_, _ = s.UpsertClientInbound(ctx, &models.ClientInbound{
+			ClientID:   id,
+			InboundID:  client.InboundID,
+			ConfigJSON: client.ConfigJSON,
+			Enabled:    client.Enabled,
+		})
+	}
+	return id, nil
 }
 
 func (s *Store) GetClientByID(ctx context.Context, id int64) (*models.Client, error) {
 	row := s.db.QueryRowContext(ctx, clientSelectQuery+" WHERE c.id = ? AND c.deleted_at IS NULL", id)
-	return s.scanClient(row)
+	c, err := s.scanClient(row)
+	if err != nil {
+		return nil, err
+	}
+	slice := []models.Client{*c}
+	if hErr := s.hydrateClientsInbounds(ctx, slice); hErr == nil {
+		*c = slice[0]
+	}
+	return c, nil
 }
 
 type ClientFilter struct {
 	AdminID   int64
 	NodeID    int64
 	InboundID int64
+	GroupID   int64
 	Status    string
 	Search    string
 }
@@ -59,12 +84,16 @@ func (s *Store) ListClients(ctx context.Context, f ClientFilter) ([]models.Clien
 		args = append(args, f.AdminID)
 	}
 	if f.NodeID > 0 {
-		conds = append(conds, "i.node_id = ?")
-		args = append(args, f.NodeID)
+		conds = append(conds, "(i.node_id = ? OR EXISTS (SELECT 1 FROM client_inbounds ci2 JOIN inbounds i2 ON i2.id = ci2.inbound_id WHERE ci2.client_id = c.id AND i2.node_id = ?))")
+		args = append(args, f.NodeID, f.NodeID)
 	}
 	if f.InboundID > 0 {
-		conds = append(conds, "c.inbound_id = ?")
-		args = append(args, f.InboundID)
+		conds = append(conds, "(c.inbound_id = ? OR EXISTS (SELECT 1 FROM client_inbounds ci3 WHERE ci3.client_id = c.id AND ci3.inbound_id = ?))")
+		args = append(args, f.InboundID, f.InboundID)
+	}
+	if f.GroupID > 0 {
+		conds = append(conds, "c.group_id = ?")
+		args = append(args, f.GroupID)
 	}
 	switch f.Status {
 	case "active":
@@ -76,10 +105,22 @@ func (s *Store) ListClients(ctx context.Context, f ClientFilter) ([]models.Clien
 	case "on_hold":
 		conds = append(conds, "c.on_hold = 1 AND c.first_connected_at IS NULL")
 	}
-	if strings.TrimSpace(f.Search) != "" {
-		conds = append(conds, "(LOWER(c.email_or_name) LIKE ? OR LOWER(i.tag) LIKE ?)")
-		pat := "%" + strings.ToLower(strings.TrimSpace(f.Search)) + "%"
-		args = append(args, pat, pat)
+	if rawQ, subTok := ExtractSearchQuery(f.Search); rawQ != "" {
+		if subTok != "" {
+			patTok := "%" + strings.ToLower(subTok) + "%"
+			conds = append(conds, "(LOWER(c.sub_token) = LOWER(?) OR LOWER(c.sub_token) LIKE ?)")
+			args = append(args, subTok, patTok)
+		} else {
+			pat := "%" + strings.ToLower(rawQ) + "%"
+			conds = append(conds, `(
+				LOWER(c.email_or_name) LIKE ?
+				OR LOWER(c.note) LIKE ?
+				OR LOWER(c.sub_token) LIKE ?
+				OR LOWER(i.tag) LIKE ?
+				OR EXISTS (SELECT 1 FROM client_inbounds ci4 WHERE ci4.client_id = c.id AND LOWER(ci4.uuid) LIKE ?)
+			)`)
+			args = append(args, pat, pat, pat, pat, pat)
+		}
 	}
 
 	q := clientSelectQuery + " WHERE " + strings.Join(conds, " AND ") + " ORDER BY c.id DESC"
@@ -97,11 +138,35 @@ func (s *Store) ListClients(ctx context.Context, f ClientFilter) ([]models.Clien
 		}
 		list = append(list, *c)
 	}
-	return list, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.hydrateClientsInbounds(ctx, list); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
 func (s *Store) ListActiveClientsByInbound(ctx context.Context, inboundID int64) ([]models.Client, error) {
-	rows, err := s.db.QueryContext(ctx, clientSelectQuery+" WHERE c.inbound_id = ? AND c.deleted_at IS NULL AND c.enabled = 1 ORDER BY c.id ASC", inboundID)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			c.id, c.admin_id, a.username, ci.inbound_id, i.tag, i.protocol,
+			i.node_id, n.name, c.group_id, COALESCE(g.name, ''), COALESCE(g.color, ''), c.note,
+			c.email_or_name, c.sub_token,
+			CASE WHEN ci.config_enc != '' THEN ci.config_enc ELSE c.config_enc END,
+			c.traffic_limit_bytes, c.traffic_used_bytes, ci.last_rx_bytes, ci.last_tx_bytes,
+			c.expiry_time, c.on_hold, c.on_hold_duration_sec, c.first_connected_at,
+			c.max_devices, c.online, c.last_handshake, c.flapping_count, c.throttled,
+			c.enabled, c.deleted_at, c.created_at
+		FROM client_inbounds ci
+		JOIN clients c ON c.id = ci.client_id
+		JOIN admins a ON a.id = c.admin_id
+		JOIN inbounds i ON i.id = ci.inbound_id
+		JOIN nodes n ON n.id = i.node_id
+		LEFT JOIN client_groups g ON g.id = c.group_id
+		WHERE ci.inbound_id = ? AND ci.enabled = 1 AND c.deleted_at IS NULL AND c.enabled = 1
+		ORDER BY c.id ASC
+	`, inboundID)
 	if err != nil {
 		return nil, err
 	}
@@ -127,14 +192,18 @@ func (s *Store) UpdateClient(ctx context.Context, client *models.Client) error {
 	if client.ExpiryTime != nil {
 		expiryVal = client.ExpiryTime.UTC().Format(time.RFC3339)
 	}
+	var groupVal any
+	if client.GroupID != nil && *client.GroupID > 0 {
+		groupVal = *client.GroupID
+	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE clients
-		SET email_or_name = ?, config_enc = ?, traffic_limit_bytes = ?,
+		SET inbound_id = ?, group_id = ?, note = ?, email_or_name = ?, config_enc = ?, traffic_limit_bytes = ?,
 			expiry_time = ?, on_hold = ?, on_hold_duration_sec = ?,
 			max_devices = ?, enabled = ?
 		WHERE id = ? AND deleted_at IS NULL
 	`,
-		client.EmailOrName, encCfg, client.TrafficLimitBytes,
+		client.InboundID, groupVal, strings.TrimSpace(client.Note), client.EmailOrName, encCfg, client.TrafficLimitBytes,
 		expiryVal, boolToInt(client.OnHold), client.OnHoldDurationSec,
 		client.MaxDevices, boolToInt(client.Enabled), client.ID,
 	)
@@ -167,6 +236,7 @@ func (s *Store) ResetClientTraffic(ctx context.Context, id int64) error {
 	if affected == 0 {
 		return ErrNotFound
 	}
+	_, _ = s.db.ExecContext(ctx, "UPDATE client_inbounds SET last_rx_bytes = 0, last_tx_bytes = 0 WHERE client_id = ?", id)
 	return nil
 }
 
@@ -341,7 +411,8 @@ func (s *Store) GetDashboardTotals(ctx context.Context, adminID int64) (totalUse
 const clientSelectQuery = `
 	SELECT
 		c.id, c.admin_id, a.username, c.inbound_id, i.tag, i.protocol,
-		i.node_id, n.name, c.email_or_name, c.sub_token, c.config_enc,
+		i.node_id, n.name, c.group_id, COALESCE(g.name, ''), COALESCE(g.color, ''), c.note,
+		c.email_or_name, c.sub_token, c.config_enc,
 		c.traffic_limit_bytes, c.traffic_used_bytes, c.last_rx_bytes, c.last_tx_bytes,
 		c.expiry_time, c.on_hold, c.on_hold_duration_sec, c.first_connected_at,
 		c.max_devices, c.online, c.last_handshake, c.flapping_count, c.throttled,
@@ -350,16 +421,19 @@ const clientSelectQuery = `
 	JOIN admins a ON a.id = c.admin_id
 	JOIN inbounds i ON i.id = c.inbound_id
 	JOIN nodes n ON n.id = i.node_id
+	LEFT JOIN client_groups g ON g.id = c.group_id
 `
 
 func (s *Store) scanClient(scanner rowScanner) (*models.Client, error) {
 	var c models.Client
+	var groupID sql.NullInt64
 	var expiryRaw, firstConnRaw, handshakeRaw, deletedRaw sql.NullString
 	var createdRaw string
 	var onHoldInt, onlineInt, throttledInt, enabledInt int
 	err := scanner.Scan(
 		&c.ID, &c.AdminID, &c.AdminUsername, &c.InboundID, &c.InboundTag, &c.InboundProtocol,
-		&c.NodeID, &c.NodeName, &c.EmailOrName, &c.SubToken, &c.ConfigEnc,
+		&c.NodeID, &c.NodeName, &groupID, &c.GroupName, &c.GroupColor, &c.Note,
+		&c.EmailOrName, &c.SubToken, &c.ConfigEnc,
 		&c.TrafficLimitBytes, &c.TrafficUsedBytes, &c.LastRxBytes, &c.LastTxBytes,
 		&expiryRaw, &onHoldInt, &c.OnHoldDurationSec, &firstConnRaw,
 		&c.MaxDevices, &onlineInt, &handshakeRaw, &c.FlappingCount, &throttledInt,
@@ -370,6 +444,10 @@ func (s *Store) scanClient(scanner rowScanner) (*models.Client, error) {
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("scan client: %w", err)
+	}
+	if groupID.Valid && groupID.Int64 > 0 {
+		gid := groupID.Int64
+		c.GroupID = &gid
 	}
 	c.OnHold = onHoldInt == 1
 	c.Online = onlineInt == 1

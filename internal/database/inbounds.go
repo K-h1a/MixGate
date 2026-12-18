@@ -121,7 +121,7 @@ const inboundSelectQuery = `
 	SELECT
 		i.id, i.node_id, n.name, n.host, i.tag, i.protocol, i.engine,
 		i.listen_port, i.settings_enc, i.enabled, i.created_at,
-		(SELECT COUNT(1) FROM clients c WHERE c.inbound_id = i.id AND c.deleted_at IS NULL) AS client_count
+		(SELECT COUNT(DISTINCT c.id) FROM clients c LEFT JOIN client_inbounds ci ON ci.client_id = c.id WHERE (c.inbound_id = i.id OR ci.inbound_id = i.id) AND c.deleted_at IS NULL) AS client_count
 	FROM inbounds i
 	JOIN nodes n ON n.id = i.node_id
 `

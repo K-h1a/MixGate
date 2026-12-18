@@ -724,14 +724,19 @@ func (s *Server) handleFedUpdateClient(w http.ResponseWriter, r *http.Request) {
 	if req.OnHoldDurationSec != nil {
 		existing.OnHoldDurationSec = *req.OnHoldDurationSec
 	}
-	if req.ExpiryTime != "" {
-		t, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(req.ExpiryTime))
-		if parseErr != nil {
-			writeError(w, http.StatusBadRequest, "expiry_time must be RFC3339")
-			return
+	if req.ExpiryTime != nil {
+		rawExp := strings.TrimSpace(*req.ExpiryTime)
+		if rawExp == "" {
+			existing.ExpiryTime = nil
+		} else {
+			t, parseErr := time.Parse(time.RFC3339, rawExp)
+			if parseErr != nil {
+				writeError(w, http.StatusBadRequest, "expiry_time must be RFC3339")
+				return
+			}
+			utc := t.UTC()
+			existing.ExpiryTime = &utc
 		}
-		utc := t.UTC()
-		existing.ExpiryTime = &utc
 	}
 	if req.MaxDevices != nil && *req.MaxDevices > 0 {
 		existing.MaxDevices = *req.MaxDevices

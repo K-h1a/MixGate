@@ -9,6 +9,7 @@ export type SectionKey =
   | 'outbound'
   | 'routing'
   | 'nodes'
+  | 'migration'
   | 'settings'
   | 'docs';
 
@@ -27,6 +28,7 @@ export const ALL_SECTIONS: SectionDef[] = [
   { key: 'outbound', path: '/outbounds' },
   { key: 'routing', path: '/routing' },
   { key: 'nodes', path: '/nodes' },
+  { key: 'migration', path: '/migration' },
   { key: 'settings', path: '/settings' },
   { key: 'docs', path: '/api-docs' },
 ];
@@ -38,6 +40,7 @@ export function canAccessSection(admin: Admin, key: SectionKey): boolean {
   const p = admin.permissions;
   switch (key) {
     case 'admins':
+    case 'migration':
     case 'settings':
       return false;
     case 'info':

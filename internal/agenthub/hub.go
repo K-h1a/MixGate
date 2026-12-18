@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,15 +18,31 @@ import (
 
 	"mixgate/internal/database"
 	"mixgate/internal/events"
+	"mixgate/internal/models"
 	"mixgate/internal/netprobe"
 	"mixgate/internal/pki"
+	"mixgate/internal/selfupdate"
 	"mixgate/internal/version"
 )
 
 type agentConn struct {
 	nodeID int64
+	role   string
+	arch   string
 	ws     *websocket.Conn
 	mu     sync.Mutex
+}
+
+type checksumCacheEntry struct {
+	sums      map[string]string
+	fetchedAt time.Time
+}
+
+type nodeUpdateTracker struct {
+	targetVersion string
+	attempts      int
+	lastAttemptAt time.Time
+	status        UpdateStatusPayload
 }
 
 func (a *agentConn) send(env Envelope) error {
@@ -60,6 +77,13 @@ type Hub struct {
 	staleTimeout   time.Duration
 	monitorStopCh  chan struct{}
 	monitorStopped chan struct{}
+
+	updateMu       sync.Mutex
+	releaseBaseURL string
+	masterVersion  string
+	httpClient     *http.Client
+	checksumCache  map[string]checksumCacheEntry
+	updateTrackers map[int64]*nodeUpdateTracker
 }
 
 func NewHub(store *database.Store, ca *pki.CA) *Hub {
@@ -76,9 +100,281 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 		outboundWaiters:   make(map[string]chan TestOutboundResponsePayload),
 		networkWaiters:    make(map[string]chan ProbeNetworkResponsePayload),
 		tunnelTestWaiters: make(map[string]chan TestTunnelResponsePayload),
-		staleTimeout:   30 * time.Second,
-		monitorStopCh:  make(chan struct{}),
-		monitorStopped: make(chan struct{}),
+		staleTimeout:      30 * time.Second,
+		monitorStopCh:     make(chan struct{}),
+		monitorStopped:    make(chan struct{}),
+		releaseBaseURL:    selfupdate.DefaultReleaseBaseURL,
+		httpClient:        &http.Client{Timeout: 20 * time.Second},
+		checksumCache:     make(map[string]checksumCacheEntry),
+		updateTrackers:    make(map[int64]*nodeUpdateTracker),
+	}
+}
+
+func (h *Hub) SetReleaseBaseURL(baseURL string) {
+	h.updateMu.Lock()
+	defer h.updateMu.Unlock()
+	if strings.TrimSpace(baseURL) == "" {
+		h.releaseBaseURL = selfupdate.DefaultReleaseBaseURL
+	} else {
+		h.releaseBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	}
+	h.checksumCache = make(map[string]checksumCacheEntry)
+}
+
+func (h *Hub) SetMasterVersion(ver string) {
+	h.updateMu.Lock()
+	defer h.updateMu.Unlock()
+	h.masterVersion = strings.TrimSpace(ver)
+}
+
+func (h *Hub) getMasterVersion() string {
+	h.updateMu.Lock()
+	defer h.updateMu.Unlock()
+	if h.masterVersion != "" {
+		return h.masterVersion
+	}
+	return version.Version
+}
+
+func (h *Hub) GetNodeUpdateState(nodeID int64) UpdateStatusPayload {
+	h.updateMu.Lock()
+	defer h.updateMu.Unlock()
+	if tr, ok := h.updateTrackers[nodeID]; ok && tr != nil {
+		return tr.status
+	}
+	return UpdateStatusPayload{}
+}
+
+func (h *Hub) EnrichNodesWithUpdateState(nodes []models.Node) {
+	h.updateMu.Lock()
+	defer h.updateMu.Unlock()
+	for i := range nodes {
+		if tr, ok := h.updateTrackers[nodes[i].ID]; ok && tr != nil && tr.status.Status != "" && tr.status.Status != selfupdate.StatusIdle {
+			nodes[i].UpdateStatus = tr.status.Status
+			nodes[i].UpdateTargetVersion = tr.status.TargetVersion
+			nodes[i].UpdateMessage = tr.status.Message
+		}
+	}
+}
+
+func (h *Hub) PushSyncStateAll(ctx context.Context) {
+	h.mu.RLock()
+	ids := make([]int64, 0, len(h.conns))
+	for id, c := range h.conns {
+		if c != nil && c.role != models.NodeRoleMixel {
+			ids = append(ids, id)
+		}
+	}
+	h.mu.RUnlock()
+	for _, id := range ids {
+		_ = h.PushSyncState(ctx, id)
+	}
+}
+
+func (h *Hub) RestartNodeEngine(ctx context.Context, nodeID int64, engine string) error {
+	h.mu.RLock()
+	c, ok := h.conns[nodeID]
+	h.mu.RUnlock()
+	if !ok || c == nil {
+		return errors.New("node is not connected")
+	}
+	if strings.TrimSpace(engine) == "" {
+		engine = "all"
+	}
+	raw, err := json.Marshal(RestartEnginePayload{Engine: strings.TrimSpace(engine)})
+	if err != nil {
+		return err
+	}
+	return c.send(Envelope{
+		Type:    TypeRestartEngine,
+		Seq:     time.Now().UTC().UnixNano(),
+		Payload: raw,
+	})
+}
+
+func (h *Hub) fetchChecksumsCached(ctx context.Context, targetVersion string) (map[string]string, error) {
+	h.updateMu.Lock()
+	baseURL := h.releaseBaseURL
+	client := h.httpClient
+	if entry, ok := h.checksumCache[targetVersion]; ok && time.Since(entry.fetchedAt) < 10*time.Minute && len(entry.sums) > 0 {
+		sums := entry.sums
+		h.updateMu.Unlock()
+		return sums, nil
+	}
+	h.updateMu.Unlock()
+
+	sums, err := selfupdate.FetchChecksums(ctx, client, baseURL, targetVersion)
+	if err != nil {
+		return nil, err
+	}
+	h.updateMu.Lock()
+	h.checksumCache[targetVersion] = checksumCacheEntry{sums: sums, fetchedAt: time.Now()}
+	h.updateMu.Unlock()
+	return sums, nil
+}
+
+func (h *Hub) TriggerNodeUpdate(ctx context.Context, nodeID int64, force bool) error {
+	targetVersion := h.getMasterVersion()
+	if !selfupdate.IsReleaseVersion(targetVersion) {
+		return fmt.Errorf("master is running non-release version %q; self-update requires a release tag", targetVersion)
+	}
+
+	h.mu.RLock()
+	c, ok := h.conns[nodeID]
+	h.mu.RUnlock()
+	if !ok || c == nil {
+		return errors.New("node is not connected")
+	}
+
+	node, err := h.store.GetNodeByID(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	if !force && strings.TrimSpace(node.AgentVersion) == targetVersion {
+		return nil
+	}
+
+	binaryName := node.NodeRole
+	if binaryName != models.NodeRoleMixel {
+		binaryName = models.NodeRoleMix
+	}
+	arch := c.arch
+	if arch == "" {
+		arch = "amd64"
+	}
+	assetName, err := selfupdate.BinaryAssetName(binaryName, arch)
+	if err != nil {
+		return err
+	}
+
+	sums, err := h.fetchChecksumsCached(ctx, targetVersion)
+	if err != nil {
+		return fmt.Errorf("fetch release checksums for %s: %w", targetVersion, err)
+	}
+	expectedSHA, ok := sums[assetName]
+	if !ok || expectedSHA == "" {
+		return fmt.Errorf("checksum missing for %s in release %s", assetName, targetVersion)
+	}
+
+	raw, err := json.Marshal(SelfUpdatePayload{
+		TargetVersion:  targetVersion,
+		ExpectedSHA256: expectedSHA,
+		Force:          force,
+	})
+	if err != nil {
+		return err
+	}
+
+	h.updateMu.Lock()
+	tr := h.updateTrackers[nodeID]
+	if tr == nil || tr.targetVersion != targetVersion {
+		tr = &nodeUpdateTracker{targetVersion: targetVersion}
+		h.updateTrackers[nodeID] = tr
+	}
+	if force {
+		tr.attempts = 0
+	}
+	tr.attempts++
+	tr.lastAttemptAt = time.Now()
+	tr.status = UpdateStatusPayload{
+		Status:        selfupdate.StatusDownloading,
+		TargetVersion: targetVersion,
+		Message:       "dispatched self-update to agent",
+		UpdatedAtUnix: time.Now().UTC().Unix(),
+	}
+	h.updateMu.Unlock()
+
+	if err := c.send(Envelope{
+		Type:    TypeSelfUpdate,
+		Seq:     time.Now().UTC().UnixNano(),
+		Payload: raw,
+	}); err != nil {
+		h.updateMu.Lock()
+		if cur := h.updateTrackers[nodeID]; cur != nil {
+			cur.status = UpdateStatusPayload{
+				Status:        selfupdate.StatusFailed,
+				TargetVersion: targetVersion,
+				Message:       err.Error(),
+				UpdatedAtUnix: time.Now().UTC().Unix(),
+			}
+		}
+		h.updateMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (h *Hub) TriggerUpdateAll(ctx context.Context) (triggered []int64, skipped []int64, errs map[int64]string) {
+	triggered = make([]int64, 0)
+	skipped = make([]int64, 0)
+	errs = make(map[int64]string)
+
+	targetVersion := h.getMasterVersion()
+	nodes, err := h.store.ListNodes(ctx)
+	if err != nil {
+		return triggered, skipped, errs
+	}
+	for _, n := range nodes {
+		if !h.IsNodeConnected(n.ID) || strings.TrimSpace(n.AgentVersion) == targetVersion {
+			skipped = append(skipped, n.ID)
+			continue
+		}
+		if uErr := h.TriggerNodeUpdate(ctx, n.ID, true); uErr != nil {
+			errs[n.ID] = uErr.Error()
+		} else {
+			triggered = append(triggered, n.ID)
+		}
+	}
+	return triggered, skipped, errs
+}
+
+func (h *Hub) maybeAutoUpdateNode(nodeID int64, agentVersion string) {
+	targetVersion := h.getMasterVersion()
+	if !selfupdate.IsReleaseVersion(targetVersion) {
+		return
+	}
+	av := strings.TrimSpace(agentVersion)
+	if av == "" || av == targetVersion || strings.Contains(strings.ToLower(av), "-test") {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if strings.EqualFold(h.store.GetSettingOrDefault(ctx, "auto_update_agents", "true"), "false") {
+		return
+	}
+
+	h.updateMu.Lock()
+	tr := h.updateTrackers[nodeID]
+	if tr != nil && tr.targetVersion == targetVersion {
+		if tr.status.Status == selfupdate.StatusDownloading || tr.status.Status == selfupdate.StatusVerifying || tr.status.Status == selfupdate.StatusRestarting {
+			h.updateMu.Unlock()
+			return
+		}
+		if tr.attempts >= 3 {
+			h.updateMu.Unlock()
+			return
+		}
+		backoff := time.Duration(tr.attempts) * 30 * time.Second
+		if backoff < 30*time.Second {
+			backoff = 30 * time.Second
+		}
+		if time.Since(tr.lastAttemptAt) < backoff {
+			h.updateMu.Unlock()
+			return
+		}
+	}
+	h.updateMu.Unlock()
+
+	if err := h.TriggerNodeUpdate(ctx, nodeID, false); err != nil {
+		h.updateMu.Lock()
+		cur := h.updateTrackers[nodeID]
+		if cur == nil || cur.targetVersion != targetVersion {
+			cur = &nodeUpdateTracker{targetVersion: targetVersion}
+			h.updateTrackers[nodeID] = cur
+		}
+		cur.attempts++
+		cur.lastAttemptAt = time.Now()
+		h.updateMu.Unlock()
 	}
 }
 
@@ -594,10 +890,22 @@ func (h *Hub) BuildSyncState(ctx context.Context, nodeID int64) (*SyncStatePaylo
 		})
 	}
 
+	engineAlias := strings.TrimSpace(h.store.GetSettingOrDefault(ctx, "engine_stealth_alias", "mg-engine"))
+	if engineAlias == "" {
+		engineAlias = "mg-engine"
+	}
+	antiBan := &AntiBanPolicy{
+		BlockPrivate:    !strings.EqualFold(h.store.GetSettingOrDefault(ctx, "antiban_block_private", "true"), "false"),
+		BlockBitTorrent: !strings.EqualFold(h.store.GetSettingOrDefault(ctx, "antiban_block_bittorrent", "true"), "false"),
+		BlockAbusePorts: !strings.EqualFold(h.store.GetSettingOrDefault(ctx, "antiban_block_abuse_ports", "true"), "false"),
+	}
+
 	return &SyncStatePayload{
 		NodeID:        nodeID,
 		Version:       time.Now().UTC().UnixNano(),
-		MasterVersion: version.Version,
+		MasterVersion: h.getMasterVersion(),
+		EngineAlias:   engineAlias,
+		AntiBan:       antiBan,
 		Inbounds:      syncInbounds,
 		Outbounds:     syncOutbounds,
 		RoutingRules:  syncRules,
@@ -635,7 +943,7 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ac := &agentConn{nodeID: node.ID, ws: ws}
+	ac := &agentConn{nodeID: node.ID, role: node.NodeRole, arch: "amd64", ws: ws}
 	h.mu.Lock()
 	if prev, exists := h.conns[node.ID]; exists {
 		prev.close()
@@ -760,6 +1068,24 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 					h.applyTunnelTelemetry(context.Background(), item)
 				}
 			}
+		case TypeUpdateStatus:
+			var up UpdateStatusPayload
+			if err := json.Unmarshal(env.Payload, &up); err == nil && up.Status != "" {
+				if up.UpdatedAtUnix == 0 {
+					up.UpdatedAtUnix = time.Now().UTC().Unix()
+				}
+				h.updateMu.Lock()
+				tr := h.updateTrackers[node.ID]
+				if tr == nil {
+					tr = &nodeUpdateTracker{targetVersion: up.TargetVersion}
+					h.updateTrackers[node.ID] = tr
+				}
+				tr.status = up
+				h.updateMu.Unlock()
+				if up.Status == selfupdate.StatusFailed && up.Message != "" {
+					_ = h.store.AppendNodeError(context.Background(), node.ID, "self-update failed: "+up.Message)
+				}
+			}
 		case TypeTestTunnelResult:
 			var resp TestTunnelResponsePayload
 			if err := json.Unmarshal(env.Payload, &resp); err == nil && resp.RequestID != "" {
@@ -804,6 +1130,29 @@ func (h *Hub) applyTunnelTelemetry(ctx context.Context, item TunnelTelemetryItem
 }
 
 func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPayload) {
+	if strings.TrimSpace(hb.AgentArch) != "" {
+		h.mu.Lock()
+		if c, ok := h.conns[nodeID]; ok && c != nil {
+			c.arch = strings.TrimSpace(hb.AgentArch)
+		}
+		h.mu.Unlock()
+	}
+	if hb.UpdateStatus != nil && hb.UpdateStatus.Status != "" {
+		h.updateMu.Lock()
+		tr := h.updateTrackers[nodeID]
+		if tr == nil {
+			tr = &nodeUpdateTracker{targetVersion: hb.UpdateStatus.TargetVersion}
+			h.updateTrackers[nodeID] = tr
+		}
+		tr.status = *hb.UpdateStatus
+		h.updateMu.Unlock()
+	}
+	if strings.TrimSpace(hb.AgentVersion) != "" && strings.TrimSpace(hb.AgentVersion) == h.getMasterVersion() {
+		h.updateMu.Lock()
+		delete(h.updateTrackers, nodeID)
+		h.updateMu.Unlock()
+	}
+
 	_ = h.store.UpdateNodeTelemetryFull(
 		ctx,
 		nodeID,
@@ -818,20 +1167,25 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 		hb.Errors,
 	)
 
-	needResync := false
+	nodesToResync := make(map[int64]bool)
 	for _, stat := range hb.PeerStats {
 		var hs *time.Time
 		if stat.LastHandshakeUnix > 0 {
 			t := time.Unix(stat.LastHandshakeUnix, 0).UTC()
 			hs = &t
 		}
-		_, autoDisabled, reason, clientName, err := h.store.ApplyClientTelemetryDetailed(ctx, stat.ClientID, stat.RxBytes, stat.TxBytes, stat.Online, hs)
+		_, autoDisabled, reason, clientName, err := h.store.ApplyClientInboundTelemetryDetailed(ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, stat.Online, hs)
 		if err != nil && !errors.Is(err, database.ErrNotFound) {
 			log.Printf("telemetry apply error for client %d: %v", stat.ClientID, err)
 			continue
 		}
 		if autoDisabled {
-			needResync = true
+			nodesToResync[nodeID] = true
+			if nIDs, nErr := h.store.ListNodeIDsForClient(ctx, stat.ClientID); nErr == nil {
+				for _, nid := range nIDs {
+					nodesToResync[nid] = true
+				}
+			}
 			if h.events != nil {
 				switch reason {
 				case "quota_reached":
@@ -869,8 +1223,11 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 		h.applyTunnelTelemetry(ctx, item)
 	}
 
-	if needResync {
-		_ = h.PushSyncState(ctx, nodeID)
+	for nid := range nodesToResync {
+		_ = h.PushSyncState(ctx, nid)
+	}
+	if strings.TrimSpace(hb.AgentVersion) != "" && strings.TrimSpace(hb.AgentVersion) != h.getMasterVersion() {
+		go h.maybeAutoUpdateNode(nodeID, hb.AgentVersion)
 	}
 }
 

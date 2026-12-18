@@ -80,26 +80,29 @@ type NodeEngineStatus struct {
 }
 
 type Node struct {
-	ID              int64            `json:"id"`
-	NodeUUID        string           `json:"node_uuid"`
-	Name            string           `json:"name"`
-	Host            string           `json:"host"`
-	NodeRole        string           `json:"node_role"`
-	AgentVersion    string           `json:"agent_version"`
-	CertFingerprint string           `json:"cert_fingerprint"`
-	Status          string           `json:"status"`
-	CPUUsage        float64          `json:"cpu_usage"`
-	RAMUsage        float64          `json:"ram_usage"`
-	DiskUsage       float64          `json:"disk_usage"`
-	NetRxRate       int64            `json:"net_rx_rate"`
-	NetTxRate       int64            `json:"net_tx_rate"`
-	ActiveClients   int              `json:"active_clients"`
-	ActiveTunnels   int              `json:"active_tunnels"`
-	EngineStatus    NodeEngineStatus `json:"engine_status"`
-	LastError       string           `json:"last_error"`
-	ErrorLogs       []string         `json:"error_logs"`
-	LastSeen        *time.Time       `json:"last_seen"`
-	CreatedAt       time.Time        `json:"created_at"`
+	ID                  int64            `json:"id"`
+	NodeUUID            string           `json:"node_uuid"`
+	Name                string           `json:"name"`
+	Host                string           `json:"host"`
+	NodeRole            string           `json:"node_role"`
+	AgentVersion        string           `json:"agent_version"`
+	CertFingerprint     string           `json:"cert_fingerprint"`
+	Status              string           `json:"status"`
+	CPUUsage            float64          `json:"cpu_usage"`
+	RAMUsage            float64          `json:"ram_usage"`
+	DiskUsage           float64          `json:"disk_usage"`
+	NetRxRate           int64            `json:"net_rx_rate"`
+	NetTxRate           int64            `json:"net_tx_rate"`
+	ActiveClients       int              `json:"active_clients"`
+	ActiveTunnels       int              `json:"active_tunnels"`
+	EngineStatus        NodeEngineStatus `json:"engine_status"`
+	UpdateStatus        string           `json:"update_status,omitempty"`
+	UpdateTargetVersion string           `json:"update_target_version,omitempty"`
+	UpdateMessage       string           `json:"update_message,omitempty"`
+	LastError           string           `json:"last_error"`
+	ErrorLogs           []string         `json:"error_logs"`
+	LastSeen            *time.Time       `json:"last_seen"`
+	CreatedAt           time.Time        `json:"created_at"`
 }
 
 type EnrollmentToken struct {
@@ -270,35 +273,74 @@ type InboundHost struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
+type ClientGroup struct {
+	ID                int64     `json:"id"`
+	Name              string    `json:"name"`
+	Color             string    `json:"color"`
+	Description       string    `json:"description"`
+	DefaultInboundIDs []int64   `json:"default_inbound_ids"`
+	ClientCount       int64     `json:"client_count"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+type ClientInbound struct {
+	ID              int64     `json:"id"`
+	ClientID        int64     `json:"client_id"`
+	InboundID       int64     `json:"inbound_id"`
+	InboundTag      string    `json:"inbound_tag,omitempty"`
+	InboundProtocol string    `json:"inbound_protocol,omitempty"`
+	NodeID          int64     `json:"node_id,omitempty"`
+	NodeName        string    `json:"node_name,omitempty"`
+	UUID            string    `json:"uuid,omitempty"`
+	Password        string    `json:"password,omitempty"`
+	WGPrivateKeyEnc string    `json:"-"`
+	WGPrivateKey    string    `json:"-"`
+	WGPublicKey     string    `json:"wg_public_key,omitempty"`
+	WGIP            string    `json:"wg_ip,omitempty"`
+	Flow            string    `json:"flow,omitempty"`
+	ConfigEnc       string    `json:"-"`
+	ConfigJSON      string    `json:"config_json,omitempty"`
+	LastRxBytes     int64     `json:"last_rx_bytes"`
+	LastTxBytes     int64     `json:"last_tx_bytes"`
+	Enabled         bool      `json:"enabled"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
 type Client struct {
-	ID                int64      `json:"id"`
-	AdminID           int64      `json:"admin_id"`
-	AdminUsername     string     `json:"admin_username,omitempty"`
-	InboundID         int64      `json:"inbound_id"`
-	InboundTag        string     `json:"inbound_tag,omitempty"`
-	InboundProtocol   string     `json:"inbound_protocol,omitempty"`
-	NodeID            int64      `json:"node_id,omitempty"`
-	NodeName          string     `json:"node_name,omitempty"`
-	EmailOrName       string     `json:"email_or_name"`
-	SubToken          string     `json:"sub_token"`
-	ConfigEnc         string     `json:"-"`
-	ConfigJSON        string     `json:"config_json"`
-	TrafficLimitBytes int64      `json:"traffic_limit_bytes"`
-	TrafficUsedBytes  int64      `json:"traffic_used_bytes"`
-	LastRxBytes       int64      `json:"last_rx_bytes"`
-	LastTxBytes       int64      `json:"last_tx_bytes"`
-	ExpiryTime        *time.Time `json:"expiry_time"`
-	OnHold            bool       `json:"on_hold"`
-	OnHoldDurationSec int64      `json:"on_hold_duration_sec"`
-	FirstConnectedAt  *time.Time `json:"first_connected_at"`
-	MaxDevices        int        `json:"max_devices"`
-	Online            bool       `json:"online"`
-	LastHandshake     *time.Time `json:"last_handshake"`
-	FlappingCount     int        `json:"flapping_count"`
-	Throttled         bool       `json:"throttled"`
-	Enabled           bool       `json:"enabled"`
-	DeletedAt         *time.Time `json:"deleted_at"`
-	CreatedAt         time.Time  `json:"created_at"`
+	ID                int64           `json:"id"`
+	AdminID           int64           `json:"admin_id"`
+	AdminUsername     string          `json:"admin_username,omitempty"`
+	InboundID         int64           `json:"inbound_id"`
+	InboundTag        string          `json:"inbound_tag,omitempty"`
+	InboundProtocol   string          `json:"inbound_protocol,omitempty"`
+	NodeID            int64           `json:"node_id,omitempty"`
+	NodeName          string          `json:"node_name,omitempty"`
+	GroupID           *int64          `json:"group_id"`
+	GroupName         string          `json:"group_name,omitempty"`
+	GroupColor        string          `json:"group_color,omitempty"`
+	Note              string          `json:"note"`
+	InboundIDs        []int64         `json:"inbound_ids,omitempty"`
+	AttachedInbounds  []ClientInbound `json:"attached_inbounds,omitempty"`
+	EmailOrName       string          `json:"email_or_name"`
+	SubToken          string          `json:"sub_token"`
+	ConfigEnc         string          `json:"-"`
+	ConfigJSON        string          `json:"config_json"`
+	TrafficLimitBytes int64           `json:"traffic_limit_bytes"`
+	TrafficUsedBytes  int64           `json:"traffic_used_bytes"`
+	LastRxBytes       int64           `json:"last_rx_bytes"`
+	LastTxBytes       int64           `json:"last_tx_bytes"`
+	ExpiryTime        *time.Time      `json:"expiry_time"`
+	OnHold            bool            `json:"on_hold"`
+	OnHoldDurationSec int64           `json:"on_hold_duration_sec"`
+	FirstConnectedAt  *time.Time      `json:"first_connected_at"`
+	MaxDevices        int             `json:"max_devices"`
+	Online            bool            `json:"online"`
+	LastHandshake     *time.Time      `json:"last_handshake"`
+	FlappingCount     int             `json:"flapping_count"`
+	Throttled         bool            `json:"throttled"`
+	Enabled           bool            `json:"enabled"`
+	DeletedAt         *time.Time      `json:"deleted_at"`
+	CreatedAt         time.Time       `json:"created_at"`
 }
 
 type TrafficPoint struct {
@@ -309,16 +351,19 @@ type TrafficPoint struct {
 }
 
 type DashboardInfo struct {
-	TotalUsers      int64          `json:"total_users"`
-	OnlineUsers     int64          `json:"online_users"`
-	DeletedClients  int64          `json:"deleted_clients"`
-	TotalTraffic    int64          `json:"total_traffic_bytes"`
-	OnlineNodes     int            `json:"online_nodes"`
-	TotalNodes      int            `json:"total_nodes"`
-	Nodes           []Node         `json:"nodes"`
-	NodePanels      []NodePanel    `json:"node_panels"`
-	Tunnels         []Tunnel       `json:"tunnels"`
-	TrafficTimeline []TrafficPoint `json:"traffic_timeline"`
+	MasterVersion    string         `json:"master_version"`
+	PanelUptimeSec   int64          `json:"panel_uptime_sec"`
+	AutoUpdateAgents bool           `json:"auto_update_agents"`
+	TotalUsers       int64          `json:"total_users"`
+	OnlineUsers      int64          `json:"online_users"`
+	DeletedClients   int64          `json:"deleted_clients"`
+	TotalTraffic     int64          `json:"total_traffic_bytes"`
+	OnlineNodes      int            `json:"online_nodes"`
+	TotalNodes       int            `json:"total_nodes"`
+	Nodes            []Node         `json:"nodes"`
+	NodePanels       []NodePanel    `json:"node_panels"`
+	Tunnels          []Tunnel       `json:"tunnels"`
+	TrafficTimeline  []TrafficPoint `json:"traffic_timeline"`
 }
 
 type Outbound struct {
@@ -383,19 +428,24 @@ type AuditLog struct {
 }
 
 type PanelSettings struct {
-	PanelDomain      string `json:"panel_domain"`
-	SubDomain        string `json:"sub_domain"`
-	EffectiveSubHost string `json:"effective_sub_host"`
-	EffectiveSubURL  string `json:"effective_sub_url"`
-	PanelPort        int    `json:"panel_port"`
-	SubPort          int    `json:"sub_port"`
-	GlobalDNS        string `json:"global_dns"`
-	PanelEnabled     bool   `json:"panel_enabled"`
-	SubTheme         string `json:"sub_theme"`
-	SubBrandTitle    string `json:"sub_brand_title"`
-	SubSupportURL    string `json:"sub_support_url"`
-	SubAnnouncement  string `json:"sub_announcement"`
-	AutoConfigProfile string `json:"autoconfig_default_profile"`
+	PanelDomain            string `json:"panel_domain"`
+	SubDomain              string `json:"sub_domain"`
+	EffectiveSubHost       string `json:"effective_sub_host"`
+	EffectiveSubURL        string `json:"effective_sub_url"`
+	PanelPort              int    `json:"panel_port"`
+	SubPort                int    `json:"sub_port"`
+	GlobalDNS              string `json:"global_dns"`
+	PanelEnabled           bool   `json:"panel_enabled"`
+	SubTheme               string `json:"sub_theme"`
+	SubBrandTitle          string `json:"sub_brand_title"`
+	SubSupportURL          string `json:"sub_support_url"`
+	SubAnnouncement        string `json:"sub_announcement"`
+	AutoConfigProfile      string `json:"autoconfig_default_profile"`
+	AutoUpdateAgents       bool   `json:"auto_update_agents"`
+	EngineStealthAlias     string `json:"engine_stealth_alias"`
+	AntiBanBlockPrivate    bool   `json:"antiban_block_private"`
+	AntiBanBlockBitTorrent bool   `json:"antiban_block_bittorrent"`
+	AntiBanBlockAbusePorts bool   `json:"antiban_block_abuse_ports"`
 }
 
 const (
@@ -453,6 +503,9 @@ type NotificationLog struct {
 type ExportedConfigItem struct {
 	Label           string `json:"label"`
 	HostID          string `json:"host_id,omitempty"`
+	InboundID       int64  `json:"inbound_id,omitempty"`
+	InboundTag      string `json:"inbound_tag,omitempty"`
+	Protocol        string `json:"protocol,omitempty"`
 	Address         string `json:"address,omitempty"`
 	Port            int    `json:"port,omitempty"`
 	Filename        string `json:"filename"`

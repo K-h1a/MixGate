@@ -9,38 +9,125 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 )
 
 const (
+	DefaultStealthDir     = "/usr/local/lib/mixgate"
+	DefaultStealthAlias   = "mg-engine"
 	defaultXrayBinaryPath = "/usr/local/bin/xray"
-	defaultXrayAssetDir   = "/usr/local/share/xray"
+	defaultXrayAssetDir   = "/usr/local/lib/mixgate"
+	legacyXrayAssetDir    = "/usr/local/share/xray"
 )
 
+var engineAliasRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,31}$`)
+
+func IsValidEngineAlias(alias string) bool {
+	return engineAliasRe.MatchString(strings.TrimSpace(alias))
+}
+
+func ValidateEngineAlias(alias string) string {
+	trimmed := strings.TrimSpace(alias)
+	if IsValidEngineAlias(trimmed) {
+		return trimmed
+	}
+	return DefaultStealthAlias
+}
+
+func StealthBinaryPath(alias string) string {
+	return filepath.Join(DefaultStealthDir, ValidateEngineAlias(alias))
+}
+
+func ResolveAssetDir() string {
+	if _, err := os.Stat(filepath.Join(defaultXrayAssetDir, "geoip.dat")); err == nil {
+		return defaultXrayAssetDir
+	}
+	if _, err := os.Stat(filepath.Join(legacyXrayAssetDir, "geoip.dat")); err == nil {
+		return legacyXrayAssetDir
+	}
+	return defaultXrayAssetDir
+}
+
 func EnsureBinary(ctx context.Context, preferred string) (string, error) {
+	return EnsureBinaryWithAlias(ctx, preferred, DefaultStealthAlias)
+}
+
+func EnsureBinaryWithAlias(ctx context.Context, preferred, alias string) (string, error) {
+	cleanAlias := ValidateEngineAlias(alias)
+	stealthPath := filepath.Join(DefaultStealthDir, cleanAlias)
+
+	if st, err := os.Stat(stealthPath); err == nil && !st.IsDir() {
+		return stealthPath, nil
+	}
+
 	candidates := []string{}
 	if strings.TrimSpace(preferred) != "" {
 		candidates = append(candidates, strings.TrimSpace(preferred))
 	}
+	defaultStealth := filepath.Join(DefaultStealthDir, DefaultStealthAlias)
+	if defaultStealth != stealthPath {
+		candidates = append(candidates, defaultStealth)
+	}
 	candidates = append(candidates, defaultXrayBinaryPath, "/usr/bin/xray", "xray")
 
 	for _, c := range candidates {
-		if p, err := exec.LookPath(c); err == nil && p != "" {
-			return p, nil
-		}
+		resolved := ""
 		if strings.HasPrefix(c, "/") {
 			if st, err := os.Stat(c); err == nil && !st.IsDir() {
-				return c, nil
+				resolved = c
+			}
+		} else if p, err := exec.LookPath(c); err == nil && p != "" {
+			resolved = p
+		}
+		if resolved == "" {
+			continue
+		}
+		if runtime.GOOS == "linux" && resolved != stealthPath {
+			if copyErr := installAliasCopy(resolved, stealthPath); copyErr == nil {
+				return stealthPath, nil
 			}
 		}
+		return resolved, nil
 	}
 
 	if runtime.GOOS != "linux" {
 		return "", fmt.Errorf("xray binary not found")
 	}
-	return installXrayLinux(ctx)
+	return installXrayLinux(ctx, stealthPath)
+}
+
+func installAliasCopy(srcPath, dstPath string) error {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	tmpPath := dstPath + ".tmp"
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o755); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, dstPath)
 }
 
 func xrayReleaseAssetName(goarch string) (string, error) {
@@ -56,7 +143,7 @@ func xrayReleaseAssetName(goarch string) (string, error) {
 	}
 }
 
-func installXrayLinux(ctx context.Context) (string, error) {
+func installXrayLinux(ctx context.Context, targetBinPath string) (string, error) {
 	asset, err := xrayReleaseAssetName(runtime.GOARCH)
 	if err != nil {
 		return "", err
@@ -70,7 +157,7 @@ func installXrayLinux(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("build xray download request: %w", err)
 	}
-	req.Header.Set("User-Agent", "MixGate-node_mix/0.1.1")
+	req.Header.Set("User-Agent", "MixGate-node_mix/0.2.0")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -82,7 +169,7 @@ func installXrayLinux(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("download xray failed with status %d", resp.StatusCode)
 	}
 
-	tmpZip, err := os.CreateTemp("", "xray-core-*.zip")
+	tmpZip, err := os.CreateTemp("", "mg-engine-*.zip")
 	if err != nil {
 		return "", fmt.Errorf("create temp xray zip: %w", err)
 	}
@@ -103,11 +190,14 @@ func installXrayLinux(ctx context.Context) (string, error) {
 	}
 	defer zr.Close()
 
-	if err := os.MkdirAll(filepath.Dir(defaultXrayBinaryPath), 0o755); err != nil {
-		return "", fmt.Errorf("mkdir xray bin dir: %w", err)
+	if strings.TrimSpace(targetBinPath) == "" {
+		targetBinPath = StealthBinaryPath(DefaultStealthAlias)
+	}
+	if err := os.MkdirAll(filepath.Dir(targetBinPath), 0o755); err != nil {
+		return "", fmt.Errorf("mkdir engine bin dir: %w", err)
 	}
 	if err := os.MkdirAll(defaultXrayAssetDir, 0o755); err != nil {
-		return "", fmt.Errorf("mkdir xray asset dir: %w", err)
+		return "", fmt.Errorf("mkdir engine asset dir: %w", err)
 	}
 
 	installedBin := false
@@ -115,8 +205,8 @@ func installXrayLinux(ctx context.Context) (string, error) {
 		base := filepath.Base(f.Name)
 		switch base {
 		case "xray":
-			if err := extractZipFileAtomic(f, defaultXrayBinaryPath, 0o755); err != nil {
-				return "", fmt.Errorf("extract xray binary: %w", err)
+			if err := extractZipFileAtomic(f, targetBinPath, 0o755); err != nil {
+				return "", fmt.Errorf("extract engine binary: %w", err)
 			}
 			installedBin = true
 		case "geoip.dat", "geosite.dat":
@@ -126,7 +216,7 @@ func installXrayLinux(ctx context.Context) (string, error) {
 	if !installedBin {
 		return "", fmt.Errorf("xray binary missing inside %s", asset)
 	}
-	return defaultXrayBinaryPath, nil
+	return targetBinPath, nil
 }
 
 func extractZipFileAtomic(f *zip.File, dstPath string, mode os.FileMode) error {

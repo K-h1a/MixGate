@@ -127,6 +127,7 @@ atomic_upgrade_tag() {
 
   rm -f "${backup_bin}"
   log_ok "Updated successfully: $("${BIN_PATH}" version)"
+  log_info "Connected node_mix and mixel agents will automatically sync to the new version when Auto-Update is enabled."
 }
 
 option_install_update() {
@@ -146,7 +147,7 @@ option_change_version() {
   else
     log_warn "Could not list GitHub releases automatically."
   fi
-  read -r -p "Enter target release tag (e.g. v1.0.0): " target_tag
+  read -r -p "Enter target release tag (e.g. v0.2.0): " target_tag
   if [[ -z "${target_tag}" ]]; then
     log_warn "Cancelled."
     return
@@ -206,6 +207,41 @@ option_set_sub_domain() {
   log_ok "Sub Link Domain synced with DB & GUI Settings."
 }
 
+option_reset_admin() {
+  printf "\n${BOLD}${CYAN}--- Current Panel Access Info ---${RESET}\n"
+  run_master_cli show-info || true
+  printf "\n"
+  read -r -p "New Super-Admin Username (press Enter to keep current): " new_user
+  read -r -s -p "New Super-Admin Password (min 8 chars, Enter to keep current): " new_pass
+  printf "\n"
+  read -r -p "Reset / Disable TOTP 2FA on Super-Admin? [y/N]: " reset_2fa
+  read -r -p "Clear Login Rate-Limit Bans? [y/N]: " clear_bans
+
+  local args=(reset-admin)
+  if [[ -n "${new_user}" ]]; then
+    args+=(--username "${new_user}")
+  fi
+  if [[ -n "${new_pass}" ]]; then
+    args+=(--password "${new_pass}")
+  fi
+  if [[ "${reset_2fa}" == "y" || "${reset_2fa}" == "Y" ]]; then
+    args+=(--reset-2fa)
+  fi
+  if [[ "${clear_bans}" == "y" || "${clear_bans}" == "Y" ]]; then
+    args+=(--clear-bans)
+  fi
+  if [[ "${#args[@]}" -eq 1 ]]; then
+    log_warn "No changes requested."
+    return
+  fi
+
+  run_master_cli "${args[@]}"
+  if [[ "${clear_bans}" == "y" || "${clear_bans}" == "Y" ]]; then
+    systemctl restart "${SERVICE_NAME}" || true
+    log_ok "Restarted ${SERVICE_NAME} to flush active login rate limits."
+  fi
+}
+
 option_toggle_service() {
   if systemctl is-active --quiet "${SERVICE_NAME}"; then
     systemctl stop "${SERVICE_NAME}"
@@ -217,7 +253,21 @@ option_toggle_service() {
   systemctl --no-pager -l status "${SERVICE_NAME}" || true
 }
 
+option_restart_service() {
+  log_info "Restarting ${SERVICE_NAME}..."
+  systemctl restart "${SERVICE_NAME}"
+  sleep 1
+  if systemctl is-active --quiet "${SERVICE_NAME}"; then
+    log_ok "MixGate Panel restarted and is active."
+  else
+    log_err "MixGate Panel failed to start after restart."
+  fi
+  systemctl --no-pager -l status "${SERVICE_NAME}" || true
+}
+
 option_debugger() {
+  printf "\n${BOLD}${CYAN}--- Panel Access Info ---${RESET}\n"
+  run_master_cli show-info || true
   printf "\n${BOLD}${CYAN}--- MixGate Master Diagnostics ---${RESET}\n"
   run_master_cli debug-check || true
   printf "\n${BOLD}${CYAN}--- Systemd Status ---${RESET}\n"
@@ -284,9 +334,11 @@ show_menu() {
   printf "  5) Obtain SSL Certificate for Panel Domain\n"
   printf "  6) Set Panel Domain\n"
   printf "  7) Set Sub Link Domain\n"
-  printf "  8) Start / Stop Panel\n"
-  printf "  9) Debugger\n"
-  printf " 10) Uninstall Panel\n"
+  printf "  8) Change Admin Username & Password\n"
+  printf "  9) Start / Stop Panel\n"
+  printf " 10) Restart Panel\n"
+  printf " 11) Debugger\n"
+  printf " 12) Uninstall Panel\n"
   printf "  0) Exit\n"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
 }
@@ -295,7 +347,7 @@ main() {
   require_root
   while true; do
     show_menu
-    read -r -p "Select an option [0-10]: " choice || exit 0
+    read -r -p "Select an option [0-12]: " choice || exit 0
     case "${choice}" in
       1) option_install_update ;;
       2) option_change_version ;;
@@ -304,9 +356,11 @@ main() {
       5) option_obtain_ssl ;;
       6) option_set_panel_domain ;;
       7) option_set_sub_domain ;;
-      8) option_toggle_service ;;
-      9) option_debugger ;;
-      10) option_uninstall ;;
+      8) option_reset_admin ;;
+      9) option_toggle_service ;;
+      10) option_restart_service ;;
+      11) option_debugger ;;
+      12) option_uninstall ;;
       0) exit 0 ;;
       *) log_warn "Invalid choice." ;;
     esac

@@ -3,6 +3,7 @@ import { NavLink } from 'react-router-dom';
 import {
   Activity,
   ArrowDownToLine,
+  ArrowRightLeft,
   ArrowUpFromLine,
   BookOpen,
   GitBranch,
@@ -48,6 +49,7 @@ const navItems: NavItemDef[] = [
   { key: 'outbound', to: '/outbounds', icon: ArrowUpFromLine, end: false },
   { key: 'routing', to: '/routing', icon: GitBranch, end: false },
   { key: 'nodes', to: '/nodes', icon: Server, end: false },
+  { key: 'migration', to: '/migration', icon: ArrowRightLeft, end: false },
   { key: 'settings', to: '/settings', icon: Settings, end: false },
   { key: 'docs', to: '/api-docs', icon: BookOpen, end: false },
 ];

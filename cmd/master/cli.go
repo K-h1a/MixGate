@@ -17,7 +17,9 @@ import (
 	"mixgate/internal/config"
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
+	"mixgate/internal/models"
 	"mixgate/internal/pki"
+	"mixgate/internal/subserver"
 	"mixgate/internal/tlsmgr"
 	"mixgate/internal/version"
 )
@@ -43,6 +45,10 @@ func runCLI(cfg *config.Config, args []string, stdout io.Writer) error {
 		return cliSetDomain(cfg, "sub_domain", args[1:], stdout)
 	case "issue-ssl":
 		return cliIssueSSL(cfg, args[1:], stdout)
+	case "reset-admin":
+		return cliResetAdmin(cfg, args[1:], stdout)
+	case "show-info":
+		return cliShowInfo(cfg, stdout)
 	case "debug-check":
 		return cliDebugCheck(cfg, stdout)
 	default:
@@ -232,6 +238,156 @@ func cliIssueSSL(cfg *config.Config, args []string, stdout io.Writer) error {
 		return err
 	}
 	_, _ = fmt.Fprintf(stdout, "SSL certificate issued via ACME for %s\n", targetDomain)
+	return nil
+}
+
+func findSuperAdmin(ctx context.Context, store *database.Store) (*models.Admin, error) {
+	admins, err := store.ListAdmins(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range admins {
+		if admins[i].Role == models.RoleSuperAdmin {
+			return &admins[i], nil
+		}
+	}
+	return nil, errors.New("super-admin account not found")
+}
+
+func resolvePanelDisplayURL(ctx context.Context, store *database.Store, cfg *config.Config, customPath string) string {
+	useTLS := subserver.TLSEnabled(ctx, store, cfg)
+	panelDomain := strings.TrimSpace(store.GetSettingOrDefault(ctx, "panel_domain", cfg.PanelDomain))
+	host := panelDomain
+	scheme := "http"
+	if useTLS && panelDomain != "" {
+		scheme = "https"
+	}
+	if host == "" {
+		host = strings.TrimSpace(cfg.PublicIP)
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	if (scheme == "http" && cfg.PanelPort == 80) || (scheme == "https" && cfg.PanelPort == 443) {
+		return fmt.Sprintf("%s://%s%s", scheme, host, customPath)
+	}
+	return fmt.Sprintf("%s://%s:%d%s", scheme, host, cfg.PanelPort, customPath)
+}
+
+func cliResetAdmin(cfg *config.Config, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("reset-admin", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	username := fs.String("username", "", "New super-admin username")
+	password := fs.String("password", "", "New super-admin password (min 8 chars)")
+	reset2FA := fs.Bool("reset-2fa", false, "Disable TOTP 2FA on super-admin")
+	clearBans := fs.Bool("clear-bans", false, "Clear login lockout bans")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	newUser := strings.TrimSpace(*username)
+	newPass := *password
+	if newUser == "" && newPass == "" && !*reset2FA && !*clearBans {
+		return errors.New("provide at least one of --username, --password, --reset-2fa, or --clear-bans")
+	}
+	if newUser != "" && (len(newUser) < 3 || len(newUser) > 64) {
+		return errors.New("username must be between 3 and 64 characters")
+	}
+	if newPass != "" && len(newPass) < 8 {
+		return errors.New("password must be at least 8 characters")
+	}
+
+	store, err := openStoreForCLI(cfg)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	applyDBSettingsToConfig(ctx, store, cfg)
+
+	super, err := findSuperAdmin(ctx, store)
+	if err != nil {
+		return err
+	}
+
+	if newUser != "" && newUser != super.Username {
+		super.Username = newUser
+		if err := store.UpdateAdmin(ctx, super); err != nil {
+			return fmt.Errorf("update super-admin username: %w", err)
+		}
+	}
+	if newPass != "" {
+		hash, err := crypto.HashPassword(newPass)
+		if err != nil {
+			return fmt.Errorf("hash password: %w", err)
+		}
+		if err := store.UpdateAdminPassword(ctx, super.ID, hash); err != nil {
+			return fmt.Errorf("update super-admin password: %w", err)
+		}
+	}
+	if *reset2FA {
+		if err := store.UpdateAdminTOTP(ctx, super.ID, "", false); err != nil {
+			return fmt.Errorf("reset 2fa: %w", err)
+		}
+	}
+	if *clearBans {
+		_ = store.SetSetting(ctx, "rate_limit_cleared_at", time.Now().UTC().Format(time.RFC3339), false)
+	}
+
+	_ = store.InsertAuditLog(ctx, &super.ID, "cli.reset_admin", "admin", strconv.FormatInt(super.ID, 10), "127.0.0.1", map[string]any{
+		"username":         super.Username,
+		"password_changed": newPass != "",
+		"reset_2fa":        *reset2FA,
+		"clear_bans":       *clearBans,
+	})
+
+	panelURL := resolvePanelDisplayURL(ctx, store, cfg, super.CustomPath)
+	_, _ = fmt.Fprintln(stdout, "Super-admin credentials updated successfully.")
+	_, _ = fmt.Fprintf(stdout, "Username    : %s\n", super.Username)
+	_, _ = fmt.Fprintf(stdout, "Secret Path : %s\n", super.CustomPath)
+	_, _ = fmt.Fprintf(stdout, "Panel URL   : %s\n", panelURL)
+	if *reset2FA {
+		_, _ = fmt.Fprintln(stdout, "2FA Status  : disabled")
+	}
+	if *clearBans {
+		_, _ = fmt.Fprintln(stdout, "Login Bans  : cleared (restart panel service to flush active memory locks)")
+	}
+	return nil
+}
+
+func cliShowInfo(cfg *config.Config, stdout io.Writer) error {
+	store, err := openStoreForCLI(cfg)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	applyDBSettingsToConfig(ctx, store, cfg)
+
+	super, err := findSuperAdmin(ctx, store)
+	if err != nil {
+		return err
+	}
+
+	panelURL := resolvePanelDisplayURL(ctx, store, cfg, super.CustomPath)
+	subURL := subserver.BaseURL(ctx, store, cfg)
+	tlsMode := store.GetSettingOrDefault(ctx, "ssl_mode", "none")
+
+	_, _ = fmt.Fprintf(stdout, "Version     : %s\n", version.Version)
+	_, _ = fmt.Fprintf(stdout, "Panel URL   : %s\n", panelURL)
+	_, _ = fmt.Fprintf(stdout, "Secret Path : %s\n", super.CustomPath)
+	_, _ = fmt.Fprintf(stdout, "Sub URL     : %s\n", subURL)
+	_, _ = fmt.Fprintf(stdout, "Panel Port  : %d\n", cfg.PanelPort)
+	_, _ = fmt.Fprintf(stdout, "Sub Port    : %d\n", cfg.SubPort)
+	_, _ = fmt.Fprintf(stdout, "Control Port: %d\n", cfg.ControlPort)
+	_, _ = fmt.Fprintf(stdout, "TLS Mode    : %s\n", tlsMode)
+	_, _ = fmt.Fprintf(stdout, "Super Admin : %s\n", super.Username)
+	_, _ = fmt.Fprintf(stdout, "2FA Enabled : %v\n", super.TOTPEnabled)
 	return nil
 }
 

@@ -28,6 +28,7 @@ import (
 	"mixgate/internal/netprobe"
 	"mixgate/internal/nodeagent/telemetry"
 	"mixgate/internal/pki"
+	"mixgate/internal/selfupdate"
 	"mixgate/internal/tunnelengine"
 	"mixgate/internal/version"
 )
@@ -177,11 +178,16 @@ type Agent struct {
 	tunnelMgr *tunnelengine.Manager
 	telemetry *telemetry.Collector
 
-	mu         sync.RWMutex
-	connected  bool
-	recentErrs []string
-	statusSrv  *http.Server
-	statusPath string
+	mu             sync.RWMutex
+	connected      bool
+	recentErrs     []string
+	statusSrv      *http.Server
+	statusPath     string
+	updateMu       sync.Mutex
+	updating       bool
+	updateStatus   *agenthub.UpdateStatusPayload
+	releaseBaseURL string
+	exitFn         func(int)
 }
 
 func NewAgent(dataDir string) (*Agent, error) {
@@ -213,12 +219,14 @@ func NewAgent(dataDir string) (*Agent, error) {
 	}
 
 	return &Agent{
-		dataDir:    dataDir,
-		cfg:        &cfg,
-		tlsConfig:  tlsCfg,
-		tunnelMgr:  tunnelengine.NewManager(dataDir),
-		telemetry:  telemetry.NewCollector(),
-		statusPath: filepath.Join(dataDir, "mixel.sock"),
+		dataDir:        dataDir,
+		cfg:            &cfg,
+		tlsConfig:      tlsCfg,
+		tunnelMgr:      tunnelengine.NewManager(dataDir),
+		telemetry:      telemetry.NewCollector(),
+		statusPath:     filepath.Join(dataDir, "mixel.sock"),
+		releaseBaseURL: selfupdate.DefaultReleaseBaseURL,
+		exitFn:         os.Exit,
 	}, nil
 }
 
@@ -426,15 +434,97 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 					Payload: respRaw,
 				})
 			}(netReq)
+
+		case agenthub.TypeSelfUpdate:
+			var upReq agenthub.SelfUpdatePayload
+			if err := json.Unmarshal(env.Payload, &upReq); err != nil {
+				continue
+			}
+			go a.handleSelfUpdate(ctx, upReq, sendEnvelope)
+
+		case agenthub.TypeRestartEngine:
+			go func(seq int64) {
+				a.tunnelMgr.StopAll()
+				_ = a.tunnelMgr.LoadPersistedState()
+				ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
+					Version: seq,
+					Success: true,
+					Message: "tunnel engine restarted",
+				})
+				_ = sendEnvelope(agenthub.Envelope{
+					Type:    agenthub.TypeSyncAck,
+					Seq:     seq,
+					Payload: ackRaw,
+				})
+			}(env.Seq)
 		}
+	}
+}
+
+func (a *Agent) handleSelfUpdate(ctx context.Context, req agenthub.SelfUpdatePayload, sendEnvelope func(agenthub.Envelope) error) {
+	a.updateMu.Lock()
+	if a.updating {
+		a.updateMu.Unlock()
+		return
+	}
+	a.updating = true
+	a.updateMu.Unlock()
+	defer func() {
+		a.updateMu.Lock()
+		a.updating = false
+		a.updateMu.Unlock()
+	}()
+
+	reportStatus := func(status, msg string) {
+		payload := agenthub.UpdateStatusPayload{
+			Status:        status,
+			TargetVersion: req.TargetVersion,
+			Message:       msg,
+			UpdatedAtUnix: time.Now().UTC().Unix(),
+		}
+		a.updateMu.Lock()
+		a.updateStatus = &payload
+		a.updateMu.Unlock()
+		raw, _ := json.Marshal(payload)
+		_ = sendEnvelope(agenthub.Envelope{
+			Type:    agenthub.TypeUpdateStatus,
+			Payload: raw,
+		})
+	}
+
+	err := selfupdate.ApplyUpdate(ctx, selfupdate.UpdateOptions{
+		BinaryName:     "mixel",
+		TargetVersion:  req.TargetVersion,
+		ExpectedSHA256: req.ExpectedSHA256,
+		MenuScriptPath: "/usr/local/bin/mixel",
+		ReleaseBaseURL: a.releaseBaseURL,
+		OnStatus:       reportStatus,
+	})
+	if err != nil {
+		a.recordError("self-update: " + err.Error())
+		return
+	}
+	time.Sleep(250 * time.Millisecond)
+	a.Stop()
+	if a.exitFn != nil {
+		a.exitFn(0)
 	}
 }
 
 func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	snap := a.telemetry.Sample()
 	tunStats := a.tunnelMgr.CollectTelemetry()
+	a.updateMu.Lock()
+	var upSt *agenthub.UpdateStatusPayload
+	if a.updateStatus != nil {
+		cp := *a.updateStatus
+		upSt = &cp
+	}
+	a.updateMu.Unlock()
+
 	hb := agenthub.HeartbeatPayload{
 		AgentVersion:      AgentVersion,
+		AgentArch:         runtime.GOARCH,
 		CPUUsage:          snap.CPUUsage,
 		RAMUsage:          snap.RAMUsage,
 		DiskUsage:         snap.DiskUsage,
@@ -444,8 +534,9 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		EngineStatus: models.NodeEngineStatus{
 			UptimeSec: snap.UptimeSec,
 		},
-		TunnelStats: tunStats,
-		Errors:      a.drainErrors(),
+		UpdateStatus: upSt,
+		TunnelStats:  tunStats,
+		Errors:       a.drainErrors(),
 	}
 	raw, _ := json.Marshal(hb)
 	return agenthub.Envelope{

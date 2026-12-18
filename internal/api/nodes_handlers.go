@@ -46,7 +46,76 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	if admin.Role != models.RoleSuperAdmin {
 		nodes = filterNodesForReseller(admin, nodes)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes})
+	if s.hub != nil {
+		s.hub.EnrichNodesWithUpdateState(nodes)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"nodes":          nodes,
+		"master_version": version.Version,
+	})
+}
+
+func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	var req struct {
+		Force bool `json:"force"`
+	}
+	_ = decodeJSON(r, &req)
+	if err := s.hub.TriggerNodeUpdate(r.Context(), id, true); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":         "dispatched",
+		"node_id":        id,
+		"target_version": version.Version,
+	})
+}
+
+func (s *Server) handleUpdateAllNodes(w http.ResponseWriter, r *http.Request) {
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
+		return
+	}
+	triggered, skipped, errs := s.hub.TriggerUpdateAll(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"target_version": version.Version,
+		"triggered":      triggered,
+		"skipped":        skipped,
+		"errors":         errs,
+	})
+}
+
+func (s *Server) handleRestartNodeEngine(w http.ResponseWriter, r *http.Request) {
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	var req struct {
+		Engine string `json:"engine"`
+	}
+	_ = decodeJSON(r, &req)
+	if err := s.hub.RestartNodeEngine(r.Context(), id, req.Engine); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "restarting",
+		"node_id": id,
+	})
 }
 
 func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request) {
@@ -214,6 +283,9 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 	if admin.Role != models.RoleSuperAdmin {
 		nodes = filterNodesForReseller(admin, nodes)
 	}
+	if s.hub != nil {
+		s.hub.EnrichNodesWithUpdateState(nodes)
+	}
 
 	onlineNodes := 0
 	for _, n := range nodes {
@@ -245,17 +317,29 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	uptimeSec := int64(0)
+	if !s.startedAt.IsZero() {
+		uptimeSec = int64(time.Since(s.startedAt).Seconds())
+		if uptimeSec < 1 {
+			uptimeSec = 1
+		}
+	}
+	autoUpdate := !strings.EqualFold(s.store.GetSettingOrDefault(r.Context(), "auto_update_agents", "true"), "false")
+
 	writeJSON(w, http.StatusOK, models.DashboardInfo{
-		TotalUsers:      totalUsers,
-		OnlineUsers:     onlineUsers,
-		DeletedClients:  deletedClients,
-		TotalTraffic:    totalTraffic,
-		OnlineNodes:     onlineNodes,
-		TotalNodes:      len(nodes),
-		Nodes:           nodes,
-		NodePanels:      nodePanels,
-		Tunnels:         tunnels,
-		TrafficTimeline: timeline,
+		MasterVersion:    version.Version,
+		PanelUptimeSec:   uptimeSec,
+		AutoUpdateAgents: autoUpdate,
+		TotalUsers:       totalUsers,
+		OnlineUsers:      onlineUsers,
+		DeletedClients:   deletedClients,
+		TotalTraffic:     totalTraffic,
+		OnlineNodes:      onlineNodes,
+		TotalNodes:       len(nodes),
+		Nodes:            nodes,
+		NodePanels:       nodePanels,
+		Tunnels:          tunnels,
+		TrafficTimeline:  timeline,
 	})
 }
 

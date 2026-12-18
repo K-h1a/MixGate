@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"mixgate/internal/agenthub"
 	"mixgate/internal/auth"
@@ -34,9 +35,12 @@ type Server struct {
 	hub     *agenthub.Hub
 	events  *events.Bus
 	hooks   *publicapi.WebhookDispatcher
-	tgBot   *telegrambot.Service
-	tlsMgr  *tlsmgr.Manager
-	pubAPI  *publicapi.Handler
+	tgBot     *telegrambot.Service
+	tlsMgr    *tlsmgr.Manager
+	pubAPI    *publicapi.Handler
+	startedAt time.Time
+	restartFn func()
+	migCache  *migrationPreviewCache
 }
 
 func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager, limiter *auth.RateLimiter, webFS fs.FS) *Server {
@@ -50,14 +54,16 @@ func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager,
 	tm := tlsmgr.New(store, dataDir)
 
 	srv := &Server{
-		cfg:     cfg,
-		store:   store,
-		authMgr: authMgr,
-		limiter: limiter,
-		webFS:   webFS,
-		events:  bus,
-		tgBot:   tg,
-		tlsMgr:  tm,
+		cfg:       cfg,
+		store:     store,
+		authMgr:   authMgr,
+		limiter:   limiter,
+		webFS:     webFS,
+		events:    bus,
+		tgBot:     tg,
+		tlsMgr:    tm,
+		startedAt: time.Now().UTC(),
+		migCache:  newMigrationPreviewCache(),
 	}
 	srv.pubAPI = publicapi.New(publicapi.Deps{
 		Store:                store,
@@ -92,6 +98,10 @@ func (s *Server) SetControlPlane(ca *pki.CA, hub *agenthub.Hub) {
 	if hub != nil {
 		hub.SetEventBus(s.events)
 	}
+}
+
+func (s *Server) SetRestartFunc(fn func()) {
+	s.restartFn = fn
 }
 
 func (s *Server) EventBus() *events.Bus {
@@ -185,7 +195,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/settings/backup/passphrase", superOnly(s.handleUpdateBackupPassphrase))
 	mux.Handle("GET /api/settings/backup/download", superOnly(s.handleDownloadBackup))
 	mux.Handle("POST /api/settings/backup/restore", superOnly(s.handleRestoreBackup))
+	mux.Handle("POST /api/settings/restart-panel", superOnly(s.handleRestartPanel))
 	mux.Handle("GET /api/audit-logs", superOnly(s.handleListAuditLogs))
+
+	mux.Handle("POST /api/migration/preview", superOnly(s.handleMigrationPreview))
+	mux.Handle("POST /api/migration/execute", superOnly(s.handleMigrationExecute))
 
 	mux.Handle("GET /api/api-keys", superOnly(s.handleListAPIKeys))
 	mux.Handle("POST /api/api-keys", superOnly(s.handleCreateAPIKey))
@@ -208,6 +222,9 @@ func (s *Server) Handler() http.Handler {
 		return p.CanManageNodes || p.CanViewStats || p.CanManageInbounds || p.CanManageOutbounds || p.CanManageRouting || p.CanCreateClient || len(p.AllowedNodes) > 0
 	}, s.handleListNodes))
 	mux.Handle("POST /api/nodes/enroll-token", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleCreateEnrollToken))
+	mux.Handle("POST /api/nodes/update-all", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateAllNodes))
+	mux.Handle("POST /api/nodes/{id}/update", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateNode))
+	mux.Handle("POST /api/nodes/{id}/restart-engine", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleRestartNodeEngine))
 	mux.Handle("DELETE /api/nodes/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleDeleteNode))
 
 	mux.Handle("GET /api/inbounds", withPerm(func(p models.AdminPermissions) bool {
@@ -228,10 +245,19 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/hosts/{id}/toggle", withPerm(func(p models.AdminPermissions) bool { return p.CanManageHosts || p.CanManageInbounds }, s.handleToggleHost))
 	mux.Handle("POST /api/hosts/reorder", withPerm(func(p models.AdminPermissions) bool { return p.CanManageHosts || p.CanManageInbounds }, s.handleReorderHosts))
 
+	mux.Handle("GET /api/client-groups", withPerm(func(p models.AdminPermissions) bool {
+		return p.CanCreateClient || p.CanEditClient || p.CanDeleteClient || p.CanViewStats
+	}, s.handleListClientGroups))
+	mux.Handle("POST /api/client-groups", withPerm(func(p models.AdminPermissions) bool { return p.CanCreateClient || p.CanEditClient }, s.handleCreateClientGroup))
+	mux.Handle("PATCH /api/client-groups/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanEditClient }, s.handleUpdateClientGroup))
+	mux.Handle("PUT /api/client-groups/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanEditClient }, s.handleUpdateClientGroup))
+	mux.Handle("DELETE /api/client-groups/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanDeleteClient || p.CanEditClient }, s.handleDeleteClientGroup))
+
 	mux.Handle("GET /api/clients", withPerm(func(p models.AdminPermissions) bool {
 		return p.CanCreateClient || p.CanEditClient || p.CanDeleteClient || p.CanViewStats
 	}, s.handleListClients))
 	mux.Handle("POST /api/clients", withPerm(func(p models.AdminPermissions) bool { return p.CanCreateClient }, s.handleCreateClient))
+	mux.Handle("POST /api/clients/bulk", withPerm(func(p models.AdminPermissions) bool { return p.CanEditClient || p.CanDeleteClient }, s.handleBulkClientAction))
 	mux.Handle("PATCH /api/clients/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanEditClient }, s.handleUpdateClient))
 	mux.Handle("PUT /api/clients/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanEditClient }, s.handleUpdateClient))
 	mux.Handle("POST /api/clients/{id}/reset-traffic", withPerm(func(p models.AdminPermissions) bool { return p.CanEditClient }, s.handleResetClientTraffic))

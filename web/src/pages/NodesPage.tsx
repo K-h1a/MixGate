@@ -10,6 +10,9 @@ import {
   Clock,
   Copy,
   Dice5,
+  DownloadCloud,
+  Eye,
+  EyeOff,
   Globe,
   Loader2,
   Lock,
@@ -17,6 +20,7 @@ import {
   Pencil,
   Plus,
   Radio,
+  RotateCw,
   Server,
   Shield,
   Terminal,
@@ -124,6 +128,9 @@ export function NodesPage() {
   const [copied, setCopied] = useState(false);
   const [enrollError, setEnrollError] = useState('');
   const [expandedNodeErr, setExpandedNodeErr] = useState<number | null>(null);
+  const [expandedMtlsNode, setExpandedMtlsNode] = useState<number | null>(null);
+  const [revealedFp, setRevealedFp] = useState<Record<number, boolean>>({});
+  const [nodeActionFeedback, setNodeActionFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [testingTunnelId, setTestingTunnelId] = useState<number | null>(null);
   const [tunnelTestResults, setTunnelTestResults] = useState<Record<number, TunnelTestResponse>>({});
@@ -191,6 +198,51 @@ export function NodesPage() {
       queryClient.invalidateQueries({ queryKey: ['tunnels'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     },
+  });
+
+  const updateNodeMutation = useMutation({
+    mutationFn: (id: number) => api.updateNode(id, true),
+    onSuccess: () => {
+      setNodeActionFeedback({ type: 'ok', text: t.nodes.updateDispatched });
+      queryClient.invalidateQueries({ queryKey: ['nodes'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
+    },
+    onError: (err) =>
+      setNodeActionFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Failed to dispatch update',
+      }),
+  });
+
+  const updateAllMutation = useMutation({
+    mutationFn: api.updateAllNodes,
+    onSuccess: (res) => {
+      const count = res.triggered?.length ?? 0;
+      setNodeActionFeedback({
+        type: 'ok',
+        text: `${t.nodes.updateDispatched} (${count})`,
+      });
+      queryClient.invalidateQueries({ queryKey: ['nodes'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
+    },
+    onError: (err) =>
+      setNodeActionFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Failed to update nodes',
+      }),
+  });
+
+  const restartEngineMutation = useMutation({
+    mutationFn: (id: number) => api.restartNodeEngine(id, 'all'),
+    onSuccess: () => {
+      setNodeActionFeedback({ type: 'ok', text: t.info.engineRestartSent });
+      queryClient.invalidateQueries({ queryKey: ['nodes'] });
+    },
+    onError: (err) =>
+      setNodeActionFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Failed to restart engine',
+      }),
   });
 
   const saveTunnelMutation = useMutation({
@@ -303,6 +355,13 @@ export function NodesPage() {
   };
 
   const allNodes = nodesQuery.data?.nodes ?? [];
+  const masterVersion = nodesQuery.data?.master_version ?? '';
+  const isNodeOutdated = (n: NodeServer) =>
+    Boolean(masterVersion && !masterVersion.includes('-dev') && n.agent_version && n.agent_version !== masterVersion);
+  const outdatedOnlineCount = useMemo(
+    () => allNodes.filter((n) => n.status === 'online' && isNodeOutdated(n)).length,
+    [allNodes, masterVersion],
+  );
   const vpnNodes = useMemo(() => allNodes.filter((n) => n.node_role !== 'mixel'), [allNodes]);
   const mixelNodes = useMemo(() => allNodes.filter((n) => n.node_role === 'mixel'), [allNodes]);
   const tunnels = tunnelsQuery.data?.tunnels ?? [];
@@ -465,6 +524,15 @@ export function NodesPage() {
 
   const renderNodeCard = (node: NodeServer, isMixel: boolean) => {
     const expanded = expandedNodeErr === node.id;
+    const mtlsOpen = expandedMtlsNode === node.id;
+    const fpVisible = Boolean(revealedFp[node.id]);
+    const outdated = isNodeOutdated(node);
+    const upStatus = node.update_status || '';
+    const isUpdating = upStatus === 'downloading' || upStatus === 'verifying' || upStatus === 'restarting';
+    const maskedFp = node.cert_fingerprint
+      ? `${node.cert_fingerprint.slice(0, 6)}••••••••••••${node.cert_fingerprint.slice(-4)}`
+      : '-';
+
     return (
       <Card key={node.id} className="p-4">
         <div className="flex items-start justify-between gap-3">
@@ -479,18 +547,27 @@ export function NodesPage() {
               {isMixel ? <Network className="h-4 w-4" /> : <Server className="h-4 w-4" />}
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-sm font-semibold text-ink">{node.name}</span>
                 <Badge tone={isMixel ? 'amber' : 'emerald'}>
                   {isMixel ? t.info.roleIranTunnel : t.info.roleNodeServer}
                 </Badge>
+                {upStatus === 'downloading' && <Badge tone="amber">{t.nodes.updatingBadge}</Badge>}
+                {upStatus === 'verifying' && <Badge tone="amber">{t.info.updateVerifying}</Badge>}
+                {upStatus === 'restarting' && <Badge tone="emerald">{t.nodes.restartingBadge}</Badge>}
+                {upStatus === 'failed' && <Badge tone="rose">{t.info.updateFailed}</Badge>}
+                {!isUpdating && outdated && (
+                  <Badge tone="amber">
+                    {t.nodes.updateAvailable}: {node.agent_version} → {masterVersion}
+                  </Badge>
+                )}
               </div>
               <div dir="ltr" className="font-mono text-xs text-inkMuted">
                 {node.host}
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <Badge tone={node.status === 'online' ? 'emerald' : 'rose'}>
               {node.status === 'online' ? t.online : t.offline}
             </Badge>
@@ -544,15 +621,77 @@ export function NodesPage() {
               {node.last_seen ? new Date(node.last_seen).toLocaleTimeString() : t.info.never}
             </code>
           </span>
-          <span>
-            {t.nodes.fingerprint}:{' '}
-            <code dir="ltr" className="font-mono text-emerald-600 dark:text-emerald-400">
-              {node.cert_fingerprint ? `${node.cert_fingerprint.slice(0, 12)}...` : '-'}
-            </code>
-          </span>
         </div>
 
-        <div className="mt-2.5">
+        {node.status === 'online' && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant={outdated ? 'primary' : 'secondary'}
+              disabled={updateNodeMutation.isPending || isUpdating}
+              onClick={() => updateNodeMutation.mutate(node.id)}
+            >
+              {isUpdating ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <DownloadCloud className="h-3.5 w-3.5" />
+              )}
+              {t.nodes.updateNow}
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={restartEngineMutation.isPending}
+              onClick={() => restartEngineMutation.mutate(node.id)}
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              {t.nodes.restartEngine}
+            </Button>
+          </div>
+        )}
+
+        <div className="mt-2.5 space-y-2">
+          <button
+            type="button"
+            onClick={() => setExpandedMtlsNode(mtlsOpen ? null : node.id)}
+            className="flex w-full items-center justify-between rounded-md border border-hairline bg-subtle px-3 py-1.5 text-xs text-inkSecondary hover:border-hairlineHover hover:text-ink"
+          >
+            <span className="flex items-center gap-1.5">
+              <Lock className="h-3.5 w-3.5 text-emerald-500" />
+              {t.nodes.mtlsDetails}
+            </span>
+            {mtlsOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          </button>
+          {mtlsOpen && (
+            <div className="rounded-md border border-hairline bg-panel p-2.5 text-[11px] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-inkMuted">{t.nodes.fingerprint}</span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setRevealedFp((prev) => ({ ...prev, [node.id]: !prev[node.id] }))}
+                  >
+                    {fpVisible ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    {fpVisible ? t.nodes.hide : t.nodes.reveal}
+                  </Button>
+                  {node.cert_fingerprint && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => handleCopy(node.cert_fingerprint)}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+              <div dir="ltr" className="break-all font-mono text-emerald-600 dark:text-emerald-400">
+                {fpVisible ? node.cert_fingerprint || '-' : maskedFp}
+              </div>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => setExpandedNodeErr(expanded ? null : node.id)}
@@ -594,7 +733,22 @@ export function NodesPage() {
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.nodes.title}</h1>
           <p className="mt-0.5 text-xs text-inkMuted">{t.nodes.subtitle}</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {outdatedOnlineCount > 0 && (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={updateAllMutation.isPending}
+              onClick={() => updateAllMutation.mutate()}
+            >
+              {updateAllMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <DownloadCloud className="h-3.5 w-3.5" />
+              )}
+              {t.nodes.updateAllNodes} ({outdatedOnlineCount})
+            </Button>
+          )}
           {tab === 'servers' && (
             <Button size="sm" onClick={() => openEnrollModal('node_mix')}>
               <Plus className="h-3.5 w-3.5" />
@@ -615,6 +769,18 @@ export function NodesPage() {
           )}
         </div>
       </div>
+
+      {nodeActionFeedback && (
+        <div
+          className={
+            nodeActionFeedback.type === 'ok'
+              ? 'rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-700 dark:text-emerald-400'
+              : 'rounded-md border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-600 dark:text-rose-400'
+          }
+        >
+          {nodeActionFeedback.text}
+        </div>
+      )}
 
       <div className="flex flex-wrap gap-1.5 border-b border-hairline pb-3">
         {(

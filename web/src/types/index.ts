@@ -43,6 +43,11 @@ export interface PanelSettings {
   sub_support_url: string;
   sub_announcement: string;
   autoconfig_default_profile: string;
+  auto_update_agents: boolean;
+  engine_stealth_alias: string;
+  antiban_block_private: boolean;
+  antiban_block_bittorrent: boolean;
+  antiban_block_abuse_ports: boolean;
 }
 
 export interface AuditLog {
@@ -91,6 +96,9 @@ export interface NodeServer {
   active_clients: number;
   active_tunnels: number;
   engine_status?: NodeEngineStatus;
+  update_status?: string;
+  update_target_version?: string;
+  update_message?: string;
   last_error: string;
   error_logs: string[];
   last_seen: string | null;
@@ -113,6 +121,9 @@ export interface TrafficPoint {
 }
 
 export interface DashboardInfo {
+  master_version: string;
+  panel_uptime_sec: number;
+  auto_update_agents: boolean;
   total_users: number;
   online_users: number;
   deleted_clients: number;
@@ -156,6 +167,36 @@ export interface Inbound {
   created_at: string;
 }
 
+export interface ClientGroup {
+  id: number;
+  name: string;
+  color: string;
+  description: string;
+  default_inbound_ids: number[];
+  client_count: number;
+  created_at: string;
+}
+
+export interface ClientInbound {
+  id: number;
+  client_id: number;
+  inbound_id: number;
+  inbound_tag?: string;
+  inbound_protocol?: InboundProtocol;
+  node_id?: number;
+  node_name?: string;
+  uuid?: string;
+  password?: string;
+  wg_public_key?: string;
+  wg_ip?: string;
+  flow?: string;
+  config_json?: string;
+  last_rx_bytes: number;
+  last_tx_bytes: number;
+  enabled: boolean;
+  created_at: string;
+}
+
 export interface ClientItem {
   id: number;
   admin_id: number;
@@ -165,6 +206,12 @@ export interface ClientItem {
   inbound_protocol?: InboundProtocol;
   node_id?: number;
   node_name?: string;
+  group_id: number | null;
+  group_name?: string;
+  group_color?: string;
+  note: string;
+  inbound_ids?: number[];
+  attached_inbounds?: ClientInbound[];
   email_or_name: string;
   sub_token: string;
   config_json: string;
@@ -189,6 +236,9 @@ export interface ClientItem {
 export interface ExportedConfigItem {
   label: string;
   host_id?: string;
+  inbound_id?: number;
+  inbound_tag?: string;
+  protocol?: InboundProtocol | string;
   address?: string;
   port?: number;
   filename: string;
@@ -198,6 +248,69 @@ export interface ExportedConfigItem {
   remote_panel_name?: string;
   remote_panel_type?: string;
   remote_protocol?: string;
+}
+
+export type MigrationSourcePanel = '3xui' | 'pasarguard' | 'marzban' | 'hiddify' | 'generic';
+export type MigrationConflictPolicy = 'skip' | 'merge' | 'overwrite';
+export type MigrationImportMode = 'inbounds_and_clients' | 'clients_only';
+
+export interface MigratedInboundPreview {
+  source_id: string;
+  tag: string;
+  protocol: string;
+  engine: string;
+  listen_port: number;
+  enabled: boolean;
+  warnings?: string[];
+}
+
+export interface MigratedClientPreview {
+  username: string;
+  sub_token?: string;
+  traffic_limit_bytes: number;
+  traffic_used_bytes: number;
+  expiry_time?: string | null;
+  on_hold: boolean;
+  on_hold_duration_sec: number;
+  enabled: boolean;
+  note?: string;
+  inbounds: {
+    source_inbound_id: string;
+    source_inbound_tag: string;
+    protocol: string;
+    uuid?: string;
+    password?: string;
+  }[];
+}
+
+export interface MigrationPreviewResponse {
+  preview_id: string;
+  source_panel: string;
+  stats: {
+    inbound_count: number;
+    client_count: number;
+    active_client_count: number;
+    orphaned_traffic_rows: number;
+    total_traffic_bytes: number;
+  };
+  inbounds: MigratedInboundPreview[];
+  sample_clients: MigratedClientPreview[];
+  existing_conflicts: number;
+  conflict_names: string[];
+  warnings: string[];
+}
+
+export interface MigrationExecuteReport {
+  inbounds_created: number;
+  inbounds_skipped: number;
+  clients_imported: number;
+  clients_merged: number;
+  clients_overwritten: number;
+  clients_skipped: number;
+  group_id?: number;
+  group_name?: string;
+  affected_node_ids: number[];
+  errors: string[];
 }
 
 export interface RemoteClientBinding {

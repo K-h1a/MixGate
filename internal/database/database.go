@@ -53,6 +53,7 @@ func Open(dbPath string, enc *crypto.Encryptor) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
+	_ = store.backfillClientInbounds(context.Background())
 	return store, nil
 }
 

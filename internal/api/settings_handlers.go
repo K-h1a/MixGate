@@ -4,23 +4,30 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"mixgate/internal/models"
+	"mixgate/internal/nodeagent/xray"
 	"mixgate/internal/subserver"
 )
 
 type updateSettingsRequest struct {
-	PanelDomain       string  `json:"panel_domain"`
-	SubDomain         string  `json:"sub_domain"`
-	PanelPort         int     `json:"panel_port"`
-	SubPort           int     `json:"sub_port"`
-	GlobalDNS         string  `json:"global_dns"`
-	PanelEnabled      bool    `json:"panel_enabled"`
-	SubTheme          string  `json:"sub_theme"`
-	SubBrandTitle     *string `json:"sub_brand_title"`
-	SubSupportURL     *string `json:"sub_support_url"`
-	SubAnnouncement   *string `json:"sub_announcement"`
-	AutoConfigProfile *string `json:"autoconfig_default_profile"`
+	PanelDomain            string  `json:"panel_domain"`
+	SubDomain              string  `json:"sub_domain"`
+	PanelPort              int     `json:"panel_port"`
+	SubPort                int     `json:"sub_port"`
+	GlobalDNS              string  `json:"global_dns"`
+	PanelEnabled           bool    `json:"panel_enabled"`
+	SubTheme               string  `json:"sub_theme"`
+	SubBrandTitle          *string `json:"sub_brand_title"`
+	SubSupportURL          *string `json:"sub_support_url"`
+	SubAnnouncement        *string `json:"sub_announcement"`
+	AutoConfigProfile      *string `json:"autoconfig_default_profile"`
+	AutoUpdateAgents       *bool   `json:"auto_update_agents"`
+	EngineStealthAlias     *string `json:"engine_stealth_alias"`
+	AntiBanBlockPrivate    *bool   `json:"antiban_block_private"`
+	AntiBanBlockBitTorrent *bool   `json:"antiban_block_bittorrent"`
+	AntiBanBlockAbusePorts *bool   `json:"antiban_block_abuse_ports"`
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +44,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	subSupport := s.store.GetSettingOrDefault(ctx, "sub_support_url", "")
 	subAnnouncement := s.store.GetSettingOrDefault(ctx, "sub_announcement", "")
 	autoProfile := s.store.GetSettingOrDefault(ctx, "autoconfig_default_profile", "balanced")
+	autoUpdateAgents := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "auto_update_agents", "true"), "false")
+	engineAlias := xray.ValidateEngineAlias(s.store.GetSettingOrDefault(ctx, "engine_stealth_alias", xray.DefaultStealthAlias))
+	antiBanPrivate := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "antiban_block_private", "true"), "false")
+	antiBanTorrent := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "antiban_block_bittorrent", "true"), "false")
+	antiBanPorts := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "antiban_block_abuse_ports", "true"), "false")
 
 	panelPort, err := strconv.Atoi(panelPortStr)
 	if err != nil || panelPort <= 0 {
@@ -52,19 +64,24 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	effectiveURL := subserver.ResolveSubURL(subDomain, panelDomain, s.cfg.PublicIP, subPort, useTLS)
 
 	settings := models.PanelSettings{
-		PanelDomain:       panelDomain,
-		SubDomain:         subDomain,
-		EffectiveSubHost:  effectiveHost,
-		EffectiveSubURL:   effectiveURL,
-		PanelPort:         panelPort,
-		SubPort:           subPort,
-		GlobalDNS:         globalDNS,
-		PanelEnabled:      panelEnabledStr != "false",
-		SubTheme:          subTheme,
-		SubBrandTitle:     subBrand,
-		SubSupportURL:     subSupport,
-		SubAnnouncement:   subAnnouncement,
-		AutoConfigProfile: autoProfile,
+		PanelDomain:            panelDomain,
+		SubDomain:              subDomain,
+		EffectiveSubHost:       effectiveHost,
+		EffectiveSubURL:        effectiveURL,
+		PanelPort:              panelPort,
+		SubPort:                subPort,
+		GlobalDNS:              globalDNS,
+		PanelEnabled:           panelEnabledStr != "false",
+		SubTheme:               subTheme,
+		SubBrandTitle:          subBrand,
+		SubSupportURL:          subSupport,
+		SubAnnouncement:        subAnnouncement,
+		AutoConfigProfile:      autoProfile,
+		AutoUpdateAgents:       autoUpdateAgents,
+		EngineStealthAlias:     engineAlias,
+		AntiBanBlockPrivate:    antiBanPrivate,
+		AntiBanBlockBitTorrent: antiBanTorrent,
+		AntiBanBlockAbusePorts: antiBanPorts,
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -120,6 +137,34 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		updates["autoconfig_default_profile"] = prof
 	}
+	needNodeSync := false
+	if req.AutoUpdateAgents != nil {
+		updates["auto_update_agents"] = strconv.FormatBool(*req.AutoUpdateAgents)
+	}
+	if req.EngineStealthAlias != nil {
+		alias := strings.TrimSpace(*req.EngineStealthAlias)
+		if alias == "" {
+			alias = xray.DefaultStealthAlias
+		}
+		if !xray.IsValidEngineAlias(alias) {
+			writeError(w, http.StatusBadRequest, "engine_stealth_alias must be 1-32 alphanumeric/hyphen characters")
+			return
+		}
+		updates["engine_stealth_alias"] = alias
+		needNodeSync = true
+	}
+	if req.AntiBanBlockPrivate != nil {
+		updates["antiban_block_private"] = strconv.FormatBool(*req.AntiBanBlockPrivate)
+		needNodeSync = true
+	}
+	if req.AntiBanBlockBitTorrent != nil {
+		updates["antiban_block_bittorrent"] = strconv.FormatBool(*req.AntiBanBlockBitTorrent)
+		needNodeSync = true
+	}
+	if req.AntiBanBlockAbusePorts != nil {
+		updates["antiban_block_abuse_ports"] = strconv.FormatBool(*req.AntiBanBlockAbusePorts)
+		needNodeSync = true
+	}
 
 	for key, val := range updates {
 		if err := s.store.SetSetting(ctx, key, val, false); err != nil {
@@ -128,7 +173,24 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if needNodeSync && s.hub != nil {
+		go s.hub.PushSyncStateAll(ctx)
+	}
+
 	s.handleGetSettings(w, r)
+}
+
+func (s *Server) handleRestartPanel(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "restarting"})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	if s.restartFn != nil {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			s.restartFn()
+		}()
+	}
 }
 
 func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {

@@ -364,10 +364,56 @@ func buildWGBridgeInbound(inboundID int64) map[string]any {
 	}
 }
 
+func BuildAntiBanRules(policy *agenthub.AntiBanPolicy) []map[string]any {
+	if policy == nil {
+		return nil
+	}
+	rules := make([]map[string]any, 0, 3)
+	if policy.BlockPrivate {
+		rules = append(rules, map[string]any{
+			"type": "field",
+			"ip": []string{
+				"geoip:private",
+				"10.0.0.0/8",
+				"172.16.0.0/12",
+				"192.168.0.0/16",
+				"100.64.0.0/10",
+				"169.254.0.0/16",
+				"fc00::/7",
+			},
+			"outboundTag": "block",
+		})
+	}
+	if policy.BlockBitTorrent {
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"protocol":    []string{"bittorrent"},
+			"outboundTag": "block",
+		})
+	}
+	if policy.BlockAbusePorts {
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"port":        "25,465,587,2525,3544",
+			"outboundTag": "block",
+		})
+	}
+	return rules
+}
+
 func buildIsolatedRoutingRules(
 	inbounds []agenthub.SyncInbound,
 	enabledOutbounds map[int64]bool,
 	rules []agenthub.SyncRoutingRule,
+) ([]map[string]any, []map[string]any) {
+	return buildIsolatedRoutingRulesWithPolicy(inbounds, enabledOutbounds, rules, nil)
+}
+
+func buildIsolatedRoutingRulesWithPolicy(
+	inbounds []agenthub.SyncInbound,
+	enabledOutbounds map[int64]bool,
+	rules []agenthub.SyncRoutingRule,
+	policy *agenthub.AntiBanPolicy,
 ) ([]map[string]any, []map[string]any) {
 	inboundByID := make(map[int64]agenthub.SyncInbound, len(inbounds))
 	for _, inb := range inbounds {
@@ -384,6 +430,7 @@ func buildIsolatedRoutingRules(
 			"outboundTag": "api",
 		},
 	}
+	xrayRules = append(xrayRules, BuildAntiBanRules(policy)...)
 
 	for _, rule := range rules {
 		if !rule.Enabled {

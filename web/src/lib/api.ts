@@ -8,6 +8,7 @@ import type {
   AutoConfigProfile,
   BotAPIKey,
   ClientExportResponse,
+  ClientGroup,
   ClientItem,
   DashboardInfo,
   EnrollTokenResponse,
@@ -17,6 +18,11 @@ import type {
   Inbound,
   InboundHost,
   InboundProtocol,
+  MigrationConflictPolicy,
+  MigrationExecuteReport,
+  MigrationImportMode,
+  MigrationPreviewResponse,
+  MigrationSourcePanel,
   NodePanel,
   NodePanelAuthMode,
   NodePanelProbeSnapshot,
@@ -208,11 +214,26 @@ export const api = {
     sub_support_url?: string;
     sub_announcement?: string;
     autoconfig_default_profile?: string;
+    auto_update_agents?: boolean;
+    engine_stealth_alias?: string;
+    antiban_block_private?: boolean;
+    antiban_block_bittorrent?: boolean;
+    antiban_block_abuse_ports?: boolean;
   }) =>
     request<{ settings: PanelSettings; public_ip?: string }>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+
+  restartPanel: () =>
+    request<{ status: string }>('/api/settings/restart-panel', {
+      method: 'POST',
+    }),
+
+  healthCheck: async () => {
+    const res = await fetch(`${getBasePath()}/api/health`, { credentials: 'include' });
+    return res.ok;
+  },
 
   listAuditLogs: (limit = 50, offset = 0, search = '') => {
     const qs = new URLSearchParams({ limit: String(limit), offset: String(offset) });
@@ -222,12 +243,30 @@ export const api = {
 
   dashboardInfo: () => request<DashboardInfo>('/api/dashboard/info'),
 
-  listNodes: () => request<{ nodes: NodeServer[] }>('/api/nodes'),
+  listNodes: () => request<{ nodes: NodeServer[]; master_version?: string }>('/api/nodes'),
 
   createEnrollToken: (payload: { node_name: string; target_type?: string }) =>
     request<EnrollTokenResponse>('/api/nodes/enroll-token', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  updateNode: (id: number, force = true) =>
+    request<{ status: string; node_id: number; target_version: string }>(`/api/nodes/${id}/update`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+
+  updateAllNodes: () =>
+    request<{ target_version: string; triggered: number[]; skipped: number[]; errors: Record<string, string> }>(
+      '/api/nodes/update-all',
+      { method: 'POST' },
+    ),
+
+  restartNodeEngine: (id: number, engine = 'all') =>
+    request<{ status: string; node_id: number }>(`/api/nodes/${id}/restart-engine`, {
+      method: 'POST',
+      body: JSON.stringify({ engine }),
     }),
 
   deleteNode: (id: number) =>
@@ -362,18 +401,60 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  listClients: (params?: { node_id?: number; inbound_id?: number; status?: string; search?: string }) => {
+  listClientGroups: () => request<{ groups: ClientGroup[] }>('/api/client-groups'),
+
+  createClientGroup: (payload: {
+    name: string;
+    color?: string;
+    description?: string;
+    default_inbound_ids?: number[];
+  }) =>
+    request<{ group: ClientGroup }>('/api/client-groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateClientGroup: (
+    id: number,
+    payload: {
+      name?: string;
+      color?: string;
+      description?: string;
+      default_inbound_ids?: number[];
+    },
+  ) =>
+    request<{ group: ClientGroup }>(`/api/client-groups/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteClientGroup: (id: number) =>
+    request<{ status: string }>(`/api/client-groups/${id}`, { method: 'DELETE' }),
+
+  listClients: (params?: {
+    node_id?: number;
+    inbound_id?: number;
+    group_id?: number;
+    status?: string;
+    q?: string;
+    search?: string;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.node_id) qs.set('node_id', String(params.node_id));
     if (params?.inbound_id) qs.set('inbound_id', String(params.inbound_id));
+    if (params?.group_id) qs.set('group_id', String(params.group_id));
     if (params?.status) qs.set('status', params.status);
-    if (params?.search) qs.set('search', params.search);
+    const q = params?.q ?? params?.search;
+    if (q) qs.set('q', q);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<{ clients: ClientItem[] }>(`/api/clients${suffix}`);
   },
 
   createClient: (payload: {
-    inbound_id: number;
+    inbound_id?: number;
+    inbound_ids?: number[];
+    group_id?: number | null;
+    note?: string;
     email_or_name: string;
     traffic_limit_bytes: number;
     expiry_time?: string;
@@ -390,6 +471,9 @@ export const api = {
   updateClient: (
     id: number,
     payload: {
+      inbound_ids?: number[];
+      group_id?: number | null;
+      note?: string;
       email_or_name?: string;
       traffic_limit_bytes?: number;
       expiry_time?: string;
@@ -401,6 +485,29 @@ export const api = {
   ) =>
     request<{ client: ClientItem }>(`/api/clients/${id}`, {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  bulkClientAction: (payload: {
+    action:
+      | 'attach_inbounds'
+      | 'detach_inbounds'
+      | 'adjust_expiry'
+      | 'adjust_traffic'
+      | 'set_group'
+      | 'enable'
+      | 'disable'
+      | 'reset_traffic'
+      | 'delete';
+    client_ids?: number[];
+    group_id?: number;
+    inbound_ids?: number[];
+    days?: number;
+    traffic_gb?: number;
+    target_group_id?: number | null;
+  }) =>
+    request<{ action: string; affected: number; skipped: number }>('/api/clients/bulk', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 
@@ -964,6 +1071,66 @@ export const api = {
     }
     return data as { status: string };
   },
+
+  migrationPreviewFile: async (
+    sourcePanel: MigrationSourcePanel,
+    file: File,
+  ): Promise<MigrationPreviewResponse> => {
+    const fd = new FormData();
+    fd.append('source_panel', sourcePanel);
+    fd.append('file', file);
+    const headers = new Headers();
+    const csrf = getCsrfToken();
+    if (csrf) {
+      headers.set('X-CSRF-Token', csrf);
+    }
+    const res = await fetch(`${getBasePath()}/api/migration/preview`, {
+      method: 'POST',
+      headers,
+      body: fd,
+      credentials: 'include',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new ApiError(
+        typeof data.error === 'string' ? data.error : `Preview failed (${res.status})`,
+        res.status,
+      );
+    }
+    return data as MigrationPreviewResponse;
+  },
+
+  migrationPreviewLive: (payload: {
+    source_panel: MigrationSourcePanel;
+    node_panel_id?: number;
+    base_url?: string;
+    base_path?: string;
+    auth_mode?: string;
+    token?: string;
+    username?: string;
+    password?: string;
+    totp_secret?: string;
+    insecure_tls?: boolean;
+    raw_content?: string;
+  }) =>
+    request<MigrationPreviewResponse>('/api/migration/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  migrationExecute: (payload: {
+    preview_id: string;
+    target_node_ids?: number[];
+    import_mode: MigrationImportMode;
+    target_inbound_ids?: number[];
+    conflict_policy: MigrationConflictPolicy;
+    group_id?: number | null;
+    create_group_name?: string;
+  }) =>
+    request<{ report: MigrationExecuteReport }>('/api/migration/execute', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   getOpenAPISpec: () => request<OpenAPISpec>('/api/openapi.json'),
 };

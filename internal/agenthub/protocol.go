@@ -22,6 +22,9 @@ const (
 	TypeProbeNetworkResult = "PROBE_NETWORK_RESULT"
 	TypeTestTunnel         = "TEST_TUNNEL"
 	TypeTestTunnelResult   = "TEST_TUNNEL_RESULT"
+	TypeSelfUpdate         = "SELF_UPDATE"
+	TypeUpdateStatus       = "UPDATE_STATUS"
+	TypeRestartEngine      = "RESTART_ENGINE"
 )
 
 type Envelope struct {
@@ -37,11 +40,35 @@ func IsAllowedMessageType(msgType string) bool {
 		TypeTestOutbound, TypeTestOutboundResult,
 		TypeSyncTunnels, TypeTunnelTelemetry,
 		TypeProbeNetwork, TypeProbeNetworkResult,
-		TypeTestTunnel, TypeTestTunnelResult:
+		TypeTestTunnel, TypeTestTunnelResult,
+		TypeSelfUpdate, TypeUpdateStatus, TypeRestartEngine:
 		return true
 	default:
 		return false
 	}
+}
+
+type AntiBanPolicy struct {
+	BlockPrivate    bool `json:"block_private"`
+	BlockBitTorrent bool `json:"block_bittorrent"`
+	BlockAbusePorts bool `json:"block_abuse_ports"`
+}
+
+type SelfUpdatePayload struct {
+	TargetVersion  string `json:"target_version"`
+	ExpectedSHA256 string `json:"expected_sha256"`
+	Force          bool   `json:"force,omitempty"`
+}
+
+type UpdateStatusPayload struct {
+	Status        string `json:"status"`
+	TargetVersion string `json:"target_version,omitempty"`
+	Message       string `json:"message,omitempty"`
+	UpdatedAtUnix int64  `json:"updated_at_unix,omitempty"`
+}
+
+type RestartEnginePayload struct {
+	Engine string `json:"engine,omitempty"`
 }
 
 type SyncClient struct {
@@ -93,6 +120,8 @@ type SyncStatePayload struct {
 	NodeID        int64             `json:"node_id"`
 	Version       int64             `json:"version"`
 	MasterVersion string            `json:"master_version,omitempty"`
+	EngineAlias   string            `json:"engine_alias,omitempty"`
+	AntiBan       *AntiBanPolicy    `json:"anti_ban,omitempty"`
 	Inbounds      []SyncInbound     `json:"inbounds"`
 	Outbounds     []SyncOutbound    `json:"outbounds,omitempty"`
 	RoutingRules  []SyncRoutingRule `json:"routing_rules,omitempty"`
@@ -125,18 +154,20 @@ type FlappingEvent struct {
 }
 
 type HeartbeatPayload struct {
-	AgentVersion      string                `json:"agent_version"`
-	CPUUsage          float64               `json:"cpu_usage"`
-	RAMUsage          float64               `json:"ram_usage"`
-	DiskUsage         float64               `json:"disk_usage"`
-	NetRxRate         int64                 `json:"net_rx_rate"`
-	NetTxRate         int64                 `json:"net_tx_rate"`
+	AgentVersion      string                  `json:"agent_version"`
+	AgentArch         string                  `json:"agent_arch,omitempty"`
+	CPUUsage          float64                 `json:"cpu_usage"`
+	RAMUsage          float64                 `json:"ram_usage"`
+	DiskUsage         float64                 `json:"disk_usage"`
+	NetRxRate         int64                   `json:"net_rx_rate"`
+	NetTxRate         int64                   `json:"net_tx_rate"`
 	ActiveConnections int                     `json:"active_connections"`
 	EngineStatus      models.NodeEngineStatus `json:"engine_status"`
+	UpdateStatus      *UpdateStatusPayload    `json:"update_status,omitempty"`
 	PeerStats         []PeerTrafficStat       `json:"peer_stats"`
-	TunnelStats       []TunnelTelemetryItem `json:"tunnel_stats,omitempty"`
-	FlappingEvents    []FlappingEvent       `json:"flapping_events,omitempty"`
-	Errors            []string              `json:"errors,omitempty"`
+	TunnelStats       []TunnelTelemetryItem   `json:"tunnel_stats,omitempty"`
+	FlappingEvents    []FlappingEvent         `json:"flapping_events,omitempty"`
+	Errors            []string                `json:"errors,omitempty"`
 }
 
 type SyncTunnelItem struct {

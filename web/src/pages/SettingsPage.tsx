@@ -75,6 +75,11 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [globalDns, setGlobalDns] = useState('1.1.1.1, 8.8.8.8');
   const [panelEnabled, setPanelEnabled] = useState(true);
   const [autoProfile, setAutoProfile] = useState('hybrid_wg_reality');
+  const [autoUpdateAgents, setAutoUpdateAgents] = useState(true);
+  const [engineStealthAlias, setEngineStealthAlias] = useState('mg-engine');
+  const [antiBanPrivate, setAntiBanPrivate] = useState(true);
+  const [antiBanTorrent, setAntiBanTorrent] = useState(true);
+  const [antiBanPorts, setAntiBanPorts] = useState(true);
 
   const [subTheme, setSubTheme] = useState<SubTheme>('carbon_dark');
   const [subBrandTitle, setSubBrandTitle] = useState('MixGate');
@@ -207,6 +212,11 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     setSubSupportUrl(s.sub_support_url || '');
     setSubAnnouncement(s.sub_announcement || '');
     setAutoProfile(s.autoconfig_default_profile || 'hybrid_wg_reality');
+    setAutoUpdateAgents(s.auto_update_agents ?? true);
+    setEngineStealthAlias(s.engine_stealth_alias || 'mg-engine');
+    setAntiBanPrivate(s.antiban_block_private ?? true);
+    setAntiBanTorrent(s.antiban_block_bittorrent ?? true);
+    setAntiBanPorts(s.antiban_block_abuse_ports ?? true);
   }, [settingsQuery.data]);
 
   useEffect(() => {
@@ -268,6 +278,11 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       sub_support_url: subSupportUrl,
       sub_announcement: subAnnouncement,
       autoconfig_default_profile: autoProfile,
+      auto_update_agents: autoUpdateAgents,
+      engine_stealth_alias: engineStealthAlias.trim() || 'mg-engine',
+      antiban_block_private: antiBanPrivate,
+      antiban_block_bittorrent: antiBanTorrent,
+      antiban_block_abuse_ports: antiBanPorts,
     });
   };
 
@@ -642,6 +657,56 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                     { value: 'amneziawg', label: t.settings.profileAWG },
                     { value: 'vless_reality', label: t.settings.profileReality },
                   ]}
+                />
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-hairline bg-subtle p-3.5 space-y-2">
+              <Switch
+                checked={autoUpdateAgents}
+                onChange={setAutoUpdateAgents}
+                label={t.settings.autoUpdateAgents}
+              />
+              <p className="text-[11px] text-inkMuted">{t.settings.autoUpdateAgentsDesc}</p>
+            </div>
+
+            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-4 space-y-3">
+              <div>
+                <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  {t.settings.antiBanTitle}
+                </div>
+                <p className="mt-0.5 text-[11px] text-inkMuted">{t.settings.antiBanSubtitle}</p>
+              </div>
+              <div className="grid gap-3 md:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.engineStealthAlias}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    className="font-mono"
+                    value={engineStealthAlias}
+                    onChange={(e) => setEngineStealthAlias(e.target.value)}
+                    placeholder="mg-engine"
+                  />
+                  <p className="mt-1 text-[11px] text-inkMuted">{t.settings.engineStealthAliasHint}</p>
+                </div>
+              </div>
+              <div className="space-y-2 pt-1">
+                <Switch
+                  checked={antiBanPrivate}
+                  onChange={setAntiBanPrivate}
+                  label={t.settings.antiBanPrivate}
+                />
+                <Switch
+                  checked={antiBanTorrent}
+                  onChange={setAntiBanTorrent}
+                  label={t.settings.antiBanTorrent}
+                />
+                <Switch
+                  checked={antiBanPorts}
+                  onChange={setAntiBanPorts}
+                  label={t.settings.antiBanAbusePorts}
                 />
               </div>
             </div>

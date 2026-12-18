@@ -186,3 +186,66 @@ func TestBootstrapScriptEndpoints(t *testing.T) {
 		t.Fatalf("expected 404 on invalid token, got %d", recBad.Code)
 	}
 }
+
+func TestMasterCLIResetAdminAndShowInfo(t *testing.T) {
+	cfg := testCLIConfig(t)
+
+	var out bytes.Buffer
+	if err := runCLI(cfg, []string{"init-config", "--panel-port", "26001", "--sub-port", "26002"}, &out); err != nil {
+		t.Fatalf("init-config failed: %v", err)
+	}
+
+	store, err := openStoreForCLI(cfg)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	ctx := context.Background()
+	super, err := findSuperAdmin(ctx, store)
+	if err != nil {
+		t.Fatalf("find super: %v", err)
+	}
+	if err := store.UpdateAdminTOTP(ctx, super.ID, "enc-totp-secret", true); err != nil {
+		t.Fatalf("enable totp: %v", err)
+	}
+	_ = store.Close()
+
+	out.Reset()
+	if err := runCLI(cfg, []string{"reset-admin", "--username", "rootadmin", "--password", "RecoveredPass!2026", "--reset-2fa", "--clear-bans"}, &out); err != nil {
+		t.Fatalf("reset-admin failed: %v", err)
+	}
+	resetOut := out.String()
+	if !strings.Contains(resetOut, "rootadmin") || !strings.Contains(resetOut, super.CustomPath) || !strings.Contains(resetOut, "disabled") {
+		t.Fatalf("unexpected reset-admin output:\n%s", resetOut)
+	}
+
+	store, err = openStoreForCLI(cfg)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	updatedSuper, err := store.GetAdminByUsername(ctx, "rootadmin")
+	if err != nil {
+		t.Fatalf("get updated super-admin: %v", err)
+	}
+	ok, err := crypto.VerifyPassword("RecoveredPass!2026", updatedSuper.PasswordHash)
+	if err != nil || !ok {
+		t.Fatalf("updated password hash did not verify: ok=%v err=%v", ok, err)
+	}
+	if updatedSuper.TOTPEnabled {
+		t.Fatalf("expected 2FA to be disabled after --reset-2fa")
+	}
+	_ = store.Close()
+
+	out.Reset()
+	if err := runCLI(cfg, []string{"show-info"}, &out); err != nil {
+		t.Fatalf("show-info failed: %v", err)
+	}
+	infoOut := out.String()
+	for _, want := range []string{"Panel URL", "Secret Path", "Sub URL", "26001", "26002", "rootadmin", super.CustomPath} {
+		if !strings.Contains(infoOut, want) {
+			t.Fatalf("show-info missing %q:\n%s", want, infoOut)
+		}
+	}
+	if strings.Contains(infoOut, "$argon2id$") {
+		t.Fatalf("show-info must never expose password hash")
+	}
+}

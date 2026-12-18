@@ -52,9 +52,10 @@ type clientMeta struct {
 }
 
 type Manager struct {
-	binaryPath string
-	configPath string
-	apiPort    int
+	binaryPath  string
+	engineAlias string
+	configPath  string
+	apiPort     int
 
 	mu             sync.Mutex
 	cmd            *exec.Cmd
@@ -67,13 +68,14 @@ type Manager struct {
 
 func NewManager(dataDir, binaryPath string, apiPort int) *Manager {
 	if binaryPath == "" {
-		binaryPath = "xray"
+		binaryPath = StealthBinaryPath(DefaultStealthAlias)
 	}
 	if apiPort <= 0 {
 		apiPort = 10085
 	}
 	return &Manager{
 		binaryPath:  binaryPath,
+		engineAlias: DefaultStealthAlias,
 		configPath:  filepath.Join(dataDir, "xray.json"),
 		apiPort:     apiPort,
 		clientIndex: make(map[string]clientMeta),
@@ -97,6 +99,16 @@ func BuildFullConfig(
 	outbounds []agenthub.SyncOutbound,
 	rules []agenthub.SyncRoutingRule,
 	apiPort int,
+) ([]byte, map[string]clientMeta, error) {
+	return BuildFullConfigWithPolicy(inbounds, outbounds, rules, apiPort, nil)
+}
+
+func BuildFullConfigWithPolicy(
+	inbounds []agenthub.SyncInbound,
+	outbounds []agenthub.SyncOutbound,
+	rules []agenthub.SyncRoutingRule,
+	apiPort int,
+	policy *agenthub.AntiBanPolicy,
 ) ([]byte, map[string]clientMeta, error) {
 	if apiPort <= 0 {
 		apiPort = 10085
@@ -367,7 +379,7 @@ func BuildFullConfig(
 			continue
 		}
 
-		if settings.Sniffing.Enabled {
+		if settings.Sniffing.Enabled || (policy != nil && policy.BlockBitTorrent) {
 			destOverride := settings.Sniffing.DestOverride
 			if len(destOverride) == 0 {
 				destOverride = []string{"http", "tls", "quic"}
@@ -397,7 +409,7 @@ func BuildFullConfig(
 		}
 	}
 
-	bridgeInbounds, xrayRules := buildIsolatedRoutingRules(inbounds, enabledOutbounds, rules)
+	bridgeInbounds, xrayRules := buildIsolatedRoutingRulesWithPolicy(inbounds, enabledOutbounds, rules, policy)
 	xrayInbounds = append(xrayInbounds, bridgeInbounds...)
 
 	root := map[string]any{
@@ -719,7 +731,24 @@ func (m *Manager) ReconcileState(
 	outbounds []agenthub.SyncOutbound,
 	rules []agenthub.SyncRoutingRule,
 ) error {
-	raw, index, err := BuildFullConfig(inbounds, outbounds, rules, m.apiPort)
+	return m.ReconcileStateWithPolicy(inbounds, outbounds, rules, DefaultStealthAlias, nil)
+}
+
+func (m *Manager) ForceRestart() {
+	m.mu.Lock()
+	m.lastConfigRaw = nil
+	m.stopLocked()
+	m.mu.Unlock()
+}
+
+func (m *Manager) ReconcileStateWithPolicy(
+	inbounds []agenthub.SyncInbound,
+	outbounds []agenthub.SyncOutbound,
+	rules []agenthub.SyncRoutingRule,
+	engineAlias string,
+	policy *agenthub.AntiBanPolicy,
+) error {
+	raw, index, err := BuildFullConfigWithPolicy(inbounds, outbounds, rules, m.apiPort, policy)
 	if err != nil {
 		m.mu.Lock()
 		m.lastError = err.Error()
@@ -727,6 +756,7 @@ func (m *Manager) ReconcileState(
 		return err
 	}
 
+	cleanAlias := ValidateEngineAlias(engineAlias)
 	enabledCount := 0
 	tcpPortsToVerify := make([]int, 0)
 	for _, inb := range inbounds {
@@ -751,8 +781,10 @@ func (m *Manager) ReconcileState(
 	defer m.mu.Unlock()
 	m.clientIndex = index
 	m.activeInbounds = enabledCount
+	aliasChanged := cleanAlias != m.engineAlias
+	m.engineAlias = cleanAlias
 
-	if bytes.Equal(m.lastConfigRaw, raw) && m.running && m.cmd != nil && m.cmd.Process != nil {
+	if !aliasChanged && bytes.Equal(m.lastConfigRaw, raw) && m.running && m.cmd != nil && m.cmd.Process != nil {
 		return nil
 	}
 
@@ -774,16 +806,16 @@ func (m *Manager) ReconcileState(
 		return nil
 	}
 
-	binPath, lookErr := EnsureBinary(context.Background(), m.binaryPath)
+	binPath, lookErr := EnsureBinaryWithAlias(context.Background(), m.binaryPath, cleanAlias)
 	if lookErr != nil {
 		_ = os.Remove(tmpPath)
 		m.running = false
-		m.lastError = "xray binary unavailable: " + lookErr.Error()
-		return fmt.Errorf("xray binary not found: %w", lookErr)
+		m.lastError = "engine binary unavailable: " + lookErr.Error()
+		return fmt.Errorf("engine binary not found: %w", lookErr)
 	}
 	m.binaryPath = binPath
 
-	xrayEnv := append(os.Environ(), "XRAY_LOCATION_ASSET="+defaultXrayAssetDir)
+	xrayEnv := append(os.Environ(), "XRAY_LOCATION_ASSET="+ResolveAssetDir())
 	testCmd := exec.Command(binPath, "run", "-test", "-c", tmpPath)
 	testCmd.Env = xrayEnv
 	if out, testErr := testCmd.CombinedOutput(); testErr != nil {

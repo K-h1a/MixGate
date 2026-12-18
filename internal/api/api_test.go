@@ -18,11 +18,13 @@ import (
 )
 
 type testEnv struct {
-	handler    http.Handler
-	store      *database.Store
-	superPath  string
-	superUser  string
-	superPass  string
+	server    *Server
+	cfg       *config.Config
+	handler   http.Handler
+	store     *database.Store
+	superPath string
+	superUser string
+	superPass string
 }
 
 func setupTestEnv(t *testing.T) *testEnv {
@@ -72,6 +74,8 @@ func setupTestEnv(t *testing.T) *testEnv {
 	srv := NewServer(cfg, store, authMgr, limiter, nil)
 
 	return &testEnv{
+		server:    srv,
+		cfg:       cfg,
 		handler:   srv.Handler(),
 		store:     store,
 		superPath: "/mg-secret",

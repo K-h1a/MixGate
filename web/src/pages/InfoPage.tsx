@@ -1,22 +1,29 @@
-import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
+  ArchiveRestore,
   ArrowRight,
   ChevronDown,
   ChevronUp,
   Clock,
   Cpu,
+  Download,
+  DownloadCloud,
   Globe,
   HardDrive,
+  Loader2,
   MemoryStick,
   Network,
+  Power,
   RefreshCw,
+  RotateCw,
   Server,
   Shield,
   Sparkles,
   Trash2,
+  Upload,
   Users,
   Wifi,
 } from 'lucide-react';
@@ -29,12 +36,12 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import { useTheme } from '../theme/ThemeContext';
 import { formatBytes } from '../lib/utils';
-import type { NodeServer, TunnelItem } from '../types';
-import { Badge, Button, Card } from '../components/ui/Primitives';
+import type { Admin, NodeServer, TunnelItem } from '../types';
+import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
 import { AutoConfigModal } from '../components/AutoConfigModal';
 
 function formatLocalTime(iso: string): string {
@@ -56,7 +63,7 @@ function formatUptime(sec?: number): string {
   const days = Math.floor(sec / 86400);
   const hours = Math.floor((sec % 86400) / 3600);
   const mins = Math.floor((sec % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
   if (hours > 0) return `${hours}h ${mins}m`;
   return `${Math.max(1, mins)}m`;
 }
@@ -78,11 +85,22 @@ function Meter({ label, value, color }: { label: string; value: number; color: s
   );
 }
 
-export function InfoPage() {
+export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   const { t } = useI18n();
   const { theme } = useTheme();
+  const queryClient = useQueryClient();
+  const isSuper = !currentAdmin || currentAdmin.role === 'super_admin';
   const [expandedNode, setExpandedNode] = useState<number | null>(null);
   const [autoConfigOpen, setAutoConfigOpen] = useState(false);
+
+  const [opsFeedback, setOpsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restoreFile, setRestoreFile] = useState<File | null>(null);
+  const [restorePassphrase, setRestorePassphrase] = useState('');
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+  const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
+  const [restartingPanel, setRestartingPanel] = useState(false);
 
   const infoQuery = useQuery({
     queryKey: ['dashboard-info'],
@@ -90,7 +108,116 @@ export function InfoPage() {
     refetchInterval: 10000,
   });
 
+  useEffect(() => {
+    if (!restartingPanel) return;
+    let active = true;
+    const poll = async () => {
+      await new Promise((r) => setTimeout(r, 1800));
+      for (let i = 0; i < 40 && active; i++) {
+        try {
+          const ok = await api.healthCheck();
+          if (ok && active) {
+            window.location.reload();
+            return;
+          }
+        } catch {
+        }
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+      if (active) {
+        setRestartingPanel(false);
+      }
+    };
+    poll();
+    return () => {
+      active = false;
+    };
+  }, [restartingPanel]);
+
+  const handleQuickBackup = async () => {
+    setOpsFeedback(null);
+    setBackupBusy(true);
+    try {
+      const { blob, filename } = await api.downloadBackupBlob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setOpsFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Backup download failed',
+      });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleConfirmQuickRestore = async () => {
+    if (!restoreFile) return;
+    setOpsFeedback(null);
+    setBackupBusy(true);
+    try {
+      await api.restoreBackupFile(restoreFile, restorePassphrase.trim() || undefined);
+      setRestoreOpen(false);
+      setRestoreFile(null);
+      setRestorePassphrase('');
+      queryClient.invalidateQueries();
+      setOpsFeedback({ type: 'ok', text: t.settings.restoreSuccess });
+    } catch (err) {
+      setOpsFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Restore failed',
+      });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleConfirmRestartPanel = async () => {
+    setRestartConfirmOpen(false);
+    setOpsFeedback(null);
+    try {
+      await api.restartPanel();
+      setRestartingPanel(true);
+    } catch (err) {
+      setOpsFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Restart request failed',
+      });
+    }
+  };
+
+  const updateNodeMutation = useMutation({
+    mutationFn: (id: number) => api.updateNode(id, true),
+    onSuccess: () => {
+      setOpsFeedback({ type: 'ok', text: t.nodes.updateDispatched });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
+    },
+    onError: (err) =>
+      setOpsFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Update dispatch failed',
+      }),
+  });
+
+  const restartEngineMutation = useMutation({
+    mutationFn: (id: number) => api.restartNodeEngine(id, 'all'),
+    onSuccess: () => {
+      setOpsFeedback({ type: 'ok', text: t.info.engineRestartSent });
+      queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
+    },
+    onError: (err) =>
+      setOpsFeedback({
+        type: 'err',
+        text: err instanceof ApiError ? err.message : 'Restart engine failed',
+      }),
+  });
+
   const data = infoQuery.data;
+  const masterVersion = data?.master_version ?? '';
   const chartData = useMemo(
     () =>
       (data?.traffic_timeline ?? []).map((pt) => ({
@@ -154,6 +281,14 @@ export function InfoPage() {
       combinedErrors.unshift(`wireguard: ${eng.wg_error}`);
     }
     const avgRtt = isMixel ? avgRttForMixel(node.id) : null;
+    const isOutdated = Boolean(
+      masterVersion &&
+        !masterVersion.includes('-dev') &&
+        node.agent_version &&
+        node.agent_version !== masterVersion,
+    );
+    const upStatus = node.update_status || '';
+    const isUpdating = upStatus === 'downloading' || upStatus === 'verifying' || upStatus === 'restarting';
 
     return (
       <Card key={node.id} className="p-4">
@@ -174,6 +309,15 @@ export function InfoPage() {
                 <Badge tone={isMixel ? 'amber' : 'emerald'}>
                   {isMixel ? t.info.roleIranTunnel : t.info.roleNodeServer}
                 </Badge>
+                {upStatus === 'downloading' && <Badge tone="amber">{t.info.updateDownloading}</Badge>}
+                {upStatus === 'verifying' && <Badge tone="amber">{t.info.updateVerifying}</Badge>}
+                {upStatus === 'restarting' && <Badge tone="emerald">{t.info.updateRestarting}</Badge>}
+                {upStatus === 'failed' && <Badge tone="rose">{t.info.updateFailed}</Badge>}
+                {!isUpdating && isOutdated && (
+                  <Badge tone="amber">
+                    {t.info.updateAvailable}: {node.agent_version} → {masterVersion}
+                  </Badge>
+                )}
               </div>
               <div dir="ltr" className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-inkMuted">
                 <span>{node.host}</span>
@@ -267,10 +411,40 @@ export function InfoPage() {
             <span className="text-emerald-600 dark:text-emerald-400">↓ {formatBytes(node.net_rx_rate)}/s</span>
             <span className="text-sky-600 dark:text-sky-400">↑ {formatBytes(node.net_tx_rate)}/s</span>
           </div>
-          <div>
-            {t.info.lastSeen}:{' '}
-            <span dir="ltr" className="font-mono text-inkSecondary">
-              {node.last_seen ? formatLocalTime(node.last_seen) : t.info.never}
+          <div className="flex flex-wrap items-center gap-2">
+            {isSuper && node.status === 'online' && (
+              <>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={restartEngineMutation.isPending}
+                  onClick={() => restartEngineMutation.mutate(node.id)}
+                >
+                  <RotateCw className="h-3 w-3" />
+                  {t.info.restartEngine}
+                </Button>
+                {(isOutdated || isUpdating) && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={updateNodeMutation.isPending || isUpdating}
+                    onClick={() => updateNodeMutation.mutate(node.id)}
+                  >
+                    {isUpdating ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <DownloadCloud className="h-3 w-3" />
+                    )}
+                    {t.info.updateNow}
+                  </Button>
+                )}
+              </>
+            )}
+            <span>
+              {t.info.lastSeen}:{' '}
+              <span dir="ltr" className="font-mono text-inkSecondary">
+                {node.last_seen ? formatLocalTime(node.last_seen) : t.info.never}
+              </span>
             </span>
           </div>
         </div>
@@ -333,6 +507,87 @@ export function InfoPage() {
           </Button>
         </div>
       </div>
+
+      {isSuper && (
+        <Card className="flex flex-wrap items-center justify-between gap-3 p-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone="emerald">
+              <Clock className="h-3 w-3" />
+              {t.info.panelUptime}: <span dir="ltr" className="font-mono">{formatUptime(data?.panel_uptime_sec)}</span>
+            </Badge>
+            {masterVersion && (
+              <Badge tone="neutral">
+                <span dir="ltr" className="font-mono">{masterVersion}</span>
+              </Badge>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={backupBusy}
+              onClick={handleQuickBackup}
+            >
+              <Download className="h-3.5 w-3.5 text-emerald-500" />
+              {t.info.quickBackup}
+            </Button>
+            <input
+              ref={restoreInputRef}
+              type="file"
+              accept=".mgbak,application/octet-stream"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0] ?? null;
+                if (f) {
+                  setRestoreFile(f);
+                  setRestoreOpen(true);
+                }
+                e.target.value = '';
+              }}
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={backupBusy}
+              onClick={() => restoreInputRef.current?.click()}
+            >
+              <Upload className="h-3.5 w-3.5 text-sky-500" />
+              {t.info.quickRestore}
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={restartingPanel}
+              onClick={() => setRestartConfirmOpen(true)}
+            >
+              <Power className="h-3.5 w-3.5" />
+              {t.info.restartPanel}
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {restartingPanel && (
+        <div className="flex items-center gap-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300">
+          <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+          <div>
+            <div className="font-semibold">{t.info.restartingPanelTitle}</div>
+            <div className="mt-0.5 opacity-90">{t.info.restartingPanelDesc}</div>
+          </div>
+        </div>
+      )}
+
+      {opsFeedback && (
+        <div
+          className={
+            opsFeedback.type === 'ok'
+              ? 'rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-700 dark:text-emerald-400'
+              : 'rounded-md border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-600 dark:text-rose-400'
+          }
+        >
+          {opsFeedback.text}
+        </div>
+      )}
 
       <div className="grid gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
         {kpis.map((kpi) => {
@@ -622,6 +877,52 @@ export function InfoPage() {
       )}
 
       <AutoConfigModal open={autoConfigOpen} onClose={() => setAutoConfigOpen(false)} />
+
+      <Modal open={restoreOpen} title={t.settings.restoreConfirmTitle} onClose={() => setRestoreOpen(false)}>
+        <div className="space-y-4">
+          <div className="flex items-start gap-2.5 rounded-md border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+            <ArchiveRestore className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>
+              <div className="font-semibold">{restoreFile?.name}</div>
+              <p className="mt-1">{t.settings.restoreConfirmWarn}</p>
+            </div>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-inkSecondary">
+              {t.settings.restorePassphraseOpt}
+            </label>
+            <Input
+              type="password"
+              value={restorePassphrase}
+              onChange={(e) => setRestorePassphrase(e.target.value)}
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setRestoreOpen(false)}>
+              {t.cancel}
+            </Button>
+            <Button variant="primary" disabled={backupBusy || !restoreFile} onClick={handleConfirmQuickRestore}>
+              {backupBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArchiveRestore className="h-3.5 w-3.5" />}
+              {t.settings.restoreBtn}
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal open={restartConfirmOpen} title={t.info.restartPanel} onClose={() => setRestartConfirmOpen(false)}>
+        <div className="space-y-4">
+          <p className="text-xs text-inkSecondary">{t.info.restartPanelConfirm}</p>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setRestartConfirmOpen(false)}>
+              {t.cancel}
+            </Button>
+            <Button variant="danger" onClick={handleConfirmRestartPanel}>
+              <Power className="h-3.5 w-3.5" />
+              {t.info.restartPanel}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
