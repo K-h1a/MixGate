@@ -1,75 +1,46 @@
 # MixGate
 
-[![Release](https://img.shields.io/github/v/release/Mrzinex/MixGate?style=flat-square&color=0ea5e9)](https://github.com/Mrzinex/MixGate/releases)
+[![Release](https://img.shields.io/github/v/release/Mrzinex/MixGate?style=flat-square&color=007aff)](https://github.com/Mrzinex/MixGate/releases)
 [![Go Version](https://img.shields.io/github/go-mod/go-version/Mrzinex/MixGate?style=flat-square&color=00add8)](go.mod)
-[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg?style=flat-square)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-34c759.svg?style=flat-square)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/Mrzinex/MixGate/ci.yml?branch=main&style=flat-square)](.github/workflows/ci.yml)
 
 **English** | [فارسی (Persian)](README.fa.md)
 
-**MixGate** is a multi-node, Quad-Engine VPN & Auto-Tunnel management panel built in Go and React — uniting Native Linux Kernel WireGuard/AmneziaWG, full Xray-core protocol parity, MTProto Fake-TLS proxies with Sponsor Ad-Tags, Classic VPNs, optional Iran-to-Foreign auto-tunneling, and multi-panel federation behind a zero-shell mTLS control plane.
+**MixGate v0.4.0** is an open-source, multi-node VPN and multi-engine Iran-to-Foreign tunnel control plane written in Go and React. It unites **Native Linux Kernel WireGuard & AmneziaWG**, full **Xray-core** protocol parity, **MTProto v2** Fake-TLS proxies, **Classic VPNs**, and **4 Managed Tunnel Engines** (`Native Pure-Go`, official `Musixal/Backhaul`, `rathole-org/rathole`, and `go-gost/gost` v3) behind a zero-shell mTLS architecture and an **Apple Liquid Glass** bilingual (`EN` LTR / `FA` RTL) interface.
 
 ---
 
 ## Preview
 
-> **Demo & Screenshots**
->
-> Replace these placeholders with your 15-second walkthrough GIF and live dashboard captures before publishing a release.
-
-| Dashboard & Node Telemetry | Inbound & Managed Hosts |
+| Apple Liquid Glass Dashboard | Multi-Engine Tunnel Matrix |
 | :---: | :---: |
-| `![MixGate Dashboard](docs/assets/dashboard.png)` | `![MixGate Inbounds](docs/assets/inbounds.png)` |
+| ![MixGate Dashboard](docs/assets/dashboard.png) | ![MixGate Tunnels](docs/assets/tunnels.png) |
 
 ---
 
-## Key Capabilities
+## What's New in v0.4.0
 
-| Capability | Description |
+- **4 Managed Tunnel Engines:** Choose between MixGate's expanded **Native Pure-Go Engine** (12 transports: `tcp`, `tcpmux`, `stealth`, `ws`, `wsmux`, `wss`, `wssmux`, `udp`, `udp_kcp`, `udp_quic`, `icmp`, `direct`) or auto-installed official binaries for **`Backhaul`**, **`Rathole`**, and **`GOST v3`** — all downloaded in pure Go from official GitHub Releases and supervised without shell execution.
+- **Immediate Dual-Side Tunnel Sync & Live Diagnostics:** Every tunnel create/edit/toggle pushes configuration immediately to both Iran (`mixel`) and Foreign (`node_mix`) agents, defaults to reliable `tcpmux` (with `carry_udp` for WireGuard/AmneziaWG/Hysteria2), displays required Iran firewall ports, and surfaces separate live Iran Listener & Foreign Dialer diagnostics.
+- **Atomic Inbound-to-Client Propagation:** Editing any inbound's port, SNI, shortId, flow, MTU, or subnet automatically cascades to attached clients, managed hosts, linked tunnels, live `/sub/:token` subscriptions, and both `node_mix` and `mixel` agents.
+- **Dedicated Tunnels Workspace:** Cleanly separated **Tunnels** (`/tunnels`: Tunnels, Iran Relays, Tunnel Engines) from **Nodes** (`/nodes`: VPN Nodes and Federated Remote Panels).
+- **Apple Liquid Glass UI Redesign:** Calm, translucent Liquid Glass surfaces in Dark and Light mode, Apple System Blue accents, floating detached sidebar, segmented capsules, zero native `<select>` or `<input type="date">` controls, and full EN/FA RTL support.
+- **Complete OpenAPI 3.1 & Documentation Suite:** 100% documented Panel + Public Bot v1 APIs and HMAC-signed Webhooks with an interactive in-panel runner.
+
+---
+
+## Feature Matrix
+
+| Area | Capabilities |
 | :--- | :--- |
-| **Engine A — Kernel WireGuard & AmneziaWG** | Native Linux kernel-space WireGuard (`wgctrl-go` + `netlink`) and AmneziaWG for maximum throughput and minimal latency without user-space overhead. |
-| **Engine B — Xray-core Parity** | Full `3x-ui`-grade support for `VLESS`, `VMess`, `Trojan`, `Shadowsocks` (2022/AEAD), `Hysteria2` (Salamander obfs & port hopping), `SOCKS5`, `HTTP`, and `Dokodemo-door` across `TCP`, `XHTTP`, `WS`, `gRPC`, `HTTPUpgrade`, and `KCP` with `TLS` & `REALITY`. |
-| **Engine C — MTProto v2 Fake-TLS** | Built-in MTProto proxy engine supporting bare 32-hex keys, Fake-TLS `ee...` decoy domains, and global/per-client Telegram Sponsor Channel `ad_tag`. |
-| **Engine D — Classic VPNs** | Typed configuration management for `L2TP/IPsec`, `IKEv2` (EAP-MSCHAPv2), and `OpenVPN` with automatic `.ovpn` profile export. |
-| **Optional Auto-Tunneling (`mixel`)** | Dedicated Iran relay agent supporting Direct/Reverse UDP and TCP-Mux / FakeTCP encapsulation with configurable MTU, keepalive, and live RTT/packet-loss telemetry. |
-| **Multi-Panel Federation** | Aggregate remote **MixGate** panels (with `Read-Only`, `Client-Management`, or `Full-Control` RBAC) and external **`MHSanaei/3x-ui`** panels into a single control plane and unified subscription link. |
-| **Managed Hosts** | Per-inbound client-facing endpoints for Iran tunnels, CDNs, custom domains, SNI/Host/path/ALPN/ECH overrides, and live export previews. |
-| **Isolated Per-Inbound Routing & WARP** | Reusable `WireGuard`, `WARP` (with `reserved` bytes), `VMess`, and `VLESS` outbounds with strict per-inbound isolation, IP/CIDR allow/block lists, and `netlink` PBR offload only for routed WireGuard interfaces. |
-| **Multi-Admin Reseller Quotas** | Independent reseller login paths, granular node/inbound permissions, traffic/expiry/user quotas (`0` = unlimited), and strict UI/API isolation. |
-| **Dedicated Subscription Server** | Isolated HTTP/HTTPS listener and port with customizable themes, QR codes, device app links, `Subscription-Userinfo` headers, and automatic domain fallback. |
-| **Public Bot API & Webhooks** | Versioned `/api/v1` REST API with scoped API keys, built-in OpenAPI 3.1 docs, HMAC-signed webhooks, and Telegram Bot reporting + encrypted `.mgbak` backups. |
-| **Zero-Shell mTLS Security** | Mutual TLS with internal Master CA, single-use 10-minute `SHA-256` enrollment tokens, `Argon2id` passwords, `AES-256-GCM` database encryption at rest, CSRF, rate-limiting, TOTP 2FA, and zero remote shell execution on agents. |
-
----
-
-## Architecture
-
-```text
-                         +-----------------------------------------+
-                         |          MixGate Master Panel           |
-                         |  - Hardened Admin UI (Secret Base Path) |
-                         |  - Encrypted SQLite WAL (AES-256-GCM)   |
-                         |  - Public Bot API (/api/v1) & Webhooks  |
-                         |  - Telegram Bot & Encrypted Backups     |
-                         +------+--------------+------------+------+
-                                |              |            |
-           Dedicated Port       |   mTLS 1.3   |            |  REST / Token
-      +-------------------------+   Control    |            +----------------------+
-      |                             Plane      |                                   |
-      v                           (Port 2083)  |                                   v
-+------------------+                           |                        +---------------------+
-| Subscription     |               +-----------+-----------+            | Federated Panels    |
-| Server           |               |                       |            | - Remote MixGate    |
-| - Isolated Port  |               v                       v            | - MHSanaei/3x-ui    |
-| - Unified Configs|      +-----------------+     +-----------------+   +---------------------+
-| - QR & Themes    |      | node_mix Agent  |     | mixel Agent     |
-+------------------+      | (Foreign/Direct)|<--->| (Iran Relay)    |
-                          | - Kernel WG/AWG | Tun | - Direct/Rev UDP|
-                          | - Xray-core     |     | - TCP-Mux/FakeTCP
-                          | - MTProto v2    |     | - RTT Telemetry |
-                          | - Classic VPN   |     +-----------------+
-                          +-----------------+
-```
+| **VPN Engines (`node_mix`)** | Kernel **WireGuard** & **AmneziaWG** (`wgctrl-go` + `netlink`), **Xray-core** (`VLESS`, `VMess`, `Trojan`, `Shadowsocks 2022/AEAD`, `Hysteria2`, `SOCKS5`, `HTTP`, `Dokodemo-door`, `REALITY` + Anti-Abuse shield), **MTProto v2** (`mtg/v2` Fake-TLS + Sponsor `ad_tag`), **OpenVPN / L2TP / IKEv2**. |
+| **Tunnel Engines (`mixel` <-> `node_mix`)** | **Native Pure-Go** (12 transports, `carry_tcp` / `carry_udp`, presets, traffic limits, auto-fallback), **Backhaul**, **Rathole** (TCP / Noise X25519 / TLS / WebSocket), **GOST v3** (`relay+tcp/tls/ws/wss/mwss/kcp/quic/grpc/h2` + live metrics). |
+| **Clients & Subscriptions** | Multi-inbound clients, client groups, smart search, bulk actions, on-hold activation, device limits, dedicated Subscription Server with QR codes, app deep-links, and dynamic live config rendering. |
+| **Routing & Federation** | Reusable `WARP`, `WireGuard`, `VLESS`, `VMess` outbounds with per-inbound routing/PBR isolation, plus remote **MixGate** and **`3x-ui`** panel federation. |
+| **Migration Center** | Preview and one-click database import from **`3x-ui`**, **`PasarGuard`**, **`Marzban`**, and **`Hiddify`**. |
+| **Database & Backups** | Encrypted **SQLite WAL** (default) or **PostgreSQL**, encrypted `.mgbak` export/restore, and scheduled **Nightly Telegram Backups**. |
+| **Security Model** | Zero-shell agents (`exec.CommandContext` only), internal Master CA with mTLS 1.3, 10-minute single-use `SHA-256` enrollment tokens, `Argon2id` passwords, `AES-256-GCM` secrets at rest, CSRF, TOTP 2FA, and reseller RBAC quotas. |
 
 ---
 
@@ -81,76 +52,53 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/Mrzinex/MixGate/main/scripts/install.sh)
 ```
 
-During installation, you will be prompted for the Panel Port and Sub Link Port. Press `Enter` to automatically assign conflict-free random ports in `10000-60000`.
+During installation, you can specify the Panel Port and Subscription Port or press `Enter` to assign conflict-free random ports in `10000-60000`.
 
 ### Docker Compose
 
 ```bash
 git clone https://github.com/Mrzinex/MixGate.git
-cd mixgate
+cd MixGate
 docker compose up -d
 docker compose logs -f mixgate
 ```
 
-Initial one-time Super-Admin credentials and secret login path are printed to stdout on first boot.
+On first boot, MixGate prints the one-time Super-Admin credentials and secret login URL to stdout.
 
 ---
 
-## CLI Management Reference
+## Documentation
 
-### Master Panel CLI (`mix` / `mixgate`)
+Full guides live in [`docs/`](docs/):
 
-Run `mix` (or `mixgate`) on the Master server to open the interactive management menu:
-
-1. `Install / Update`
-2. `Change Installed Version`
-3. `Change Panel Port`
-4. `Change Sub Link Port`
-5. `Obtain SSL Certificate for Panel Domain`
-6. `Set Panel Domain`
-7. `Set Sub Link Domain`
-8. `Start / Stop Panel`
-9. `Debugger`
-10. `Uninstall Panel`
-
-### Node Server CLI (`node_mix`)
-
-Enrolled via the single-use `bash <(curl -fsSL ...)` command generated in **Node Servers & Node Panels**. Run `node_mix` with no arguments:
-
-1. `Update & Sync with Master Panel Version`
-2. `Start / Stop Node Agent`
-3. `Troubleshoot / Diagnostics`
-4. `Uninstall Node Agent`
-
-### Iran Tunnel CLI (`mixel`)
-
-Enrolled via the single-use `bash <(curl -fsSL ...)` command generated for Iran relay nodes. Run `mixel` with no arguments:
-
-1. `Update & Sync with Master Panel Version`
-2. `View Active Tunnels & Latency`
-3. `Troubleshoot / Diagnostics`
-4. `Uninstall Tunnel Agent`
+| Guide | Description |
+| :--- | :--- |
+| [**Architecture & Security**](docs/architecture.md) | Control plane (`mixgate-master`), VPN Node (`node_mix`), Iran Relay (`mixel`), mTLS zero-shell model, SQLite vs PostgreSQL. |
+| [**Multi-Engine Tunnels**](docs/tunnels.md) | Native (12 transports), Backhaul, Rathole, GOST v3, transport matrix, Carry TCP/UDP rules, firewall ports checklist, and troubleshooting. |
+| [**Inbounds & Clients**](docs/inbounds-and-clients.md) | Kernel WireGuard, AmneziaWG, Xray Reality + Anti-Abuse shield, MTProto v2, multi-inbound clients, groups, smart search, and Subscription Server. |
+| [**Migration Center**](docs/migration.md) | Step-by-step migration from `3x-ui`, `PasarGuard`, `Marzban`, and `Hiddify`. |
+| [**CLI & Operations**](docs/cli-and-ops.md) | `mix`, `node_mix`, and `mixel` CLI menus, `reset-admin`, `migrate-db`, `enroll-local-node`, nightly Telegram backups, and version switching. |
+| [**REST API & Webhooks**](docs/api.md) | Panel API, Public Bot API v1 (`/api/v1/*`), API key scopes, rate limits, and HMAC-SHA256 webhook verification in Python, Node.js, and Go. |
 
 ---
 
 ## Building from Source
 
-```bash
-make audit
-make test
-make build-all
-```
-
-To build multi-arch Linux release artifacts (`amd64`, `arm64`, `armv7`) with SHA-256 `checksums.txt`:
+All three binaries compile as pure-Go static executables (`CGO_ENABLED=0`) for `linux/amd64`, `linux/arm64`, and `linux/arm` (`GOARM=7`):
 
 ```bash
-make release-local
+cd web && npm ci && npm run build && cd ..
+bash scripts/audit.sh
+go test -race ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/mixgate-master ./cmd/master
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/node_mix ./cmd/node_mix
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/mixel ./cmd/mixel
 ```
 
 ---
 
-## Security & Contributing
+## Security & License
 
-- Please read [SECURITY.md](SECURITY.md) before reporting vulnerabilities.
-- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-- Licensed under the [MIT License](LICENSE).
+- Report security issues via [SECURITY.md](SECURITY.md).
+- Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+- Released under the [MIT License](LICENSE).

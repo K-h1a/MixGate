@@ -47,7 +47,7 @@ func TestSystemReleasesFetcherCacheAndUpgradeDowngradeClassification(t *testing.
 		switch {
 		case strings.Contains(r.URL.Path, "/repos/Mrzinex/MixGate/releases"):
 			_, _ = w.Write([]byte(`[
-				{"tag_name":"v0.4.0","name":"MixGate v0.4.0","published_at":"2026-12-20T00:00:00Z"},
+				{"tag_name":"v0.5.0","name":"MixGate v0.5.0","published_at":"2026-12-20T00:00:00Z"},
 				{"tag_name":"` + version.Version + `","name":"MixGate Current","published_at":"2026-12-18T00:00:00Z"},
 				{"tag_name":"v0.2.0","name":"MixGate v0.2.0","published_at":"2026-12-01T00:00:00Z"}
 			]`))
@@ -84,7 +84,7 @@ func TestSystemReleasesFetcherCacheAndUpgradeDowngradeClassification(t *testing.
 		t.Fatalf("unexpected release counts: panel=%d xray=%d", len(resp.PanelReleases), len(resp.XrayReleases))
 	}
 	if !resp.PanelReleases[0].IsLatest || resp.PanelReleases[0].Direction != "upgrade" {
-		t.Fatalf("expected v0.4.0 to be latest + upgrade: %+v", resp.PanelReleases[0])
+		t.Fatalf("expected v0.5.0 to be latest + upgrade: %+v", resp.PanelReleases[0])
 	}
 	if !resp.PanelReleases[1].IsCurrent || resp.PanelReleases[1].Direction != "current" {
 		t.Fatalf("expected current version to be marked current: %+v", resp.PanelReleases[1])

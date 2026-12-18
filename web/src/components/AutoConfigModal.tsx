@@ -107,6 +107,7 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
     { value: 'tcp', label: t.nodes.modeTcp },
     { value: 'wssmux', label: t.nodes.modeWssMux },
     { value: 'stealth', label: t.nodes.modeStealth },
+    { value: 'udp_quic', label: 'QUIC (UDP)' },
     { value: 'udp_kcp', label: t.nodes.modeUdpKcp },
     { value: 'direct', label: t.nodes.modeUdpDirect },
   ];
@@ -264,8 +265,8 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
       onClose={onClose}
       subHeader={
         <div className="flex flex-wrap items-center gap-2 px-5 py-2.5 text-xs">
-          <Badge tone={step === 'select' ? 'emerald' : 'neutral'}>{t.autoconfig.stepSelect}</Badge>
-          <Badge tone={step === 'review' ? 'emerald' : 'neutral'}>{t.autoconfig.stepReview}</Badge>
+          <Badge tone={step === 'select' ? 'blue' : 'neutral'}>{t.autoconfig.stepSelect}</Badge>
+          <Badge tone={step === 'review' ? 'blue' : 'neutral'}>{t.autoconfig.stepReview}</Badge>
           <Badge tone={step === 'done' ? 'emerald' : 'neutral'}>{t.autoconfig.stepDone}</Badge>
         </div>
       }
@@ -319,16 +320,16 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
                       key={item.id}
                       type="button"
                       onClick={() => setProfile(item.id)}
-                      className={`flex items-start gap-3 rounded-lg border p-3 text-start transition-colors ${
+                      className={`flex items-start gap-3 rounded-2xl border p-3.5 text-start transition-all ${
                         active
-                          ? 'border-emerald-500 bg-emerald-500/10'
+                          ? 'border-accent bg-accent/10 shadow-sm'
                           : 'border-hairline bg-subtle hover:border-hairlineHover'
                       }`}
                     >
                       <div
-                        className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border ${
+                        className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${
                           active
-                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                            ? 'border-accent/40 bg-accent/15 text-accent'
                             : 'border-hairline bg-panel text-inkMuted'
                         }`}
                       >

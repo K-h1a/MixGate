@@ -11,6 +11,7 @@ import { ToastHost } from './components/ui/ToastHost';
 import { LoginPage } from './pages/LoginPage';
 import { InfoPage } from './pages/InfoPage';
 import { NodesPage } from './pages/NodesPage';
+import { TunnelsPage } from './pages/TunnelsPage';
 import { InboundsPage } from './pages/InboundsPage';
 import { HostsPage } from './pages/HostsPage';
 import { ClientsPage } from './pages/ClientsPage';
@@ -128,6 +129,14 @@ export function App() {
               element={
                 <PermissionGuard admin={currentAdmin} section="routing">
                   <RoutingPage currentAdmin={currentAdmin} />
+                </PermissionGuard>
+              }
+            />
+            <Route
+              path="/tunnels"
+              element={
+                <PermissionGuard admin={currentAdmin} section="tunnels">
+                  <TunnelsPage />
                 </PermissionGuard>
               }
             />

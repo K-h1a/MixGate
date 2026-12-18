@@ -162,8 +162,8 @@ export function Select({
         aria-haspopup="listbox"
         aria-expanded={open}
         className={cn(
-          'flex w-full items-center justify-between gap-2 rounded-md border border-hairline bg-subtle px-3 py-1.5 text-start text-sm text-ink transition-colors hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent/30 disabled:cursor-not-allowed disabled:opacity-50',
-          open && 'border-accent ring-1 ring-accent/30',
+          'flex w-full items-center justify-between gap-2 rounded-[14px] border border-hairline bg-subtle px-3.5 py-2 text-start text-sm text-ink transition-all duration-200 ease-apple hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:cursor-not-allowed disabled:opacity-50',
+          open && 'border-accent bg-elevated ring-2 ring-accent/25',
         )}
       >
         <span className="flex min-w-0 items-center gap-2 truncate">
@@ -191,7 +191,7 @@ export function Select({
               width: pos.width,
               maxHeight: pos.maxHeight,
             }}
-            className="z-[9999] overflow-y-auto rounded-lg border border-hairline bg-elevated p-1 shadow-2xl shadow-black/40"
+            className="glass-modal z-[9999] overflow-y-auto rounded-[18px] p-1.5"
           >
             {options.map((opt, idx) => {
               const isSelected = opt.value === value;
@@ -207,9 +207,9 @@ export function Select({
                     setOpen(false);
                   }}
                   className={cn(
-                    'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-start text-xs transition-colors',
+                    'flex w-full items-center justify-between gap-2 rounded-[12px] px-3 py-2 text-start text-xs transition-colors',
                     idx === highlight ? 'bg-subtle text-ink' : 'text-inkSecondary',
-                    isSelected && 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+                    isSelected && 'bg-accent/15 text-accent',
                   )}
                 >
                   <span className="flex min-w-0 items-center gap-2">
@@ -225,7 +225,7 @@ export function Select({
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
                     {opt.rightSlot}
-                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />}
+                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
                   </span>
                 </button>
               );
@@ -359,7 +359,7 @@ export function Combobox({
               setOpenState(false);
             }
           }}
-          className="w-full rounded-md border border-hairline bg-subtle pe-8 ps-3 py-1.5 font-mono text-xs text-ink placeholder:text-inkMuted transition-colors hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent/30 disabled:opacity-50"
+          className="w-full rounded-[14px] border border-hairline bg-subtle pe-8 ps-3.5 py-2 font-mono text-xs text-ink placeholder:text-inkMuted transition-all duration-200 ease-apple hover:border-hairlineHover focus:border-accent focus:bg-elevated focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:opacity-50"
         />
         <button
           type="button"
@@ -389,7 +389,7 @@ export function Combobox({
               width: pos.width,
               maxHeight: pos.maxHeight,
             }}
-            className="z-[9999] overflow-y-auto rounded-lg border border-hairline bg-elevated p-1 shadow-2xl shadow-black/40"
+            className="glass-modal z-[9999] overflow-y-auto rounded-[18px] p-1.5"
           >
             {!allowCustom && (
               <div className="mb-1 flex items-center gap-1.5 border-b border-hairline px-2 py-1 text-[11px] text-inkMuted">
@@ -409,8 +409,8 @@ export function Combobox({
                     setOpenState(false);
                   }}
                   className={cn(
-                    'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-start text-xs transition-colors hover:bg-subtle',
-                    isSelected ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400' : 'text-inkSecondary',
+                    'flex w-full items-center justify-between gap-2 rounded-[12px] px-3 py-2 text-start text-xs transition-colors hover:bg-subtle',
+                    isSelected ? 'bg-accent/15 text-accent' : 'text-inkSecondary',
                   )}
                 >
                   <span className="min-w-0 flex-1">
@@ -423,7 +423,7 @@ export function Combobox({
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
                     {opt.rightSlot}
-                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-500" />}
+                    {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-accent" />}
                   </span>
                 </button>
               );

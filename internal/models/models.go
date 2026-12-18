@@ -67,17 +67,25 @@ type Admin struct {
 	CreatedAt         time.Time        `json:"created_at"`
 }
 
+type TunnelEngineInfo struct {
+	Installed bool   `json:"installed"`
+	Version   string `json:"version,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
 type NodeEngineStatus struct {
-	XrayRunning    bool   `json:"xray_running"`
-	XrayVersion    string `json:"xray_version,omitempty"`
-	XrayError      string `json:"xray_error,omitempty"`
-	XrayInbounds   int    `json:"xray_inbounds"`
-	WGRunning      bool   `json:"wg_running"`
-	WGInterfaces   int    `json:"wg_interfaces"`
-	WGPeers        int    `json:"wg_peers"`
-	WGError        string `json:"wg_error,omitempty"`
-	ActiveInbounds int    `json:"active_inbounds"`
-	UptimeSec      int64  `json:"uptime_sec"`
+	XrayRunning    bool                        `json:"xray_running"`
+	XrayVersion    string                      `json:"xray_version,omitempty"`
+	XrayError      string                      `json:"xray_error,omitempty"`
+	XrayInbounds   int                         `json:"xray_inbounds"`
+	WGRunning      bool                        `json:"wg_running"`
+	WGInterfaces   int                         `json:"wg_interfaces"`
+	WGPeers        int                         `json:"wg_peers"`
+	WGError        string                      `json:"wg_error,omitempty"`
+	ActiveInbounds int                         `json:"active_inbounds"`
+	UptimeSec      int64                       `json:"uptime_sec"`
+	TunnelEngines  map[string]TunnelEngineInfo `json:"tunnel_engines,omitempty"`
 }
 
 type Node struct {
@@ -181,53 +189,74 @@ type RemoteClientBinding struct {
 }
 
 type TunnelConfig struct {
-	MuxConns       int    `json:"mux_conns"`
-	ObfsTLS        bool   `json:"obfs_tls"`
-	AutoHostID     string `json:"auto_host_id,omitempty"`
-	CarryTCP       bool   `json:"carry_tcp"`
-	CarryUDP       bool   `json:"carry_udp"`
-	Preset         string `json:"preset,omitempty"`
-	ConnectionPool int    `json:"connection_pool,omitempty"`
-	ChannelSize    int    `json:"channel_size,omitempty"`
-	NoDelay        bool   `json:"nodelay"`
-	HeartbeatSec   int    `json:"heartbeat_sec,omitempty"`
-	WSPath         string `json:"ws_path,omitempty"`
-	TargetHost     string `json:"target_host,omitempty"`
+	MuxConns         int    `json:"mux_conns"`
+	ObfsTLS          bool   `json:"obfs_tls"`
+	AutoHostID       string `json:"auto_host_id,omitempty"`
+	CarryTCP         bool   `json:"carry_tcp"`
+	CarryUDP         bool   `json:"carry_udp"`
+	Preset           string `json:"preset,omitempty"`
+	ConnectionPool   int    `json:"connection_pool,omitempty"`
+	ChannelSize      int    `json:"channel_size,omitempty"`
+	NoDelay          bool   `json:"nodelay"`
+	HeartbeatSec     int    `json:"heartbeat_sec,omitempty"`
+	WSPath           string `json:"ws_path,omitempty"`
+	TargetHost       string `json:"target_host,omitempty"`
+	FallbackMode     string `json:"fallback_mode,omitempty"`
+	NoisePrivateKey  string `json:"noise_private_key,omitempty"`
+	NoisePublicKey   string `json:"noise_public_key,omitempty"`
+	TLSCertPath      string `json:"tls_cert_path,omitempty"`
+	TLSKeyPath       string `json:"tls_key_path,omitempty"`
+	SNI              string `json:"sni,omitempty"`
+	AggressivePool   bool   `json:"aggressive_pool,omitempty"`
+	MuxVersion       int    `json:"mux_version,omitempty"`
+	MuxFrameSize     int    `json:"mux_framesize,omitempty"`
+	MuxReceiveBuffer int    `json:"mux_recievebuffer,omitempty"`
+	MuxStreamBuffer  int    `json:"mux_streambuffer,omitempty"`
+	MSS              int    `json:"mss,omitempty"`
+	SoRcvBuf         int    `json:"so_rcvbuf,omitempty"`
+	SoSndBuf         int    `json:"so_sndbuf,omitempty"`
+	DialTimeout      int    `json:"dial_timeout,omitempty"`
+	RetryInterval    int    `json:"retry_interval,omitempty"`
 }
 
 type Tunnel struct {
-	ID              int64          `json:"id"`
-	Name            string         `json:"name"`
-	IranNodeID      int64          `json:"iran_node_id"`
-	IranNodeName    string         `json:"iran_node_name,omitempty"`
-	IranNodeHost    string         `json:"iran_node_host,omitempty"`
-	ForeignNodeID   int64          `json:"foreign_node_id"`
-	ForeignNodeName string         `json:"foreign_node_name,omitempty"`
-	ForeignNodeHost string         `json:"foreign_node_host,omitempty"`
-	InboundID       *int64         `json:"inbound_id"`
-	InboundTag      string         `json:"inbound_tag,omitempty"`
-	InboundProtocol string         `json:"inbound_protocol,omitempty"`
-	Mode            string         `json:"mode"`
-	Protocol        string         `json:"protocol"`
-	ListenPort      int            `json:"listen_port"`
-	TargetPort      int            `json:"target_port"`
-	TransportPort   int            `json:"transport_port"`
-	MTU             int            `json:"mtu"`
-	KeepaliveSec    int            `json:"keepalive_sec"`
-	PSKEnc          string         `json:"-"`
-	PSK             string         `json:"-"`
-	ConfigEnc       string         `json:"-"`
-	Config          TunnelConfig   `json:"config"`
-	Enabled         bool           `json:"enabled"`
-	Status          string         `json:"status"`
-	LatencyMs       float64        `json:"latency_ms"`
-	PacketLoss      float64        `json:"packet_loss"`
-	RxBytes         int64          `json:"rx_bytes"`
-	TxBytes         int64          `json:"tx_bytes"`
-	LastError       string         `json:"last_error"`
-	LastCheckedAt   *time.Time     `json:"last_checked_at"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
+	ID                int64        `json:"id"`
+	Name              string       `json:"name"`
+	IranNodeID        int64        `json:"iran_node_id"`
+	IranNodeName      string       `json:"iran_node_name,omitempty"`
+	IranNodeHost      string       `json:"iran_node_host,omitempty"`
+	ForeignNodeID     int64        `json:"foreign_node_id"`
+	ForeignNodeName   string       `json:"foreign_node_name,omitempty"`
+	ForeignNodeHost   string       `json:"foreign_node_host,omitempty"`
+	InboundID         *int64       `json:"inbound_id"`
+	InboundTag        string       `json:"inbound_tag,omitempty"`
+	InboundProtocol   string       `json:"inbound_protocol,omitempty"`
+	Engine            string       `json:"engine"`
+	Mode              string       `json:"mode"`
+	Protocol          string       `json:"protocol"`
+	ListenPort        int          `json:"listen_port"`
+	TargetPort        int          `json:"target_port"`
+	TransportPort     int          `json:"transport_port"`
+	MTU               int          `json:"mtu"`
+	KeepaliveSec      int          `json:"keepalive_sec"`
+	PSKEnc            string       `json:"-"`
+	PSK               string       `json:"-"`
+	ConfigEnc         string       `json:"-"`
+	Config            TunnelConfig `json:"config"`
+	TrafficLimitBytes int64        `json:"traffic_limit_bytes"`
+	Enabled           bool         `json:"enabled"`
+	Status            string       `json:"status"`
+	LatencyMs         float64      `json:"latency_ms"`
+	PacketLoss        float64      `json:"packet_loss"`
+	RxBytes           int64        `json:"rx_bytes"`
+	TxBytes           int64        `json:"tx_bytes"`
+	ActiveConns       int          `json:"active_conns"`
+	LastError         string       `json:"last_error"`
+	IranError         string       `json:"iran_error"`
+	ForeignError      string       `json:"foreign_error"`
+	LastCheckedAt     *time.Time   `json:"last_checked_at"`
+	CreatedAt         time.Time    `json:"created_at"`
+	UpdatedAt         time.Time    `json:"updated_at"`
 }
 
 type Inbound struct {

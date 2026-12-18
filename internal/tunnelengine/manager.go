@@ -15,16 +15,19 @@ import (
 	"time"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/models"
+	"mixgate/internal/tunnelengine/external"
 )
 
 type LinkTestResult struct {
-	Reachable      bool    `json:"reachable"`
-	TargetPortOpen bool    `json:"target_port_open"`
-	LatencyMs      float64 `json:"latency_ms"`
-	JitterMs       float64 `json:"jitter_ms"`
-	PacketLoss     float64 `json:"packet_loss"`
-	Error          string  `json:"error,omitempty"`
-	Detail         string  `json:"detail,omitempty"`
+	Reachable      bool     `json:"reachable"`
+	TargetPortOpen bool     `json:"target_port_open"`
+	LatencyMs      float64  `json:"latency_ms"`
+	JitterMs       float64  `json:"jitter_ms"`
+	PacketLoss     float64  `json:"packet_loss"`
+	Error          string   `json:"error,omitempty"`
+	Detail         string   `json:"detail,omitempty"`
+	RequiredPorts  []string `json:"required_ports,omitempty"`
 }
 
 type tunnelRunner interface {
@@ -33,9 +36,34 @@ type tunnelRunner interface {
 	TestLink(ctx context.Context, timeout time.Duration) LinkTestResult
 }
 
+type externalRunnerAdapter struct {
+	runner *external.ProcessRunner
+}
+
+func (a *externalRunnerAdapter) Stop() {
+	a.runner.Stop()
+}
+
+func (a *externalRunnerAdapter) Probe(ctx context.Context, count int, timeout time.Duration) (float64, float64, float64, error) {
+	return a.runner.Probe(ctx, count, timeout)
+}
+
+func (a *externalRunnerAdapter) TestLink(ctx context.Context, timeout time.Duration) LinkTestResult {
+	reach, open, lat, loss, errMsg, detail := a.runner.TestLink(ctx, timeout)
+	return LinkTestResult{
+		Reachable:      reach,
+		TargetPortOpen: open,
+		LatencyMs:      lat,
+		PacketLoss:     loss,
+		Error:          errMsg,
+		Detail:         detail,
+	}
+}
+
 type tunnelRuntimeStats struct {
-	rxBytes atomic.Int64
-	txBytes atomic.Int64
+	rxBytes     atomic.Int64
+	txBytes     atomic.Int64
+	activeConns atomic.Int64
 
 	mu          sync.RWMutex
 	status      string
@@ -50,6 +78,23 @@ func newTunnelRuntimeStats() *tunnelRuntimeStats {
 	return &tunnelRuntimeStats{
 		status: "pending",
 	}
+}
+
+func (s *tunnelRuntimeStats) SetRxTx(rx, tx int64) {
+	if rx > s.rxBytes.Load() {
+		s.rxBytes.Store(rx)
+	}
+	if tx > s.txBytes.Load() {
+		s.txBytes.Store(tx)
+	}
+}
+
+func (s *tunnelRuntimeStats) SetActiveConns(n int64) {
+	s.activeConns.Store(n)
+}
+
+func (s *tunnelRuntimeStats) SetError(msg string) {
+	s.setError(msg)
 }
 
 func (s *tunnelRuntimeStats) setError(msg string) {
@@ -72,10 +117,17 @@ func (s *tunnelRuntimeStats) setHealth(status string, latencyMs, jitterMs, packe
 func (s *tunnelRuntimeStats) snapshot(cfg agenthub.SyncTunnelItem) TunnelStatus {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	eng := NormalizeEngine(cfg.Engine)
+	conns := int(s.activeConns.Load())
+	diag := s.lastError
+	if diag == "" && cfg.Role == "iran" && conns > 0 {
+		diag = fmt.Sprintf("listening on :%d, %d active pool conn(s)", cfg.ListenPort, conns)
+	}
 	return TunnelStatus{
 		TunnelID:      cfg.TunnelID,
 		Name:          cfg.Name,
 		Role:          cfg.Role,
+		Engine:        eng,
 		Mode:          cfg.Mode,
 		Protocol:      cfg.Protocol,
 		ListenPort:    cfg.ListenPort,
@@ -89,7 +141,9 @@ func (s *tunnelRuntimeStats) snapshot(cfg agenthub.SyncTunnelItem) TunnelStatus 
 		PacketLoss:    s.packetLoss,
 		RxBytes:       s.rxBytes.Load(),
 		TxBytes:       s.txBytes.Load(),
+		ActiveConns:   conns,
 		LastError:     s.lastError,
+		Diagnostic:    diag,
 		LastChecked:   s.lastChecked,
 	}
 }
@@ -98,6 +152,7 @@ type TunnelStatus struct {
 	TunnelID      int64     `json:"tunnel_id"`
 	Name          string    `json:"name"`
 	Role          string    `json:"role"`
+	Engine        string    `json:"engine"`
 	Mode          string    `json:"mode"`
 	Protocol      string    `json:"protocol"`
 	ListenPort    int       `json:"listen_port"`
@@ -111,7 +166,9 @@ type TunnelStatus struct {
 	PacketLoss    float64   `json:"packet_loss"`
 	RxBytes       int64     `json:"rx_bytes"`
 	TxBytes       int64     `json:"tx_bytes"`
+	ActiveConns   int       `json:"active_conns"`
 	LastError     string    `json:"last_error,omitempty"`
+	Diagnostic    string    `json:"diagnostic,omitempty"`
 	LastChecked   time.Time `json:"last_checked,omitempty"`
 }
 
@@ -124,6 +181,7 @@ type managedTunnel struct {
 
 type Manager struct {
 	dataDir       string
+	enginesDir    string
 	probeInterval time.Duration
 
 	mu      sync.RWMutex
@@ -138,11 +196,29 @@ func NewManager(dataDir string) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		dataDir:       dataDir,
+		enginesDir:    external.DefaultEnginesDir,
 		probeInterval: 10 * time.Second,
 		active:        make(map[int64]*managedTunnel),
 		ctx:           ctx,
 		cancel:        cancel,
 	}
+}
+
+func (m *Manager) SetEnginesDir(dir string) {
+	if strings.TrimSpace(dir) != "" {
+		m.enginesDir = strings.TrimSpace(dir)
+	}
+}
+
+func (m *Manager) DetectEngines() map[string]models.TunnelEngineInfo {
+	return external.DetectInstalledEngines(m.enginesDir)
+}
+
+func (m *Manager) InstallEngine(ctx context.Context, engine, targetVer string) (models.TunnelEngineInfo, error) {
+	return external.InstallEngine(ctx, m.enginesDir, engine, targetVer, &external.InstallOptions{
+		EnginesDir: m.enginesDir,
+		Force:      true,
+	})
 }
 
 func (m *Manager) SetProbeInterval(d time.Duration) {
@@ -240,7 +316,7 @@ func (m *Manager) Reconcile(items []agenthub.SyncTunnelItem) error {
 			continue
 		}
 		stats := newTunnelRuntimeStats()
-		runner, err := startTunnelRunner(m.ctx, cfg, stats)
+		runner, err := m.startTunnelRunner(m.ctx, cfg, stats)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("tunnel %d (%s): %v", id, cfg.Name, err))
 			continue
@@ -298,6 +374,7 @@ func (m *Manager) TestTunnel(ctx context.Context, tunnelID int64, timeout time.D
 		}
 	}
 	res := mt.runner.TestLink(ctx, timeout)
+	res.RequiredPorts = RequiredIranPorts(mt.cfg)
 	status := ClassifyHealth(res.PacketLoss, res.Reachable)
 	mt.stats.setHealth(status, res.LatencyMs, res.JitterMs, res.PacketLoss, res.Error)
 	return res
@@ -318,19 +395,19 @@ func (m *Manager) CollectTelemetry() []agenthub.TunnelTelemetryItem {
 	defer m.mu.RUnlock()
 	out := make([]agenthub.TunnelTelemetryItem, 0, len(m.active))
 	for _, mt := range m.active {
-		if mt.cfg.Role != "iran" {
-			continue
-		}
 		snap := mt.stats.snapshot(mt.cfg)
 		out = append(out, agenthub.TunnelTelemetryItem{
-			TunnelID:   snap.TunnelID,
-			Status:     snap.Status,
-			LatencyMs:  snap.LatencyMs,
-			JitterMs:   snap.JitterMs,
-			PacketLoss: snap.PacketLoss,
-			RxBytes:    snap.RxBytes,
-			TxBytes:    snap.TxBytes,
-			LastError:  snap.LastError,
+			TunnelID:    snap.TunnelID,
+			Role:        mt.cfg.Role,
+			Status:      snap.Status,
+			LatencyMs:   snap.LatencyMs,
+			JitterMs:    snap.JitterMs,
+			PacketLoss:  snap.PacketLoss,
+			RxBytes:     snap.RxBytes,
+			TxBytes:     snap.TxBytes,
+			ActiveConns: snap.ActiveConns,
+			LastError:   snap.LastError,
+			Diagnostic:  snap.Diagnostic,
 		})
 	}
 	return out
@@ -366,12 +443,29 @@ func (m *Manager) StopAll() {
 	m.wg.Wait()
 }
 
-func startTunnelRunner(ctx context.Context, cfg agenthub.SyncTunnelItem, stats *tunnelRuntimeStats) (tunnelRunner, error) {
-	mode := NormalizeMode(cfg.Mode)
-	if mode == "direct" {
-		return startDirectTunnel(ctx, cfg, stats)
+func (m *Manager) startTunnelRunner(ctx context.Context, cfg agenthub.SyncTunnelItem, stats *tunnelRuntimeStats) (tunnelRunner, error) {
+	eng := NormalizeEngine(cfg.Engine)
+	if eng != "native" {
+		r, err := external.StartProcessRunner(ctx, m.dataDir, m.enginesDir, cfg, stats)
+		if err != nil {
+			return nil, err
+		}
+		return &externalRunnerAdapter{runner: r}, nil
 	}
-	return startReverseTunnel(ctx, cfg, stats)
+
+	mode := NormalizeMode(cfg.Mode)
+	switch mode {
+	case "direct":
+		return startDirectTunnel(ctx, cfg, stats)
+	case "udp":
+		return startRawUDPReverseTunnel(ctx, cfg, stats)
+	case "udp_quic":
+		return startQUICReverseTunnel(ctx, cfg, stats)
+	case "icmp":
+		return startICMPTunnel(ctx, cfg, stats)
+	default:
+		return startReverseTunnel(ctx, cfg, stats)
+	}
 }
 
 func tunnelConfigKey(cfg agenthub.SyncTunnelItem) string {

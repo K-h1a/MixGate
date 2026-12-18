@@ -98,13 +98,17 @@ type wsListener struct {
 }
 
 func listenWebSocket(addr, path string, useTLS bool) (net.Listener, error) {
+	return listenWebSocketWithTLS(addr, path, useTLS, "", "", "")
+}
+
+func listenWebSocketWithTLS(addr, path string, useTLS bool, certPath, keyPath, sni string) (net.Listener, error) {
 	baseLn, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	ln := baseLn
 	if useTLS {
-		tlsCfg, terr := generateEphemeralTLSConfig()
+		tlsCfg, terr := loadOrGenerateTLSConfig(certPath, keyPath, sni, []string{"http/1.1"})
 		if terr != nil {
 			_ = baseLn.Close()
 			return nil, terr
@@ -136,6 +140,11 @@ func listenWebSocket(addr, path string, useTLS bool) (net.Listener, error) {
 		case <-wl.closedCh:
 			_ = nc.Close()
 		}
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<!doctype html><html><head><title>Welcome</title></head><body><h1>Service Ready</h1></body></html>"))
 	})
 
 	wl.srv = &http.Server{
@@ -171,6 +180,10 @@ func (w *wsListener) Addr() net.Addr {
 }
 
 func dialWebSocket(ctx context.Context, targetAddr, path string, useTLS bool) (net.Conn, error) {
+	return dialWebSocketWithSNI(ctx, targetAddr, path, useTLS, "")
+}
+
+func dialWebSocketWithSNI(ctx context.Context, targetAddr, path string, useTLS bool, sni string) (net.Conn, error) {
 	scheme := "ws"
 	if useTLS {
 		scheme = "wss"
@@ -185,10 +198,14 @@ func dialWebSocket(ctx context.Context, targetAddr, path string, useTLS bool) (n
 		dialer.TLSClientConfig = &tls.Config{
 			MinVersion:         tls.VersionTLS13,
 			InsecureSkipVerify: true,
+			ServerName:         sni,
 		}
 	}
 	hdr := http.Header{}
 	hdr.Set("User-Agent", browserUserAgent)
+	if sni != "" {
+		hdr.Set("Host", sni)
+	}
 	ws, _, err := dialer.DialContext(ctx, u, hdr)
 	if err != nil {
 		return nil, err

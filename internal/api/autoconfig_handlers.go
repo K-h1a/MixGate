@@ -266,6 +266,7 @@ func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
 			IranNodeID:    iranNode.ID,
 			ForeignNodeID: foreignNode.ID,
 			InboundID:     &primaryInb.ID,
+			Engine:        "native",
 			Mode:          mode,
 			Protocol:      proto,
 			ListenPort:    listenPort,
@@ -399,11 +400,7 @@ func (s *Server) buildAutoConfigPlan(ctx context.Context, foreignNode, iranNode 
 
 	tunnelMode := ""
 	if iranNode != nil {
-		if (profile == "kernel_wireguard" || profile == "amneziawg") && iranNetRes.PeerReach && iranNetRes.PeerRTTMs > 0 && iranNetRes.PeerRTTMs < 65 {
-			tunnelMode = "udp_kcp"
-		} else {
-			tunnelMode = "tcpmux"
-		}
+		tunnelMode = "tcpmux"
 	}
 
 	optimalMTU := computeOptimalMTU(profile, tunnelMode)

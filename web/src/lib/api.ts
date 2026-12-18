@@ -45,6 +45,7 @@ import type {
   TestOutboundResponse,
   ThreeXUIAPIGeneration,
   TOTPSetupResponse,
+  TunnelEngine,
   TunnelItem,
   TunnelMode,
   TunnelPreset,
@@ -269,6 +270,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ engine }),
     }),
+
+  installNodeEngine: (id: number, engine: 'backhaul' | 'rathole' | 'gost', version = 'latest') =>
+    request<{ engine: string; installed: boolean; version?: string; path?: string; error?: string }>(
+      `/api/nodes/${id}/engines/install`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ engine, version }),
+      },
+    ),
 
   deleteNode: (id: number) =>
     request<{ status: string }>(`/api/nodes/${id}`, { method: 'DELETE' }),
@@ -635,6 +645,7 @@ export const api = {
     iran_node_id: number;
     foreign_node_id: number;
     inbound_id?: number | null;
+    engine?: TunnelEngine;
     mode: TunnelMode;
     protocol?: TunnelProtocol;
     carry_tcp?: boolean;
@@ -653,6 +664,10 @@ export const api = {
     nodelay?: boolean;
     obfs_tls?: boolean;
     ws_path?: string;
+    traffic_limit_bytes?: number;
+    fallback_mode?: string;
+    sni?: string;
+    aggressive_pool?: boolean;
     enabled?: boolean;
     auto_create_host?: boolean;
   }) =>
@@ -668,6 +683,7 @@ export const api = {
       iran_node_id?: number;
       foreign_node_id?: number;
       inbound_id?: number | null;
+      engine?: TunnelEngine;
       mode?: TunnelMode;
       protocol?: TunnelProtocol;
       carry_tcp?: boolean;
@@ -686,6 +702,10 @@ export const api = {
       nodelay?: boolean;
       obfs_tls?: boolean;
       ws_path?: string;
+      traffic_limit_bytes?: number;
+      fallback_mode?: string;
+      sni?: string;
+      aggressive_pool?: boolean;
       enabled?: boolean;
       auto_create_host?: boolean;
     },

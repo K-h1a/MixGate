@@ -447,6 +447,35 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 				Seq:     tunState.Version,
 				Payload: ackRaw,
 			})
+			go func() {
+				time.Sleep(1500 * time.Millisecond)
+				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+			}()
+		} else if env.Type == agenthub.TypeInstallEngine {
+			var instReq agenthub.InstallEngineRequestPayload
+			if err := json.Unmarshal(env.Payload, &instReq); err != nil {
+				continue
+			}
+			go func(req agenthub.InstallEngineRequestPayload) {
+				info, err := a.tunnelMgr.InstallEngine(ctx, req.Engine, req.Version)
+				resp := agenthub.InstallEngineResponsePayload{
+					RequestID: req.RequestID,
+					Engine:    req.Engine,
+					Installed: info.Installed,
+					Version:   info.Version,
+					Path:      info.Path,
+				}
+				if err != nil {
+					resp.Error = err.Error()
+					a.recordError("engine install " + req.Engine + ": " + err.Error())
+				}
+				respRaw, _ := json.Marshal(resp)
+				_ = sendEnvelope(agenthub.Envelope{
+					Type:    agenthub.TypeInstallEngineResult,
+					Payload: respRaw,
+				})
+				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+			}(instReq)
 		} else if env.Type == agenthub.TypeProbeNetwork {
 			var netReq agenthub.ProbeNetworkRequestPayload
 			if err := json.Unmarshal(env.Payload, &netReq); err != nil {
@@ -645,9 +674,11 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 			WGError:        wgSt.LastError,
 			ActiveInbounds: activeInbounds,
 			UptimeSec:      snap.UptimeSec,
+			TunnelEngines:  a.tunnelMgr.DetectEngines(),
 		},
 		UpdateStatus:   upSt,
 		PeerStats:      allStats,
+		TunnelStats:    a.tunnelMgr.CollectTelemetry(),
 		FlappingEvents: flaps,
 		Errors:         a.drainErrors(),
 	}

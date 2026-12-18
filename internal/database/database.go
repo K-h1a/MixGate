@@ -230,7 +230,7 @@ func (s *Store) migratePostgres(ctx context.Context) error {
 			}
 		}
 		for _, name := range names {
-			if name <= "011_v030_telemetry_and_versions.sql" {
+			if name <= "012_v040_tunnel_engines.sql" {
 				if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING", name); err != nil {
 					_ = tx.Rollback()
 					return fmt.Errorf("record bootstrap migration %s: %w", name, err)
@@ -492,7 +492,15 @@ CREATE TABLE IF NOT EXISTS tunnels (
     iran_node_id BIGINT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     foreign_node_id BIGINT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     inbound_id BIGINT NULL REFERENCES inbounds(id) ON DELETE SET NULL,
-    mode TEXT NOT NULL CHECK (mode IN ('tcp', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux', 'stealth', 'udp_kcp', 'direct', 'udp_direct', 'udp_reverse', 'tcp_mux', 'faketcp')),
+    engine TEXT NOT NULL DEFAULT 'native' CHECK (engine IN ('native', 'backhaul', 'rathole', 'gost')),
+    mode TEXT NOT NULL CHECK (mode IN (
+        'tcp', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux', 'stealth',
+        'udp', 'udp_kcp', 'udp_quic', 'icmp', 'direct',
+        'udp_direct', 'udp_reverse', 'tcp_mux', 'faketcp',
+        'noise', 'tls', 'websocket',
+        'relay+tcp', 'relay+tls', 'relay+ws', 'relay+wss', 'relay+mwss',
+        'relay+kcp', 'relay+quic', 'relay+grpc', 'relay+h2'
+    )),
     protocol TEXT NOT NULL DEFAULT 'tcp' CHECK (protocol IN ('udp', 'tcp', 'both')),
     listen_port INTEGER NOT NULL,
     target_port INTEGER NOT NULL,
@@ -501,13 +509,17 @@ CREATE TABLE IF NOT EXISTS tunnels (
     keepalive_sec INTEGER NOT NULL DEFAULT 25,
     psk_enc TEXT NOT NULL DEFAULT '',
     config_enc TEXT NOT NULL DEFAULT '',
+    traffic_limit_bytes BIGINT NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('up', 'degraded', 'down', 'pending')),
     latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0,
     packet_loss DOUBLE PRECISION NOT NULL DEFAULT 0,
     rx_bytes BIGINT NOT NULL DEFAULT 0,
     tx_bytes BIGINT NOT NULL DEFAULT 0,
+    active_conns INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NOT NULL DEFAULT '',
+    iran_error TEXT NOT NULL DEFAULT '',
+    foreign_error TEXT NOT NULL DEFAULT '',
     last_checked_at TEXT NULL,
     created_at TEXT NOT NULL DEFAULT (TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
     updated_at TEXT NOT NULL DEFAULT (TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
@@ -611,6 +623,7 @@ CREATE INDEX IF NOT EXISTS idx_inbound_hosts_inbound_sort ON inbound_hosts(inbou
 CREATE INDEX IF NOT EXISTS idx_tunnels_iran_node ON tunnels(iran_node_id);
 CREATE INDEX IF NOT EXISTS idx_tunnels_foreign_node ON tunnels(foreign_node_id);
 CREATE INDEX IF NOT EXISTS idx_tunnels_inbound_id ON tunnels(inbound_id);
+CREATE INDEX IF NOT EXISTS idx_tunnels_engine ON tunnels(engine);
 CREATE INDEX IF NOT EXISTS idx_node_panels_type ON node_panels(panel_type);
 CREATE INDEX IF NOT EXISTS idx_node_panels_enabled ON node_panels(enabled);
 CREATE INDEX IF NOT EXISTS idx_federation_keys_hash ON federation_keys(key_hash);

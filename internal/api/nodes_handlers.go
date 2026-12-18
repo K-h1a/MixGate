@@ -118,6 +118,52 @@ func (s *Server) handleRestartNodeEngine(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *Server) handleInstallNodeEngine(w http.ResponseWriter, r *http.Request) {
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	var req struct {
+		Engine  string `json:"engine"`
+		Version string `json:"version"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid engine install payload")
+		return
+	}
+	eng := strings.ToLower(strings.TrimSpace(req.Engine))
+	if eng != "backhaul" && eng != "rathole" && eng != "gost" {
+		writeError(w, http.StatusBadRequest, "engine must be backhaul, rathole, or gost")
+		return
+	}
+	resp, err := s.hub.InstallEngineOnNode(r.Context(), id, eng, strings.TrimSpace(req.Version))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if resp.Error != "" {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"engine":    resp.Engine,
+			"installed": resp.Installed,
+			"version":   resp.Version,
+			"path":      resp.Path,
+			"error":     resp.Error,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"engine":    resp.Engine,
+		"installed": resp.Installed,
+		"version":   resp.Version,
+		"path":      resp.Path,
+	})
+}
+
 func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request) {
 	var req createEnrollTokenRequest
 	if err := decodeJSON(r, &req); err != nil {

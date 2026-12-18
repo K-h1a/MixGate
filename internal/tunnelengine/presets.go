@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"net"
 	"strings"
@@ -27,6 +28,19 @@ type PresetParams struct {
 	SockBufBytes   int
 }
 
+func NormalizeEngine(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "backhaul":
+		return "backhaul"
+	case "rathole":
+		return "rathole"
+	case "gost", "gost3", "gostv3":
+		return "gost"
+	default:
+		return "native"
+	}
+}
+
 func NormalizeMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "tcp":
@@ -43,10 +57,20 @@ func NormalizeMode(raw string) string {
 		return "wssmux"
 	case "stealth":
 		return "stealth"
+	case "udp":
+		return "udp"
 	case "udp_kcp", "kcp", "udp_reverse":
 		return "udp_kcp"
+	case "udp_quic", "quic":
+		return "udp_quic"
+	case "icmp":
+		return "icmp"
 	case "direct", "udp_direct":
 		return "direct"
+	case "noise", "tls", "websocket",
+		"relay+tcp", "relay+tls", "relay+ws", "relay+wss", "relay+mwss",
+		"relay+kcp", "relay+quic", "relay+grpc", "relay+h2":
+		return strings.ToLower(strings.TrimSpace(raw))
 	default:
 		return "tcpmux"
 	}
@@ -55,6 +79,15 @@ func NormalizeMode(raw string) string {
 func IsMuxMode(mode string) bool {
 	switch NormalizeMode(mode) {
 	case "tcpmux", "wsmux", "wssmux", "udp_kcp":
+		return true
+	default:
+		return false
+	}
+}
+
+func IsUDPCarrierMode(mode string) bool {
+	switch NormalizeMode(mode) {
+	case "udp", "udp_kcp", "udp_quic", "relay+kcp", "relay+quic":
 		return true
 	default:
 		return false
@@ -152,6 +185,17 @@ func resolveTargetHost(cfg agenthub.SyncTunnelItem) string {
 	return h
 }
 
+func resolvePeerHost(raw string) (string, error) {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return "", fmt.Errorf("peer host is empty; check server IP/domain on Master")
+	}
+	if hostOnly, _, err := net.SplitHostPort(h); err == nil && hostOnly != "" {
+		h = hostOnly
+	}
+	return strings.Trim(h, "[]"), nil
+}
+
 func resolveWSPath(cfg agenthub.SyncTunnelItem) string {
 	p := strings.TrimSpace(cfg.WSPath)
 	if p != "" {
@@ -162,6 +206,26 @@ func resolveWSPath(cfg agenthub.SyncTunnelItem) string {
 	}
 	sum := sha256.Sum256([]byte("mixgate-ws-path:" + cfg.PSK))
 	return "/ws/" + hex.EncodeToString(sum[:6])
+}
+
+func FormatDialError(proto, target string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "deadline exceeded"):
+		return fmt.Sprintf("dial %s %s: i/o timeout (check Iran firewall on transport port)", proto, target)
+	case strings.Contains(lower, "connection refused"):
+		return fmt.Sprintf("dial %s %s: connection refused (mixel port not listening)", proto, target)
+	case strings.Contains(lower, "invalid tunnel auth") || strings.Contains(lower, "hmac"):
+		return "authentication token mismatch"
+	case strings.Contains(lower, "no route to host") || strings.Contains(lower, "network is unreachable"):
+		return fmt.Sprintf("dial %s %s: network unreachable (verify Iran server public IP)", proto, target)
+	default:
+		return fmt.Sprintf("dial %s %s: %s", proto, target, msg)
+	}
 }
 
 func computeHMAC(psk string, parts ...[]byte) []byte {
@@ -203,6 +267,10 @@ func tuneUDPSocket(conn *net.UDPConn, bufBytes int) {
 }
 
 func generateEphemeralTLSConfig() (*tls.Config, error) {
+	return generateEphemeralTLSConfigWithALPN(nil, "")
+}
+
+func generateEphemeralTLSConfigWithALPN(alpn []string, sni string) (*tls.Config, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, err
@@ -211,10 +279,15 @@ func generateEphemeralTLSConfig() (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	cn := strings.TrimSpace(sni)
+	if cn == "" {
+		cn = "cdn-edge.cloudflare-dns.com"
+	}
 	now := time.Now().UTC()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "cdn-edge.cloudflare-dns.com"},
+		Subject:      pkix.Name{CommonName: cn},
+		DNSNames:     []string{cn},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(365 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
@@ -228,8 +301,29 @@ func generateEphemeralTLSConfig() (*tls.Config, error) {
 		Certificate: [][]byte{der},
 		PrivateKey:  key,
 	}
-	return &tls.Config{
+	cfg := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{cert},
-	}, nil
+	}
+	if len(alpn) > 0 {
+		cfg.NextProtos = alpn
+	}
+	return cfg, nil
+}
+
+func loadOrGenerateTLSConfig(certPath, keyPath, sni string, alpn []string) (*tls.Config, error) {
+	if strings.TrimSpace(certPath) != "" && strings.TrimSpace(keyPath) != "" {
+		cert, err := tls.LoadX509KeyPair(strings.TrimSpace(certPath), strings.TrimSpace(keyPath))
+		if err == nil {
+			cfg := &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{cert},
+			}
+			if len(alpn) > 0 {
+				cfg.NextProtos = alpn
+			}
+			return cfg, nil
+		}
+	}
+	return generateEphemeralTLSConfigWithALPN(alpn, sni)
 }

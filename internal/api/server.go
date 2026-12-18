@@ -231,6 +231,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/nodes/xray-version-all", superOnly(s.handleSetAllNodesXrayVersion))
 	mux.Handle("POST /api/nodes/{id}/update", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateNode))
 	mux.Handle("POST /api/nodes/{id}/xray-version", superOnly(s.handleSetNodeXrayVersion))
+	mux.Handle("POST /api/nodes/{id}/engines/install", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleInstallNodeEngine))
 	mux.Handle("POST /api/nodes/{id}/restart-engine", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleRestartNodeEngine))
 	mux.Handle("DELETE /api/nodes/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleDeleteNode))
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"mixgate/internal/models"
@@ -17,11 +18,11 @@ const tunnelSelectQuery = `
 		t.iran_node_id, ir.name, ir.host,
 		t.foreign_node_id, fr.name, fr.host,
 		t.inbound_id, COALESCE(i.tag, ''), COALESCE(i.protocol, ''),
-		t.mode, t.protocol, t.listen_port, t.target_port, t.transport_port,
-		t.mtu, t.keepalive_sec, t.psk_enc, t.config_enc,
+		t.engine, t.mode, t.protocol, t.listen_port, t.target_port, t.transport_port,
+		t.mtu, t.keepalive_sec, t.psk_enc, t.config_enc, t.traffic_limit_bytes,
 		t.enabled, t.status, t.latency_ms, t.packet_loss,
-		t.rx_bytes, t.tx_bytes, t.last_error, t.last_checked_at,
-		t.created_at, t.updated_at
+		t.rx_bytes, t.tx_bytes, t.active_conns, t.last_error, t.iran_error, t.foreign_error,
+		t.last_checked_at, t.created_at, t.updated_at
 	FROM tunnels t
 	JOIN nodes ir ON ir.id = t.iran_node_id
 	JOIN nodes fr ON fr.id = t.foreign_node_id
@@ -47,8 +48,12 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 		return nil, fmt.Errorf("encrypt tunnel config: %w", err)
 	}
 
+	engine := strings.ToLower(strings.TrimSpace(tun.Engine))
+	if engine == "" {
+		engine = "native"
+	}
 	if tun.Protocol == "" {
-		tun.Protocol = "udp"
+		tun.Protocol = "tcp"
 	}
 	if tun.MTU <= 0 {
 		tun.MTU = 1280
@@ -69,15 +74,15 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	id, err := s.insertID(ctx, `
 		INSERT INTO tunnels (
 			name, iran_node_id, foreign_node_id, inbound_id,
-			mode, protocol, listen_port, target_port, transport_port,
-			mtu, keepalive_sec, psk_enc, config_enc, enabled, status,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			engine, mode, protocol, listen_port, target_port, transport_port,
+			mtu, keepalive_sec, psk_enc, config_enc, traffic_limit_bytes,
+			enabled, status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		tun.Name, tun.IranNodeID, tun.ForeignNodeID, inboundID,
-		tun.Mode, tun.Protocol, tun.ListenPort, tun.TargetPort, tun.TransportPort,
-		tun.MTU, tun.KeepaliveSec, pskEnc, cfgEnc, boolToInt(tun.Enabled), tun.Status,
-		now, now,
+		engine, tun.Mode, tun.Protocol, tun.ListenPort, tun.TargetPort, tun.TransportPort,
+		tun.MTU, tun.KeepaliveSec, pskEnc, cfgEnc, tun.TrafficLimitBytes,
+		boolToInt(tun.Enabled), tun.Status, now, now,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert tunnel: %w", err)
@@ -116,6 +121,24 @@ func (s *Store) ListTunnels(ctx context.Context, nodeID int64) ([]models.Tunnel,
 	return out, rows.Err()
 }
 
+func (s *Store) ListTunnelsByInbound(ctx context.Context, inboundID int64) ([]models.Tunnel, error) {
+	rows, err := s.query(ctx, tunnelSelectQuery+" WHERE t.inbound_id = ? ORDER BY t.id DESC", inboundID)
+	if err != nil {
+		return nil, fmt.Errorf("list tunnels by inbound: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]models.Tunnel, 0)
+	for rows.Next() {
+		item, err := s.scanTunnel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *item)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.Tunnel, error) {
 	pskEnc := tun.PSKEnc
 	if tun.PSK != "" {
@@ -135,6 +158,11 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 		return nil, fmt.Errorf("encrypt tunnel config: %w", err)
 	}
 
+	engine := strings.ToLower(strings.TrimSpace(tun.Engine))
+	if engine == "" {
+		engine = "native"
+	}
+
 	var inboundID any
 	if tun.InboundID != nil && *tun.InboundID > 0 {
 		inboundID = *tun.InboundID
@@ -144,13 +172,15 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	res, err := s.exec(ctx, `
 		UPDATE tunnels
 		SET name = ?, iran_node_id = ?, foreign_node_id = ?, inbound_id = ?,
-			mode = ?, protocol = ?, listen_port = ?, target_port = ?, transport_port = ?,
-			mtu = ?, keepalive_sec = ?, psk_enc = ?, config_enc = ?, enabled = ?, updated_at = ?
+			engine = ?, mode = ?, protocol = ?, listen_port = ?, target_port = ?, transport_port = ?,
+			mtu = ?, keepalive_sec = ?, psk_enc = ?, config_enc = ?, traffic_limit_bytes = ?,
+			enabled = ?, updated_at = ?
 		WHERE id = ?
 	`,
 		tun.Name, tun.IranNodeID, tun.ForeignNodeID, inboundID,
-		tun.Mode, tun.Protocol, tun.ListenPort, tun.TargetPort, tun.TransportPort,
-		tun.MTU, tun.KeepaliveSec, pskEnc, cfgEnc, boolToInt(tun.Enabled), now, tun.ID,
+		engine, tun.Mode, tun.Protocol, tun.ListenPort, tun.TargetPort, tun.TransportPort,
+		tun.MTU, tun.KeepaliveSec, pskEnc, cfgEnc, tun.TrafficLimitBytes,
+		boolToInt(tun.Enabled), now, tun.ID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update tunnel: %w", err)
@@ -186,18 +216,72 @@ func (s *Store) SetTunnelEnabled(ctx context.Context, id int64, enabled bool) er
 }
 
 func (s *Store) UpdateTunnelTelemetry(ctx context.Context, tunnelID int64, status string, latencyMs, packetLoss float64, rxBytes, txBytes int64, lastErr string) error {
+	return s.UpdateTunnelRoleTelemetry(ctx, tunnelID, "iran", status, latencyMs, packetLoss, rxBytes, txBytes, 0, lastErr)
+}
+
+func (s *Store) UpdateTunnelRoleTelemetry(
+	ctx context.Context,
+	tunnelID int64,
+	role string,
+	status string,
+	latencyMs, packetLoss float64,
+	rxBytes, txBytes int64,
+	activeConns int,
+	lastErr string,
+) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	cleanErr := strings.TrimSpace(lastErr)
+
+	if strings.EqualFold(strings.TrimSpace(role), "foreign") {
+		_, err := s.exec(ctx, `
+			UPDATE tunnels
+			SET foreign_error = ?,
+				last_error = CASE
+					WHEN status != 'up' AND ? != '' THEN ?
+					ELSE last_error
+				END,
+				updated_at = ?
+			WHERE id = ?
+		`, cleanErr, cleanErr, cleanErr, now, tunnelID)
+		if err != nil {
+			return fmt.Errorf("update foreign tunnel telemetry: %w", err)
+		}
+		return nil
+	}
+
 	switch status {
 	case "up", "degraded", "down", "pending":
 	default:
 		status = "down"
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
+
+	if status == "up" {
+		_, err := s.exec(ctx, `
+			UPDATE tunnels
+			SET status = ?, latency_ms = ?, packet_loss = ?, rx_bytes = ?, tx_bytes = ?,
+				active_conns = ?, last_error = ?, iran_error = '', foreign_error = '',
+				last_checked_at = ?, updated_at = ?
+			WHERE id = ?
+		`, status, latencyMs, packetLoss, rxBytes, txBytes, activeConns, cleanErr, now, now, tunnelID)
+		if err != nil {
+			return fmt.Errorf("update tunnel telemetry: %w", err)
+		}
+		return nil
+	}
+
 	_, err := s.exec(ctx, `
 		UPDATE tunnels
 		SET status = ?, latency_ms = ?, packet_loss = ?, rx_bytes = ?, tx_bytes = ?,
-			last_error = ?, last_checked_at = ?, updated_at = ?
+			active_conns = ?,
+			iran_error = ?,
+			last_error = CASE
+				WHEN foreign_error != '' AND ? != '' THEN ? || ' | Kharej: ' || foreign_error
+				WHEN foreign_error != '' THEN 'Kharej: ' || foreign_error
+				ELSE ?
+			END,
+			last_checked_at = ?, updated_at = ?
 		WHERE id = ?
-	`, status, latencyMs, packetLoss, rxBytes, txBytes, lastErr, now, now, tunnelID)
+	`, status, latencyMs, packetLoss, rxBytes, txBytes, activeConns, cleanErr, cleanErr, cleanErr, cleanErr, now, now, tunnelID)
 	if err != nil {
 		return fmt.Errorf("update tunnel telemetry: %w", err)
 	}
@@ -298,11 +382,11 @@ func (s *Store) scanTunnel(scanner rowScanner) (*models.Tunnel, error) {
 		&t.IranNodeID, &t.IranNodeName, &t.IranNodeHost,
 		&t.ForeignNodeID, &t.ForeignNodeName, &t.ForeignNodeHost,
 		&inboundID, &t.InboundTag, &t.InboundProtocol,
-		&t.Mode, &t.Protocol, &t.ListenPort, &t.TargetPort, &t.TransportPort,
-		&t.MTU, &t.KeepaliveSec, &t.PSKEnc, &t.ConfigEnc,
+		&t.Engine, &t.Mode, &t.Protocol, &t.ListenPort, &t.TargetPort, &t.TransportPort,
+		&t.MTU, &t.KeepaliveSec, &t.PSKEnc, &t.ConfigEnc, &t.TrafficLimitBytes,
 		&enabledInt, &t.Status, &t.LatencyMs, &t.PacketLoss,
-		&t.RxBytes, &t.TxBytes, &t.LastError, &lastCheckedRaw,
-		&createdRaw, &updatedRaw,
+		&t.RxBytes, &t.TxBytes, &t.ActiveConns, &t.LastError, &t.IranError, &t.ForeignError,
+		&lastCheckedRaw, &createdRaw, &updatedRaw,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -311,6 +395,9 @@ func (s *Store) scanTunnel(scanner rowScanner) (*models.Tunnel, error) {
 		return nil, fmt.Errorf("scan tunnel: %w", err)
 	}
 
+	if strings.TrimSpace(t.Engine) == "" {
+		t.Engine = "native"
+	}
 	if inboundID.Valid && inboundID.Int64 > 0 {
 		v := inboundID.Int64
 		t.InboundID = &v

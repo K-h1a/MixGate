@@ -14,19 +14,23 @@ export function Button({
   ...props
 }: ButtonProps) {
   const variants = {
-    primary: 'bg-accent hover:bg-accentHover text-white border border-emerald-600/20',
-    secondary: 'bg-subtle hover:bg-hairline text-ink border border-hairline hover:border-hairlineHover',
-    danger: 'bg-rose-600 hover:bg-rose-500 text-white border border-rose-600/30',
-    ghost: 'bg-transparent hover:bg-subtle text-inkMuted hover:text-ink border border-transparent',
+    primary:
+      'bg-accent hover:bg-accentHover text-white border border-white/20 shadow-[0_6px_18px_rgba(10,132,255,0.28),inset_0_1px_0_rgba(255,255,255,0.28)] active:scale-[0.98]',
+    secondary:
+      'glass-pill hover:bg-elevated text-ink border-hairline hover:border-hairlineHover active:scale-[0.98]',
+    danger:
+      'bg-[#ff3b30] dark:bg-[#ff453a] hover:opacity-90 text-white border border-white/20 shadow-[0_6px_16px_rgba(255,59,48,0.26),inset_0_1px_0_rgba(255,255,255,0.24)] active:scale-[0.98]',
+    ghost:
+      'bg-transparent hover:bg-subtle text-inkMuted hover:text-ink border border-transparent active:scale-[0.98]',
   };
   const sizes = {
-    sm: 'px-2.5 py-1.5 text-xs',
-    md: 'px-3.5 py-2 text-sm',
+    sm: 'px-3 py-1.5 text-xs',
+    md: 'px-4 py-2 text-sm',
   };
   return (
     <button
       className={cn(
-        'inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed',
+        'inline-flex items-center justify-center gap-1.5 rounded-full font-medium transition-all duration-200 ease-apple disabled:opacity-45 disabled:cursor-not-allowed',
         variants[variant],
         sizes[size],
         className,
@@ -40,7 +44,7 @@ export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
   return (
     <div
       className={cn(
-        'rounded-lg border border-hairline bg-surface transition-colors',
+        'glass-card rounded-[22px]',
         className,
       )}
       {...props}
@@ -52,7 +56,7 @@ export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInp
   return (
     <input
       className={cn(
-        'w-full rounded-md border border-hairline bg-subtle px-3 py-1.5 text-sm text-ink placeholder:text-inkMuted transition-colors hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent/30 disabled:opacity-50',
+        'w-full rounded-[14px] border border-hairline bg-subtle px-3.5 py-2 text-sm text-ink placeholder:text-inkMuted transition-all duration-200 ease-apple hover:border-hairlineHover focus:border-accent focus:bg-elevated focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:opacity-50',
         className,
       )}
       {...props}
@@ -70,7 +74,7 @@ export function UnitInput({ unit, className, ...props }: UnitInputProps) {
       <Input className={cn('pe-14 font-mono', className)} {...props} />
       <span
         dir="ltr"
-        className="pointer-events-none absolute end-2 rounded border border-hairline bg-panel px-1.5 py-0.5 font-mono text-[10px] font-medium text-inkMuted"
+        className="pointer-events-none absolute end-2 rounded-full border border-hairline bg-panel px-2 py-0.5 font-mono text-[10px] font-medium text-inkMuted"
       >
         {unit}
       </span>
@@ -79,22 +83,30 @@ export function UnitInput({ unit, className, ...props }: UnitInputProps) {
 }
 
 interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
-  tone?: 'emerald' | 'amber' | 'rose' | 'sky' | 'neutral' | 'slate';
+  tone?: 'emerald' | 'amber' | 'rose' | 'sky' | 'blue' | 'indigo' | 'neutral' | 'slate';
 }
 
 export function Badge({ tone = 'neutral', className, ...props }: BadgeProps) {
   const tones = {
-    emerald: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/25',
-    amber: 'bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/25',
-    rose: 'bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/25',
-    sky: 'bg-sky-500/10 text-sky-700 dark:text-sky-400 border-sky-500/25',
+    emerald:
+      'bg-[#34c759]/12 dark:bg-[#30d158]/14 text-[#1e8e3e] dark:text-[#30d158] border-[#34c759]/25',
+    amber:
+      'bg-[#ff9500]/12 dark:bg-[#ff9f0a]/14 text-[#b25e00] dark:text-[#ff9f0a] border-[#ff9500]/25',
+    rose:
+      'bg-[#ff3b30]/12 dark:bg-[#ff453a]/14 text-[#c92a2a] dark:text-[#ff453a] border-[#ff3b30]/25',
+    sky:
+      'bg-[#007aff]/12 dark:bg-[#0a84ff]/15 text-[#0066d6] dark:text-[#409cff] border-[#007aff]/25',
+    blue:
+      'bg-[#007aff]/12 dark:bg-[#0a84ff]/15 text-[#0066d6] dark:text-[#409cff] border-[#007aff]/25',
+    indigo:
+      'bg-[#5856d6]/12 dark:bg-[#5e5ce6]/16 text-[#4745b8] dark:text-[#8b89ff] border-[#5856d6]/25',
     neutral: 'bg-subtle text-inkSecondary border-hairline',
     slate: 'bg-subtle text-inkSecondary border-hairline',
   };
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium',
+        'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium tracking-tight',
         tones[tone],
         className,
       )}
@@ -136,37 +148,37 @@ export function Modal({
     xl: 'max-w-4xl',
   };
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-md">
       <div
         className={cn(
-          'flex w-full flex-col overflow-hidden rounded-xl border border-hairline bg-elevated shadow-2xl shadow-black/30',
+          'glass-modal flex w-full flex-col overflow-hidden rounded-[24px]',
           fixedHeight ? 'h-[82vh] max-h-[760px]' : 'max-h-[88vh]',
           widths[size],
         )}
       >
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline bg-panel px-5 py-3.5">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline px-6 py-4">
           <div className="flex min-w-0 items-center gap-2.5">
-            <h3 className="truncate text-sm font-semibold text-ink">{title}</h3>
+            <h3 className="truncate text-[15px] font-semibold tracking-tight text-ink">{title}</h3>
             {headerExtra}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md p-1 text-inkMuted transition-colors hover:bg-subtle hover:text-ink"
+            className="flex h-7 w-7 items-center justify-center rounded-full bg-subtle text-inkMuted transition-colors hover:bg-hairline hover:text-ink"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
         {subHeader && (
-          <div className="shrink-0 border-b border-hairline bg-panel">
+          <div className="shrink-0 border-b border-hairline">
             {subHeader}
           </div>
         )}
-        <div className={cn('min-h-0 flex-1 overflow-y-auto', !noBodyPadding && 'px-5 py-4')}>
+        <div className={cn('min-h-0 flex-1 overflow-y-auto', !noBodyPadding && 'px-6 py-5')}>
           {children}
         </div>
         {footer && (
-          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-hairline bg-panel px-5 py-3">
+          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-hairline px-6 py-3.5">
             {footer}
           </div>
         )}

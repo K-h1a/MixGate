@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,7 +90,7 @@ func startTCPEchoServer(t *testing.T) (int, func()) {
 func verifyTCPRoundTrip(t *testing.T, listenPort int, payload []byte) {
 	t.Helper()
 	var lastErr error
-	for attempt := 0; attempt < 12; attempt++ {
+	for attempt := 0; attempt < 15; attempt++ {
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort), 1500*time.Millisecond)
 		if err != nil {
 			lastErr = err
@@ -133,7 +134,7 @@ func verifyUDPRoundTrip(t *testing.T, listenPort int, payload []byte) {
 
 	var lastErr error
 	buf := make([]byte, 4096)
-	for attempt := 0; attempt < 12; attempt++ {
+	for attempt := 0; attempt < 15; attempt++ {
 		if _, err := client.Write(payload); err != nil {
 			lastErr = err
 			time.Sleep(80 * time.Millisecond)
@@ -160,17 +161,21 @@ func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
 	defer stopUDPEcho()
 
 	modes := []struct {
-		name   string
-		mode   string
-		preset string
+		name    string
+		mode    string
+		preset  string
+		udpOnly bool
 	}{
 		{name: "tcp_pool", mode: "tcp", preset: "balanced"},
 		{name: "tcpmux_smux", mode: "tcpmux", preset: "turbo"},
+		{name: "stealth_tls_pool", mode: "stealth", preset: "throughput"},
 		{name: "ws_pool", mode: "ws", preset: "balanced"},
 		{name: "wsmux_smux", mode: "wsmux", preset: "balanced"},
+		{name: "wss_tls_pool", mode: "wss", preset: "balanced"},
 		{name: "wssmux_tls_smux", mode: "wssmux", preset: "aggressive"},
-		{name: "stealth_tls_pool", mode: "stealth", preset: "throughput"},
+		{name: "udp_raw_reverse", mode: "udp", preset: "balanced", udpOnly: true},
 		{name: "udp_kcp_fec_smux", mode: "udp_kcp", preset: "balanced"},
+		{name: "udp_quic_native", mode: "udp_quic", preset: "turbo"},
 		{name: "direct_tcp_udp", mode: "direct", preset: "balanced"},
 	}
 
@@ -178,7 +183,7 @@ func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			listenPort := allocateFreeTCPPort(t)
 			var transportPort int
-			if tc.mode == "udp_kcp" || tc.mode == "direct" {
+			if IsUDPCarrierMode(tc.mode) || tc.mode == "direct" {
 				transportPort = allocateFreeUDPPort(t)
 			} else {
 				transportPort = allocateFreeTCPPort(t)
@@ -190,13 +195,21 @@ func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
 			defer iranMgr.StopAll()
 			defer foreignMgr.StopAll()
 
+			proto := "both"
+			carryTCP := true
+			if tc.udpOnly {
+				proto = "udp"
+				carryTCP = false
+			}
+
 			iranItem := agenthub.SyncTunnelItem{
 				TunnelID:       int64(idx + 1),
 				Name:           "tun-" + tc.name,
 				Role:           "iran",
+				Engine:         "native",
 				Mode:           tc.mode,
-				Protocol:       "both",
-				CarryTCP:       true,
+				Protocol:       proto,
+				CarryTCP:       carryTCP,
 				CarryUDP:       true,
 				Preset:         tc.preset,
 				ListenPort:     listenPort,
@@ -224,10 +237,12 @@ func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
 				t.Fatalf("foreign reconcile: %v", err)
 			}
 
-			time.Sleep(180 * time.Millisecond)
+			time.Sleep(220 * time.Millisecond)
 
-			tcpPayload := []byte("vless-reality-tcp-stream-payload-" + tc.name)
-			verifyTCPRoundTrip(t, listenPort, tcpPayload)
+			if carryTCP {
+				tcpPayload := []byte("vless-reality-tcp-stream-payload-" + tc.name)
+				verifyTCPRoundTrip(t, listenPort, tcpPayload)
+			}
 
 			udpPayload := []byte("wireguard-udp-datagram-payload-" + tc.name)
 			verifyUDPRoundTrip(t, listenPort, udpPayload)
@@ -248,7 +263,49 @@ func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
 			if !linkRes.Reachable || !linkRes.TargetPortOpen {
 				t.Fatalf("expected link test reachable & target port open for %s, got %+v", tc.name, linkRes)
 			}
+			if len(linkRes.RequiredPorts) == 0 {
+				t.Fatalf("expected required_ports in link test result for %s", tc.name)
+			}
 		})
+	}
+}
+
+func TestDiagnosticsAndForeignDialErrorReporting(t *testing.T) {
+	unusedPort := allocateFreeTCPPort(t)
+	foreignMgr := NewManager(t.TempDir())
+	defer foreignMgr.StopAll()
+
+	err := foreignMgr.Reconcile([]agenthub.SyncTunnelItem{{
+		TunnelID:      77,
+		Name:          "broken-link",
+		Role:          "foreign",
+		Engine:        "native",
+		Mode:          "tcpmux",
+		Protocol:      "tcp",
+		CarryTCP:      true,
+		ListenPort:    26000,
+		TargetPort:    443,
+		TransportPort: unusedPort,
+		PeerHost:      "127.0.0.1",
+		PSK:           "diag-psk-123456",
+		MuxConns:      1,
+		DialTimeout:   1,
+		Enabled:       true,
+	}})
+	if err != nil {
+		t.Fatalf("foreign reconcile: %v", err)
+	}
+	time.Sleep(250 * time.Millisecond)
+
+	tel := foreignMgr.CollectTelemetry()
+	if len(tel) != 1 {
+		t.Fatalf("expected 1 foreign telemetry entry, got %d", len(tel))
+	}
+	if tel[0].Role != "foreign" {
+		t.Fatalf("expected role=foreign, got %q", tel[0].Role)
+	}
+	if !strings.Contains(strings.ToLower(tel[0].LastError), "connection refused") && !strings.Contains(strings.ToLower(tel[0].LastError), "dial") {
+		t.Fatalf("expected human-readable foreign dial error, got %q", tel[0].LastError)
 	}
 }
 
@@ -286,6 +343,7 @@ func TestClassifyHealthAndStatePersistence(t *testing.T) {
 				TunnelID:      99,
 				Name:          "persisted-tcpmux",
 				Role:          "iran",
+				Engine:        "native",
 				Mode:          "tcpmux",
 				Protocol:      "tcp",
 				CarryTCP:      true,

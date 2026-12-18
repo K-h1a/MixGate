@@ -8,17 +8,20 @@ import {
   Download,
   KeyRound,
   Play,
+  Search,
   ShieldCheck,
   Webhook,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { getBasePath } from '../lib/basePath';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
 import type { OpenAPIOperation, OpenAPIParameter, OpenAPISpec } from '../types';
 import { Badge, Button, Card, Input } from '../components/ui/Primitives';
+import { SegmentedControl } from '../components/ui/Controls';
 
-type MethodKey = 'get' | 'post' | 'patch' | 'delete';
+type MethodKey = 'get' | 'post' | 'put' | 'patch' | 'delete';
 type SnippetLang = 'curl' | 'python' | 'node' | 'go';
 
 interface EndpointEntry {
@@ -30,13 +33,38 @@ interface EndpointEntry {
 }
 
 const METHOD_STYLES: Record<MethodKey, string> = {
-  get: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
-  post: 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-400',
-  patch: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
-  delete: 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400',
+  get: 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  post: 'border-accent/35 bg-accent/12 text-accent',
+  put: 'border-indigo-500/30 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
+  patch: 'border-amber-500/30 bg-amber-500/12 text-amber-700 dark:text-amber-300',
+  delete: 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300',
 };
 
-const RESOURCE_ORDER = ['Info', 'Nodes', 'Inbounds', 'Clients', 'Tunnels', 'Admins'];
+const RESOURCE_ORDER = [
+  'Auth & 2FA',
+  'Dashboard & System',
+  'Nodes & Relays',
+  'Tunnels',
+  'Inbounds & Auto-Config',
+  'Hosts',
+  'Clients & Groups',
+  'Outbounds & Routing',
+  'Migration',
+  'Backups & Telegram',
+  'Public Bot API v1',
+  'Webhooks',
+];
+
+function readCsrfCookie(): string {
+  const parts = document.cookie.split(';');
+  for (const part of parts) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === 'mg_csrf') {
+      return decodeURIComponent(rest.join('='));
+    }
+  }
+  return '';
+}
 
 function resolveSchema(
   spec: OpenAPISpec | undefined,
@@ -112,7 +140,9 @@ function flattenSchemaRows(
   const schema = resolveSchema(spec, rawSchema);
   if (!schema) return [];
   const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
-  const reqSet = new Set<string>(Array.isArray(schema.required) ? (schema.required as string[]) : []);
+  const reqSet = new Set<string>(
+    Array.isArray(schema.required) ? (schema.required as string[]) : [],
+  );
   return Object.entries(props).map(([name, rawProp]) => {
     const prop = resolveSchema(spec, rawProp) ?? rawProp;
     const rawType = prop.type;
@@ -149,6 +179,10 @@ function buildResolvedPath(
   return qs ? `${finalPath}?${qs}` : finalPath;
 }
 
+function isBotApiPath(path: string): boolean {
+  return path.startsWith('/api/v1/');
+}
+
 function generateCodeSnippet(
   lang: SnippetLang,
   method: MethodKey,
@@ -156,16 +190,20 @@ function generateCodeSnippet(
   apiKey: string,
   bodyText: string,
   hasBody: boolean,
+  botApi: boolean,
 ): string {
   const upper = method.toUpperCase();
   const key = apiKey.trim() || 'mgapi_your_secret_api_key';
   const cleanBody = bodyText.trim();
 
   if (lang === 'curl') {
-    const lines = [
-      `curl -X ${upper} "${fullUrl}" \\`,
-      `  -H "X-API-Key: ${key}"`,
-    ];
+    const lines = [`curl -X ${upper} "${fullUrl}" \\`];
+    if (botApi) {
+      lines.push(`  -H "X-API-Key: ${key}"`);
+    } else {
+      lines.push('  -b "mg_session=<session_cookie>" \\');
+      lines.push('  -H "X-CSRF-Token: <csrf_cookie>"');
+    }
     if (hasBody && cleanBody) {
       lines[lines.length - 1] += ' \\';
       lines.push('  -H "Content-Type: application/json" \\');
@@ -175,17 +213,26 @@ function generateCodeSnippet(
   }
 
   if (lang === 'python') {
-    const lines = [
-      'import requests',
-      '',
-      `url = "${fullUrl}"`,
-      `headers = {"X-API-Key": "${key}"}`,
-    ];
+    const lines = ['import requests', '', `url = "${fullUrl}"`];
+    if (botApi) {
+      lines.push(`headers = {"X-API-Key": "${key}"}`);
+    } else {
+      lines.push('headers = {"X-CSRF-Token": "<csrf_cookie>"}');
+      lines.push('cookies = {"mg_session": "<session_cookie>"}');
+    }
     if (hasBody && cleanBody) {
       lines.push(`payload = ${cleanBody}`);
-      lines.push(`resp = requests.request("${upper}", url, headers=headers, json=payload, timeout=15)`);
+      lines.push(
+        botApi
+          ? `resp = requests.request("${upper}", url, headers=headers, json=payload, timeout=15)`
+          : `resp = requests.request("${upper}", url, headers=headers, cookies=cookies, json=payload, timeout=15)`,
+      );
     } else {
-      lines.push(`resp = requests.request("${upper}", url, headers=headers, timeout=15)`);
+      lines.push(
+        botApi
+          ? `resp = requests.request("${upper}", url, headers=headers, timeout=15)`
+          : `resp = requests.request("${upper}", url, headers=headers, cookies=cookies, timeout=15)`,
+      );
     }
     lines.push('print(resp.status_code, resp.json())');
     return lines.join('\n');
@@ -196,9 +243,12 @@ function generateCodeSnippet(
       `const res = await fetch("${fullUrl}", {`,
       `  method: "${upper}",`,
       '  headers: {',
-      `    "X-API-Key": "${key}",`,
+      ...(botApi
+        ? [`    "X-API-Key": "${key}",`]
+        : ['    "X-CSRF-Token": "<csrf_cookie>",']),
       ...(hasBody && cleanBody ? ['    "Content-Type": "application/json",'] : []),
       '  },',
+      ...(!botApi ? ['  credentials: "include",'] : []),
       ...(hasBody && cleanBody ? [`  body: JSON.stringify(${cleanBody}),`] : []),
       '});',
       'const data = await res.json();',
@@ -226,8 +276,13 @@ function generateCodeSnippet(
   } else {
     goLines.push(`\treq, _ := http.NewRequest("${upper}", "${fullUrl}", nil)`);
   }
+  if (botApi) {
+    goLines.push(`\treq.Header.Set("X-API-Key", "${key}")`);
+  } else {
+    goLines.push('\treq.Header.Set("X-CSRF-Token", "<csrf_cookie>")');
+    goLines.push('\treq.Header.Set("Cookie", "mg_session=<session_cookie>")');
+  }
   goLines.push(
-    `\treq.Header.Set("X-API-Key", "${key}")`,
     '\tresp, err := http.DefaultClient.Do(req)',
     '\tif err != nil {',
     '\t\tpanic(err)',
@@ -289,6 +344,7 @@ app.post("/mixgate/webhook", express.raw({ type: "application/json" }), (req, re
 export function ApiDocsPage() {
   const { t } = useI18n();
   const [apiKeyMemory, setApiKeyMemory] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<'endpoints' | 'webhooks'>('endpoints');
   const [selectedId, setSelectedId] = useState('');
   const [snippetLang, setSnippetLang] = useState<SnippetLang>('curl');
@@ -313,7 +369,7 @@ export function ApiDocsPage() {
     const spec = specQuery.data;
     if (!spec?.paths) return [];
     const list: EndpointEntry[] = [];
-    const methods: MethodKey[] = ['get', 'post', 'patch', 'delete'];
+    const methods: MethodKey[] = ['get', 'post', 'put', 'patch', 'delete'];
     for (const [pathStr, ops] of Object.entries(spec.paths)) {
       for (const m of methods) {
         const op = ops[m];
@@ -331,9 +387,21 @@ export function ApiDocsPage() {
     return list;
   }, [specQuery.data]);
 
+  const filteredEndpoints = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return endpoints;
+    return endpoints.filter(
+      (ep) =>
+        ep.path.toLowerCase().includes(q) ||
+        ep.tag.toLowerCase().includes(q) ||
+        ep.method.toLowerCase().includes(q) ||
+        (ep.op.summary ?? '').toLowerCase().includes(q),
+    );
+  }, [endpoints, searchQuery]);
+
   const groupedEndpoints = useMemo(() => {
     const groups: Record<string, EndpointEntry[]> = {};
-    for (const ep of endpoints) {
+    for (const ep of filteredEndpoints) {
       if (!groups[ep.tag]) groups[ep.tag] = [];
       groups[ep.tag].push(ep);
     }
@@ -342,7 +410,7 @@ export function ApiDocsPage() {
       ...Object.keys(groups).filter((tag) => !RESOURCE_ORDER.includes(tag)),
     ];
     return orderedTags.map((tag) => ({ tag, items: groups[tag] }));
-  }, [endpoints]);
+  }, [filteredEndpoints]);
 
   useEffect(() => {
     if (!selectedId && endpoints.length > 0) {
@@ -401,11 +469,18 @@ export function ApiDocsPage() {
     const params = currentEndpoint.op.parameters ?? [];
     const targetPath = buildResolvedPath(currentEndpoint.path, params, paramValues);
     const method = currentEndpoint.method.toUpperCase();
-    const hasBody = method === 'POST' || method === 'PATCH';
+    const hasBody = method === 'POST' || method === 'PUT' || method === 'PATCH';
+    const botApi = isBotApiPath(currentEndpoint.path);
+    const fetchUrl = botApi ? targetPath : `${getBasePath()}${targetPath}`;
 
     const headers = new Headers();
-    if (apiKeyMemory.trim()) {
+    if (botApi && apiKeyMemory.trim()) {
       headers.set('X-API-Key', apiKeyMemory.trim());
+    } else if (!botApi && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+      const csrf = readCsrfCookie();
+      if (csrf) {
+        headers.set('X-CSRF-Token', csrf);
+      }
     }
     if (hasBody && bodyDraft.trim()) {
       headers.set('Content-Type', 'application/json');
@@ -414,9 +489,10 @@ export function ApiDocsPage() {
     setRunnerPending(true);
     const started = performance.now();
     try {
-      const resp = await fetch(targetPath, {
+      const resp = await fetch(fetchUrl, {
         method,
         headers,
+        credentials: botApi ? 'same-origin' : 'include',
         body: hasBody && bodyDraft.trim() ? bodyDraft : undefined,
       });
       const elapsed = Math.round(performance.now() - started);
@@ -440,7 +516,8 @@ export function ApiDocsPage() {
   };
 
   const spec = specQuery.data;
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://panel.example.com';
+  const origin =
+    typeof window !== 'undefined' ? window.location.origin : 'https://panel.example.com';
 
   const reqBodySchema =
     currentEndpoint?.op.requestBody?.content?.['application/json']?.schema;
@@ -462,21 +539,25 @@ export function ApiDocsPage() {
     ? buildResolvedPath(currentEndpoint.path, currentEndpoint.op.parameters ?? [], paramValues)
     : '/api/v1/info';
 
+  const currentIsBotApi = currentEndpoint ? isBotApiPath(currentEndpoint.path) : true;
+  const currentHasBody =
+    currentEndpoint?.method === 'post' ||
+    currentEndpoint?.method === 'put' ||
+    currentEndpoint?.method === 'patch';
+
   const snippetText = currentEndpoint
     ? generateCodeSnippet(
         snippetLang,
         currentEndpoint.method,
-        `${origin}${resolvedPreviewPath}`,
+        `${origin}${currentIsBotApi ? resolvedPreviewPath : `${getBasePath()}${resolvedPreviewPath}`}`,
         apiKeyMemory,
         bodyDraft,
-        currentEndpoint.method === 'post' || currentEndpoint.method === 'patch',
+        currentHasBody,
+        currentIsBotApi,
       )
     : '';
 
-  const webhookEventNames = useMemo(
-    () => Object.keys(spec?.webhooks ?? {}),
-    [spec],
-  );
+  const webhookEventNames = useMemo(() => Object.keys(spec?.webhooks ?? {}), [spec]);
 
   const webhookSamplePayload = useMemo(() => {
     const whSchema = spec?.components?.schemas?.WebhookPayload;
@@ -486,52 +567,55 @@ export function ApiDocsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-semibold tracking-tight text-ink">{t.apiDocs.title}</h1>
-            <Badge tone="emerald">OpenAPI {spec?.openapi ?? '3.1.0'}</Badge>
-          </div>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-xl font-semibold tracking-tight text-ink">{t.apiDocs.title}</h1>
+          <Badge tone="blue">OpenAPI {spec?.openapi ?? '3.1.0'}</Badge>
+          <Badge tone="neutral">{endpoints.length} endpoints</Badge>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="secondary" onClick={handleDownloadSpec} disabled={!spec}>
-            <Download className="h-3.5 w-3.5" />
-            {t.apiDocs.downloadSpec}
-          </Button>
-        </div>
+        <Button size="sm" variant="secondary" onClick={handleDownloadSpec} disabled={!spec}>
+          <Download className="h-3.5 w-3.5" />
+          {t.apiDocs.downloadSpec}
+        </Button>
       </div>
 
-      <Card className="p-3.5">
+      <Card className="p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              size="sm"
-              variant={viewMode === 'endpoints' ? 'primary' : 'secondary'}
-              onClick={() => setViewMode('endpoints')}
-            >
-              <BookOpen className="h-3.5 w-3.5" />
-              {t.apiDocs.endpointsTab}
-            </Button>
-            <Button
-              size="sm"
-              variant={viewMode === 'webhooks' ? 'primary' : 'secondary'}
-              onClick={() => setViewMode('webhooks')}
-            >
-              <Webhook className="h-3.5 w-3.5" />
-              {t.apiDocs.webhooksTab}
-            </Button>
-          </div>
+          <SegmentedControl<'endpoints' | 'webhooks'>
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              {
+                value: 'endpoints',
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    <BookOpen className="h-3.5 w-3.5" />
+                    {t.apiDocs.endpointsTab}
+                  </span>
+                ),
+              },
+              {
+                value: 'webhooks',
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Webhook className="h-3.5 w-3.5" />
+                    {t.apiDocs.webhooksTab}
+                  </span>
+                ),
+              },
+            ]}
+          />
 
-          <div className="flex min-w-[280px] flex-1 max-w-md items-center gap-2">
+          <div className="flex min-w-[260px] flex-1 max-w-md items-center gap-2">
             <div className="relative flex-1">
-              <KeyRound className="pointer-events-none absolute start-2.5 top-2 h-4 w-4 text-inkMuted" />
+              <KeyRound className="pointer-events-none absolute start-3 top-2.5 h-4 w-4 text-inkMuted" />
               <Input
                 type="password"
                 dir="ltr"
                 value={apiKeyMemory}
                 onChange={(e) => setApiKeyMemory(e.target.value)}
                 placeholder={t.apiDocs.apiKeyPlaceholder}
-                className="ps-8 font-mono text-xs"
+                className="ps-9 font-mono text-xs"
               />
             </div>
             <Badge tone="neutral">{t.apiDocs.memoryOnly}</Badge>
@@ -540,11 +624,21 @@ export function ApiDocsPage() {
       </Card>
 
       <div className="grid gap-4 lg:grid-cols-12">
-        <Card className="max-h-[78vh] overflow-y-auto p-3 lg:col-span-4 xl:col-span-3">
-          <div className="space-y-4">
+        <Card className="flex max-h-[78vh] flex-col p-3.5 lg:col-span-4 xl:col-span-3">
+          <div className="relative mb-3">
+            <Search className="pointer-events-none absolute start-3 top-2.5 h-3.5 w-3.5 text-inkMuted" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter routes..."
+              className="ps-8 text-xs"
+            />
+          </div>
+
+          <div className="flex-1 space-y-4 overflow-y-auto pe-1">
             {groupedEndpoints.map((group) => (
               <div key={group.tag}>
-                <div className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-inkMuted">
+                <div className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-inkMuted">
                   {group.tag}
                 </div>
                 <div className="space-y-1">
@@ -559,23 +653,23 @@ export function ApiDocsPage() {
                           setSelectedId(ep.id);
                         }}
                         className={cn(
-                          'flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-start text-xs transition-colors',
+                          'flex w-full items-center gap-2 rounded-2xl border px-2.5 py-2 text-start text-xs transition-all',
                           active
-                            ? 'border-emerald-500/35 bg-emerald-500/10 text-ink'
+                            ? 'border-accent/35 bg-accent/12 text-ink shadow-sm'
                             : 'border-transparent text-inkSecondary hover:bg-subtle hover:text-ink',
                         )}
                       >
                         <span
                           dir="ltr"
                           className={cn(
-                            'inline-flex w-14 shrink-0 justify-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase',
+                            'inline-flex w-12 shrink-0 justify-center rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase',
                             METHOD_STYLES[ep.method],
                           )}
                         >
                           {ep.method}
                         </span>
                         <span dir="ltr" className="truncate font-mono text-[11px]">
-                          {ep.path.replace('/api/v1', '')}
+                          {ep.path.replace('/api/v1', '/v1').replace('/api', '')}
                         </span>
                       </button>
                     );
@@ -585,28 +679,26 @@ export function ApiDocsPage() {
             ))}
 
             <div>
-              <div className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-inkMuted">
+              <div className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-inkMuted">
                 Webhooks
               </div>
               <button
                 type="button"
                 onClick={() => setViewMode('webhooks')}
                 className={cn(
-                  'flex w-full items-center gap-2 rounded-md border px-2 py-1.5 text-start text-xs transition-colors',
+                  'flex w-full items-center gap-2 rounded-2xl border px-2.5 py-2 text-start text-xs transition-all',
                   viewMode === 'webhooks'
-                    ? 'border-emerald-500/35 bg-emerald-500/10 text-ink'
+                    ? 'border-accent/35 bg-accent/12 text-ink shadow-sm'
                     : 'border-transparent text-inkSecondary hover:bg-subtle hover:text-ink',
                 )}
               >
                 <span
                   dir="ltr"
-                  className="inline-flex w-14 shrink-0 justify-center rounded border border-purple-500/30 bg-purple-500/10 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-purple-600 dark:text-purple-400"
+                  className="inline-flex w-12 shrink-0 justify-center rounded-full border border-indigo-500/30 bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-indigo-600 dark:text-indigo-300"
                 >
                   HMAC
                 </span>
-                <span className="truncate text-[11px] font-medium">
-                  {t.apiDocs.webhooksTab}
-                </span>
+                <span className="truncate text-[11px] font-medium">{t.apiDocs.webhooksTab}</span>
               </button>
             </div>
           </div>
@@ -615,13 +707,13 @@ export function ApiDocsPage() {
         <div className="space-y-4 lg:col-span-8 xl:col-span-9">
           {viewMode === 'endpoints' && currentEndpoint && (
             <>
-              <Card className="p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-3.5">
+              <Card className="space-y-4 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-4">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <span
                       dir="ltr"
                       className={cn(
-                        'rounded-md border px-2.5 py-1 font-mono text-xs font-bold uppercase',
+                        'rounded-full border px-3 py-1 font-mono text-xs font-bold uppercase',
                         METHOD_STYLES[currentEndpoint.method],
                       )}
                     >
@@ -631,17 +723,19 @@ export function ApiDocsPage() {
                       {currentEndpoint.path}
                     </code>
                   </div>
-                  {currentEndpoint.op['x-scope'] && (
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs text-inkMuted">{t.apiDocs.requiredScope}:</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone={currentIsBotApi ? 'indigo' : 'blue'}>
+                      {currentIsBotApi ? 'X-API-Key' : 'Session + CSRF'}
+                    </Badge>
+                    {currentEndpoint.op['x-scope'] && (
                       <Badge tone="emerald">
                         <ShieldCheck className="h-3 w-3" />
                         <span dir="ltr" className="font-mono">
                           {currentEndpoint.op['x-scope']}
                         </span>
                       </Badge>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
 
                 {currentEndpoint.op.summary && (
@@ -649,35 +743,43 @@ export function ApiDocsPage() {
                 )}
 
                 <div>
-                  <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-inkMuted">
+                  <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-inkMuted">
                     {t.apiDocs.parameters}
                   </h3>
                   {(currentEndpoint.op.parameters ?? []).length === 0 ? (
                     <p className="text-xs text-inkMuted">{t.apiDocs.noParams}</p>
                   ) : (
-                    <div className="overflow-x-auto rounded-md border border-hairline">
+                    <div className="overflow-x-auto rounded-2xl border border-hairline">
                       <table className="w-full text-start text-xs">
-                        <thead className="border-b border-hairline bg-panel text-inkMuted">
+                        <thead className="border-b border-hairline bg-subtle text-inkMuted">
                           <tr>
-                            <th className="px-3 py-2 text-start font-medium">{t.apiDocs.paramName}</th>
-                            <th className="px-3 py-2 text-start font-medium">{t.apiDocs.paramIn}</th>
-                            <th className="px-3 py-2 text-start font-medium">{t.apiDocs.paramType}</th>
-                            <th className="px-3 py-2 text-start font-medium">{t.apiDocs.paramRequired}</th>
+                            <th className="px-3.5 py-2.5 text-start font-medium">
+                              {t.apiDocs.paramName}
+                            </th>
+                            <th className="px-3.5 py-2.5 text-start font-medium">
+                              {t.apiDocs.paramIn}
+                            </th>
+                            <th className="px-3.5 py-2.5 text-start font-medium">
+                              {t.apiDocs.paramType}
+                            </th>
+                            <th className="px-3.5 py-2.5 text-start font-medium">
+                              {t.apiDocs.paramRequired}
+                            </th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-hairline">
                           {(currentEndpoint.op.parameters ?? []).map((p) => (
                             <tr key={`${p.in}-${p.name}`}>
-                              <td dir="ltr" className="px-3 py-2 font-mono font-medium text-ink">
+                              <td dir="ltr" className="px-3.5 py-2 font-mono font-medium text-ink">
                                 {p.name}
                               </td>
-                              <td dir="ltr" className="px-3 py-2 font-mono text-inkSecondary">
+                              <td dir="ltr" className="px-3.5 py-2 font-mono text-inkSecondary">
                                 {p.in}
                               </td>
-                              <td dir="ltr" className="px-3 py-2 font-mono text-inkMuted">
+                              <td dir="ltr" className="px-3.5 py-2 font-mono text-inkMuted">
                                 {String(p.schema?.type ?? 'string')}
                               </td>
-                              <td className="px-3 py-2">
+                              <td className="px-3.5 py-2">
                                 {p.required ? (
                                   <Badge tone="amber">{t.apiDocs.paramRequired}</Badge>
                                 ) : (
@@ -694,28 +796,34 @@ export function ApiDocsPage() {
 
                 {reqBodyRows.length > 0 && (
                   <div>
-                    <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-inkMuted">
+                    <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-inkMuted">
                       {t.apiDocs.requestBody}
                     </h3>
-                    <div className="overflow-x-auto rounded-md border border-hairline">
+                    <div className="overflow-x-auto rounded-2xl border border-hairline">
                       <table className="w-full text-start text-xs">
-                        <thead className="border-b border-hairline bg-panel text-inkMuted">
+                        <thead className="border-b border-hairline bg-subtle text-inkMuted">
                           <tr>
-                            <th className="px-3 py-2 text-start font-medium">{t.apiDocs.paramName}</th>
-                            <th className="px-3 py-2 text-start font-medium">{t.apiDocs.paramType}</th>
-                            <th className="px-3 py-2 text-start font-medium">{t.apiDocs.paramRequired}</th>
+                            <th className="px-3.5 py-2.5 text-start font-medium">
+                              {t.apiDocs.paramName}
+                            </th>
+                            <th className="px-3.5 py-2.5 text-start font-medium">
+                              {t.apiDocs.paramType}
+                            </th>
+                            <th className="px-3.5 py-2.5 text-start font-medium">
+                              {t.apiDocs.paramRequired}
+                            </th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-hairline">
                           {reqBodyRows.map((row) => (
                             <tr key={row.name}>
-                              <td dir="ltr" className="px-3 py-2 font-mono font-medium text-ink">
+                              <td dir="ltr" className="px-3.5 py-2 font-mono font-medium text-ink">
                                 {row.name}
                               </td>
-                              <td dir="ltr" className="px-3 py-2 font-mono text-inkMuted">
+                              <td dir="ltr" className="px-3.5 py-2 font-mono text-inkMuted">
                                 {row.type}
                               </td>
-                              <td className="px-3 py-2">
+                              <td className="px-3.5 py-2">
                                 {row.required ? (
                                   <Badge tone="amber">{t.apiDocs.paramRequired}</Badge>
                                 ) : (
@@ -732,7 +840,7 @@ export function ApiDocsPage() {
 
                 <div>
                   <div className="mb-2 flex items-center justify-between">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-inkMuted">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-inkMuted">
                       {t.apiDocs.exampleResponse}
                     </h3>
                     <Button
@@ -750,17 +858,17 @@ export function ApiDocsPage() {
                   </div>
                   <pre
                     dir="ltr"
-                    className="max-h-56 overflow-auto rounded-md border border-hairline bg-panel p-3 font-mono text-[11px] text-emerald-600 dark:text-emerald-400"
+                    className="max-h-56 overflow-auto rounded-2xl border border-hairline bg-panel p-3.5 font-mono text-[11px] text-accent"
                   >
                     {exampleResponseText}
                   </pre>
                 </div>
               </Card>
 
-              <Card className="p-5 space-y-4">
+              <Card className="space-y-4 p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="flex items-center gap-2 text-sm font-semibold text-ink">
-                    <Play className="h-4 w-4 text-emerald-500" />
+                    <Play className="h-4 w-4 text-accent" />
                     {t.apiDocs.tryItOut}
                   </h3>
                   <code dir="ltr" className="font-mono text-xs text-inkMuted">
@@ -792,9 +900,9 @@ export function ApiDocsPage() {
                   </div>
                 )}
 
-                {(currentEndpoint.method === 'post' || currentEndpoint.method === 'patch') && (
+                {currentHasBody && (
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    <label className="mb-1.5 block text-xs font-medium text-inkSecondary">
                       {t.apiDocs.requestBodyInput}
                     </label>
                     <textarea
@@ -802,7 +910,7 @@ export function ApiDocsPage() {
                       rows={7}
                       value={bodyDraft}
                       onChange={(e) => setBodyDraft(e.target.value)}
-                      className="w-full rounded-md border border-hairline bg-subtle p-3 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                      className="w-full rounded-2xl border border-hairline bg-subtle p-3.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
                     />
                   </div>
                 )}
@@ -836,37 +944,30 @@ export function ApiDocsPage() {
                 {runnerResult && (
                   <pre
                     dir="ltr"
-                    className="max-h-72 overflow-auto rounded-md border border-hairline bg-panel p-3 font-mono text-[11px] text-ink"
+                    className="max-h-72 overflow-auto rounded-2xl border border-hairline bg-panel p-3.5 font-mono text-[11px] text-ink"
                   >
                     {runnerResult.body}
                   </pre>
                 )}
               </Card>
 
-              <Card className="p-5 space-y-3">
+              <Card className="space-y-3 p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="flex items-center gap-2 text-sm font-semibold text-ink">
-                    <Code2 className="h-4 w-4 text-emerald-500" />
+                    <Code2 className="h-4 w-4 text-accent" />
                     {t.apiDocs.codeExamples}
                   </h3>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(
-                      [
-                        { id: 'curl', label: 'cURL' },
-                        { id: 'python', label: 'Python' },
-                        { id: 'node', label: 'Node.js' },
-                        { id: 'go', label: 'Go' },
-                      ] as const
-                    ).map((tab) => (
-                      <Button
-                        key={tab.id}
-                        size="sm"
-                        variant={snippetLang === tab.id ? 'primary' : 'secondary'}
-                        onClick={() => setSnippetLang(tab.id)}
-                      >
-                        {tab.label}
-                      </Button>
-                    ))}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SegmentedControl<SnippetLang>
+                      value={snippetLang}
+                      onChange={setSnippetLang}
+                      options={[
+                        { value: 'curl', label: 'cURL' },
+                        { value: 'python', label: 'Python' },
+                        { value: 'node', label: 'Node.js' },
+                        { value: 'go', label: 'Go' },
+                      ]}
+                    />
                     <Button
                       size="sm"
                       variant="ghost"
@@ -883,7 +984,7 @@ export function ApiDocsPage() {
                 </div>
                 <pre
                   dir="ltr"
-                  className="overflow-x-auto rounded-md border border-hairline bg-panel p-3.5 font-mono text-xs text-ink"
+                  className="overflow-x-auto rounded-2xl border border-hairline bg-panel p-4 font-mono text-xs text-ink"
                 >
                   {snippetText}
                 </pre>
@@ -893,30 +994,22 @@ export function ApiDocsPage() {
 
           {viewMode === 'webhooks' && (
             <div className="space-y-4">
-              <Card className="p-5 space-y-3">
+              <Card className="space-y-3.5 p-5">
                 <div className="flex items-center gap-2">
-                  <Webhook className="h-4 w-4 text-emerald-500" />
+                  <Webhook className="h-4 w-4 text-accent" />
                   <h2 className="text-sm font-semibold text-ink">{t.apiDocs.webhookGuideTitle}</h2>
                 </div>
                 <p className="text-xs text-inkSecondary">{t.apiDocs.webhookGuideDesc}</p>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <div className="flex gap-1.5">
-                    <Button
-                      size="sm"
-                      variant={webhookLang === 'python' ? 'primary' : 'secondary'}
-                      onClick={() => setWebhookLang('python')}
-                    >
-                      Python (FastAPI)
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant={webhookLang === 'node' ? 'primary' : 'secondary'}
-                      onClick={() => setWebhookLang('node')}
-                    >
-                      Node.js (Express)
-                    </Button>
-                  </div>
+                  <SegmentedControl<'python' | 'node'>
+                    value={webhookLang}
+                    onChange={setWebhookLang}
+                    options={[
+                      { value: 'python', label: 'Python (FastAPI)' },
+                      { value: 'node', label: 'Node.js (Express)' },
+                    ]}
+                  />
                   <Button
                     size="sm"
                     variant="ghost"
@@ -938,17 +1031,17 @@ export function ApiDocsPage() {
 
                 <pre
                   dir="ltr"
-                  className="overflow-x-auto rounded-md border border-hairline bg-panel p-3.5 font-mono text-xs text-ink"
+                  className="overflow-x-auto rounded-2xl border border-hairline bg-panel p-4 font-mono text-xs text-ink"
                 >
                   {webhookLang === 'python' ? PYTHON_WEBHOOK_VERIFY : NODE_WEBHOOK_VERIFY}
                 </pre>
               </Card>
 
-              <Card className="p-5 space-y-3">
+              <Card className="space-y-3 p-5">
                 <h3 className="text-sm font-semibold text-ink">{t.apiDocs.webhookEventsTitle}</h3>
                 <div className="flex flex-wrap gap-1.5">
                   {webhookEventNames.map((ev) => (
-                    <Badge key={ev} tone="emerald">
+                    <Badge key={ev} tone="blue">
                       <span dir="ltr" className="font-mono">
                         {ev}
                       </span>
@@ -957,7 +1050,7 @@ export function ApiDocsPage() {
                 </div>
                 <pre
                   dir="ltr"
-                  className="overflow-x-auto rounded-md border border-hairline bg-panel p-3.5 font-mono text-xs text-emerald-600 dark:text-emerald-400"
+                  className="overflow-x-auto rounded-2xl border border-hairline bg-panel p-4 font-mono text-xs text-accent"
                 >
                   {webhookSamplePayload}
                 </pre>

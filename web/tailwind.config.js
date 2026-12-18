@@ -14,8 +14,11 @@ export default {
         ink: 'var(--text-primary)',
         inkSecondary: 'var(--text-secondary)',
         inkMuted: 'var(--text-muted)',
-        accent: '#10b981',
-        accentHover: '#059669',
+        accent: 'var(--accent)',
+        accentHover: 'var(--accent-hover)',
+      },
+      transitionTimingFunction: {
+        apple: 'cubic-bezier(0.22, 1, 0.36, 1)',
       },
     },
   },

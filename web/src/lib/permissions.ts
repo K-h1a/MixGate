@@ -5,11 +5,12 @@ export type SectionKey =
   | 'inbound'
   | 'hosts'
   | 'client'
-  | 'admins'
+  | 'tunnels'
   | 'outbound'
   | 'routing'
   | 'nodes'
   | 'migration'
+  | 'admins'
   | 'settings'
   | 'docs';
 
@@ -24,11 +25,12 @@ export const ALL_SECTIONS: SectionDef[] = [
   { key: 'inbound', path: '/inbounds' },
   { key: 'hosts', path: '/hosts' },
   { key: 'client', path: '/clients' },
-  { key: 'admins', path: '/admins' },
+  { key: 'tunnels', path: '/tunnels' },
   { key: 'outbound', path: '/outbounds' },
   { key: 'routing', path: '/routing' },
   { key: 'nodes', path: '/nodes' },
   { key: 'migration', path: '/migration' },
+  { key: 'admins', path: '/admins' },
   { key: 'settings', path: '/settings' },
   { key: 'docs', path: '/api-docs' },
 ];
@@ -51,6 +53,8 @@ export function canAccessSection(admin: Admin, key: SectionKey): boolean {
       return Boolean(p.can_manage_hosts || p.can_manage_inbounds);
     case 'client':
       return Boolean(p.can_create_client || p.can_edit_client || p.can_delete_client);
+    case 'tunnels':
+      return Boolean(p.can_manage_nodes || p.can_view_stats);
     case 'outbound':
       return Boolean(p.can_manage_outbounds);
     case 'routing':

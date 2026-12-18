@@ -388,7 +388,36 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 				Seq:     tunState.Version,
 				Payload: ackRaw,
 			})
-			go a.tunnelMgr.ProbeNow(ctx)
+			go func() {
+				a.tunnelMgr.ProbeNow(ctx)
+				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+			}()
+
+		case agenthub.TypeInstallEngine:
+			var instReq agenthub.InstallEngineRequestPayload
+			if err := json.Unmarshal(env.Payload, &instReq); err != nil {
+				continue
+			}
+			go func(req agenthub.InstallEngineRequestPayload) {
+				info, err := a.tunnelMgr.InstallEngine(ctx, req.Engine, req.Version)
+				resp := agenthub.InstallEngineResponsePayload{
+					RequestID: req.RequestID,
+					Engine:    req.Engine,
+					Installed: info.Installed,
+					Version:   info.Version,
+					Path:      info.Path,
+				}
+				if err != nil {
+					resp.Error = err.Error()
+					a.recordError("engine install " + req.Engine + ": " + err.Error())
+				}
+				respRaw, _ := json.Marshal(resp)
+				_ = sendEnvelope(agenthub.Envelope{
+					Type:    agenthub.TypeInstallEngineResult,
+					Payload: respRaw,
+				})
+				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+			}(instReq)
 
 		case agenthub.TypeTestTunnel:
 			var testReq agenthub.TestTunnelRequestPayload
@@ -411,6 +440,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 					PacketLoss:     res.PacketLoss,
 					Error:          res.Error,
 					Detail:         res.Detail,
+					RequiredPorts:  res.RequiredPorts,
 				})
 				_ = sendEnvelope(agenthub.Envelope{
 					Type:    agenthub.TypeTestTunnelResult,
@@ -532,7 +562,8 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		NetTxRate:         snap.NetTxRate,
 		ActiveConnections: a.tunnelMgr.ActiveCount(),
 		EngineStatus: models.NodeEngineStatus{
-			UptimeSec: snap.UptimeSec,
+			UptimeSec:     snap.UptimeSec,
+			TunnelEngines: a.tunnelMgr.DetectEngines(),
 		},
 		UpdateStatus: upSt,
 		TunnelStats:  tunStats,

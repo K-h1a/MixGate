@@ -144,12 +144,13 @@ type udpStreamEntry struct {
 }
 
 type reverseRunner struct {
-	cfg      agenthub.SyncTunnelItem
-	mode     string
-	preset   PresetParams
-	carryTCP bool
-	carryUDP bool
-	isMux    bool
+	cfg          agenthub.SyncTunnelItem
+	mode         string
+	fallbackMode string
+	preset       PresetParams
+	carryTCP     bool
+	carryUDP     bool
+	isMux        bool
 
 	stats   *tunnelRuntimeStats
 	ctx     context.Context
@@ -170,21 +171,29 @@ func startReverseTunnel(parent context.Context, cfg agenthub.SyncTunnelItem, sta
 		return nil, errors.New("reverse tunnel requires transport_port")
 	}
 	mode := NormalizeMode(cfg.Mode)
+	fbMode := ""
+	if cfg.FallbackMode != "" {
+		cand := NormalizeMode(cfg.FallbackMode)
+		if cand != mode && cand != "direct" && cand != "icmp" && cand != "udp" && cand != "udp_quic" {
+			fbMode = cand
+		}
+	}
 	preset := ResolvePreset(cfg)
 	carryTCP, carryUDP := EffectiveCarryFlags(cfg)
 
 	ctx, cancel := context.WithCancel(parent)
 	r := &reverseRunner{
-		cfg:      cfg,
-		mode:     mode,
-		preset:   preset,
-		carryTCP: carryTCP,
-		carryUDP: carryUDP,
-		isMux:    IsMuxMode(mode),
-		stats:    stats,
-		ctx:      ctx,
-		cancel:   cancel,
-		poolCh:   make(chan net.Conn, preset.ChannelSize),
+		cfg:          cfg,
+		mode:         mode,
+		fallbackMode: fbMode,
+		preset:       preset,
+		carryTCP:     carryTCP,
+		carryUDP:     carryUDP,
+		isMux:        IsMuxMode(mode),
+		stats:        stats,
+		ctx:          ctx,
+		cancel:       cancel,
+		poolCh:       make(chan net.Conn, preset.ChannelSize),
 	}
 
 	if cfg.Role == "iran" {
@@ -208,6 +217,13 @@ func (r *reverseRunner) addCloser(c io.Closer) {
 	r.closeMu.Unlock()
 }
 
+func (r *reverseRunner) isTrafficLimitReached() bool {
+	if r.cfg.TrafficLimitBytes <= 0 {
+		return false
+	}
+	return r.stats.rxBytes.Load()+r.stats.txBytes.Load() >= r.cfg.TrafficLimitBytes
+}
+
 func (r *reverseRunner) Stop() {
 	r.cancel()
 	r.closeMu.Lock()
@@ -225,6 +241,7 @@ func (r *reverseRunner) Stop() {
 	}
 	r.sessions = nil
 	r.muxMu.Unlock()
+	r.stats.activeConns.Store(0)
 
 	for {
 		select {
@@ -239,16 +256,16 @@ func (r *reverseRunner) Stop() {
 	}
 }
 
-func (r *reverseRunner) listenCarrier() (net.Listener, error) {
-	addr := fmt.Sprintf("0.0.0.0:%d", r.cfg.TransportPort)
-	switch r.mode {
+func (r *reverseRunner) listenCarrierForMode(mode string, port int) (net.Listener, error) {
+	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	switch mode {
 	case "tcp", "tcpmux":
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			return nil, err
 		}
 		if r.cfg.ObfsTLS {
-			tlsCfg, terr := generateEphemeralTLSConfig()
+			tlsCfg, terr := loadOrGenerateTLSConfig(r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI, nil)
 			if terr != nil {
 				_ = ln.Close()
 				return nil, terr
@@ -261,16 +278,16 @@ func (r *reverseRunner) listenCarrier() (net.Listener, error) {
 		if err != nil {
 			return nil, err
 		}
-		tlsCfg, terr := generateEphemeralTLSConfig()
+		tlsCfg, terr := loadOrGenerateTLSConfig(r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI, nil)
 		if terr != nil {
 			_ = ln.Close()
 			return nil, terr
 		}
 		return tls.NewListener(ln, tlsCfg), nil
 	case "ws", "wsmux":
-		return listenWebSocket(addr, resolveWSPath(r.cfg), false)
+		return listenWebSocketWithTLS(addr, resolveWSPath(r.cfg), false, "", "", r.cfg.SNI)
 	case "wss", "wssmux":
-		return listenWebSocket(addr, resolveWSPath(r.cfg), true)
+		return listenWebSocketWithTLS(addr, resolveWSPath(r.cfg), true, r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI)
 	case "udp_kcp":
 		block, err := kcpCryptBlock(r.cfg.PSK)
 		if err != nil {
@@ -288,90 +305,90 @@ func (r *reverseRunner) listenCarrier() (net.Listener, error) {
 	}
 }
 
-func (r *reverseRunner) dialCarrier() (net.Conn, error) {
-	target := net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", r.cfg.TransportPort))
+func (r *reverseRunner) dialCarrierForMode(mode string, port int) (net.Conn, string, error) {
+	peerHost, err := resolvePeerHost(r.cfg.PeerHost)
+	if err != nil {
+		return nil, "", err
+	}
+	target := net.JoinHostPort(peerHost, fmt.Sprintf("%d", port))
+	dialTimeout := 8 * time.Second
+	if r.cfg.DialTimeout > 0 {
+		dialTimeout = time.Duration(r.cfg.DialTimeout) * time.Second
+	}
 	dialer := &net.Dialer{
-		Timeout:   8 * time.Second,
+		Timeout:   dialTimeout,
 		KeepAlive: time.Duration(r.preset.HeartbeatSec) * time.Second,
 	}
-	switch r.mode {
+	switch mode {
 	case "tcp", "tcpmux":
 		if r.cfg.ObfsTLS {
-			c, err := tls.DialWithDialer(dialer, "tcp", target, &tls.Config{
+			c, dErr := tls.DialWithDialer(dialer, "tcp", target, &tls.Config{
 				MinVersion:         tls.VersionTLS13,
 				InsecureSkipVerify: true,
+				ServerName:         r.cfg.SNI,
 			})
-			if err != nil {
-				return nil, err
-			}
-			return c, nil
+			return c, target, dErr
 		}
-		c, err := dialer.DialContext(r.ctx, "tcp", target)
-		if err != nil {
-			return nil, err
+		c, dErr := dialer.DialContext(r.ctx, "tcp", target)
+		if dErr != nil {
+			return nil, target, dErr
 		}
 		tuneTCPConn(c, r.preset.NoDelay, r.preset.SockBufBytes)
-		return c, nil
+		return c, target, nil
 	case "stealth":
-		return tls.DialWithDialer(dialer, "tcp", target, &tls.Config{
+		c, dErr := tls.DialWithDialer(dialer, "tcp", target, &tls.Config{
 			MinVersion:         tls.VersionTLS13,
 			InsecureSkipVerify: true,
+			ServerName:         r.cfg.SNI,
 		})
+		return c, target, dErr
 	case "ws", "wsmux":
-		return dialWebSocket(r.ctx, target, resolveWSPath(r.cfg), false)
+		c, dErr := dialWebSocketWithSNI(r.ctx, target, resolveWSPath(r.cfg), false, r.cfg.SNI)
+		return c, target, dErr
 	case "wss", "wssmux":
-		return dialWebSocket(r.ctx, target, resolveWSPath(r.cfg), true)
+		c, dErr := dialWebSocketWithSNI(r.ctx, target, resolveWSPath(r.cfg), true, r.cfg.SNI)
+		return c, target, dErr
 	case "udp_kcp":
-		block, err := kcpCryptBlock(r.cfg.PSK)
-		if err != nil {
-			return nil, err
+		block, bErr := kcpCryptBlock(r.cfg.PSK)
+		if bErr != nil {
+			return nil, target, bErr
 		}
-		sess, err := kcp.DialWithOptions(target, block, 10, 3)
-		if err != nil {
-			return nil, err
+		sess, dErr := kcp.DialWithOptions(target, block, 10, 3)
+		if dErr != nil {
+			return nil, target, dErr
 		}
 		tuneKCPSession(sess, r.preset)
-		return sess, nil
+		return sess, target, nil
 	default:
-		c, err := dialer.DialContext(r.ctx, "tcp", target)
-		if err != nil {
-			return nil, err
+		c, dErr := dialer.DialContext(r.ctx, "tcp", target)
+		if dErr != nil {
+			return nil, target, dErr
 		}
 		tuneTCPConn(c, r.preset.NoDelay, r.preset.SockBufBytes)
-		return c, nil
+		return c, target, nil
 	}
 }
 
 func (r *reverseRunner) startIranServer() error {
-	carrierLn, err := r.listenCarrier()
+	carrierLn, err := r.listenCarrierForMode(r.mode, r.cfg.TransportPort)
 	if err != nil {
 		return fmt.Errorf("%s carrier listen :%d: %w", r.mode, r.cfg.TransportPort, err)
 	}
 	r.addCloser(carrierLn)
+	r.acceptLoop(carrierLn, r.mode, r.isMux)
 
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-		for {
-			conn, aErr := carrierLn.Accept()
-			if aErr != nil {
-				if r.ctx.Err() != nil {
-					return
-				}
-				continue
-			}
-			if kSess, ok := conn.(*kcp.UDPSession); ok {
-				tuneKCPSession(kSess, r.preset)
-			} else {
-				tuneTCPConn(conn, r.preset.NoDelay, r.preset.SockBufBytes)
-			}
-			r.wg.Add(1)
-			go func(c net.Conn) {
-				defer r.wg.Done()
-				r.acceptIranCarrier(c)
-			}(conn)
+	if r.fallbackMode != "" {
+		fbPort := r.cfg.TransportPort
+		if IsUDPCarrierMode(r.mode) == IsUDPCarrierMode(r.fallbackMode) {
+			fbPort = r.cfg.TransportPort + 1
 		}
-	}()
+		if fbPort <= 65535 {
+			if fbLn, fbErr := r.listenCarrierForMode(r.fallbackMode, fbPort); fbErr == nil {
+				r.addCloser(fbLn)
+				r.acceptLoop(fbLn, r.fallbackMode, IsMuxMode(r.fallbackMode))
+			}
+		}
+	}
 
 	if r.carryTCP {
 		if err := r.startIranTCPListener(); err != nil {
@@ -386,13 +403,44 @@ func (r *reverseRunner) startIranServer() error {
 	return nil
 }
 
-func (r *reverseRunner) acceptIranCarrier(conn net.Conn) {
+func (r *reverseRunner) acceptLoop(ln net.Listener, mode string, useMux bool) {
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				if r.ctx.Err() != nil {
+					return
+				}
+				continue
+			}
+			if kSess, ok := conn.(*kcp.UDPSession); ok {
+				tuneKCPSession(kSess, r.preset)
+			} else {
+				tuneTCPConn(conn, r.preset.NoDelay, r.preset.SockBufBytes)
+			}
+			r.wg.Add(1)
+			go func(c net.Conn) {
+				defer r.wg.Done()
+				r.acceptIranCarrier(c, mode, useMux)
+			}(conn)
+		}
+	}()
+}
+
+func (r *reverseRunner) acceptIranCarrier(conn net.Conn, mode string, useMux bool) {
 	if err := serverAuthHandshake(conn, r.cfg.PSK); err != nil {
+		if mode == "stealth" {
+			_ = conn.Close()
+			return
+		}
+		r.stats.setError("authentication token mismatch from " + conn.RemoteAddr().String())
 		_ = conn.Close()
 		return
 	}
 
-	if r.isMux {
+	if useMux {
 		sess, err := smux.Server(conn, newSMUXConfig(r.preset))
 		if err != nil {
 			_ = conn.Close()
@@ -400,6 +448,7 @@ func (r *reverseRunner) acceptIranCarrier(conn net.Conn) {
 		}
 		r.muxMu.Lock()
 		r.sessions = append(r.sessions, sess)
+		r.stats.activeConns.Store(int64(len(r.sessions) + len(r.poolCh)))
 		r.muxMu.Unlock()
 
 		select {
@@ -416,12 +465,14 @@ func (r *reverseRunner) acceptIranCarrier(conn net.Conn) {
 			}
 		}
 		r.sessions = filtered
+		r.stats.activeConns.Store(int64(len(r.sessions) + len(r.poolCh)))
 		r.muxMu.Unlock()
 		return
 	}
 
 	select {
 	case r.poolCh <- conn:
+		r.stats.activeConns.Store(int64(len(r.poolCh)))
 	case <-r.ctx.Done():
 		_ = conn.Close()
 	default:
@@ -430,11 +481,7 @@ func (r *reverseRunner) acceptIranCarrier(conn net.Conn) {
 }
 
 func (r *reverseRunner) acquireIranStream(ctx context.Context, cmd byte) (net.Conn, error) {
-	if r.isMux {
-		sess := r.pickSMUXSession()
-		if sess == nil {
-			return nil, errors.New("waiting for kharej reverse tunnel connection")
-		}
+	if sess := r.pickSMUXSession(); sess != nil {
 		st, err := sess.OpenStream()
 		if err != nil {
 			return nil, err
@@ -446,11 +493,16 @@ func (r *reverseRunner) acquireIranStream(ctx context.Context, cmd byte) (net.Co
 		return st, nil
 	}
 
+	if r.isMux && len(r.poolCh) == 0 {
+		return nil, fmt.Errorf("listening on :%d, waiting for kharej reverse tunnel connection on :%d", r.cfg.ListenPort, r.cfg.TransportPort)
+	}
+
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
 	for {
 		select {
 		case c := <-r.poolCh:
+			r.stats.activeConns.Store(int64(len(r.poolCh)))
 			if c == nil {
 				continue
 			}
@@ -467,7 +519,7 @@ func (r *reverseRunner) acquireIranStream(ctx context.Context, cmd byte) (net.Co
 		case <-r.ctx.Done():
 			return nil, r.ctx.Err()
 		case <-deadline.C:
-			return nil, errors.New("no ready reverse pool connection from kharej")
+			return nil, fmt.Errorf("listening on :%d, no ready reverse pool connection from kharej on :%d", r.cfg.ListenPort, r.cfg.TransportPort)
 		}
 	}
 }
@@ -507,6 +559,11 @@ func (r *reverseRunner) startIranTCPListener() error {
 				}
 				continue
 			}
+			if r.isTrafficLimitReached() {
+				r.stats.setError("traffic limit reached")
+				_ = userConn.Close()
+				continue
+			}
 			tuneTCPConn(userConn, r.preset.NoDelay, r.preset.SockBufBytes)
 			r.wg.Add(1)
 			go func(uc net.Conn) {
@@ -518,19 +575,19 @@ func (r *reverseRunner) startIranTCPListener() error {
 					return
 				}
 				defer stream.Close()
-				r.bridgeTCP(uc, stream)
+				bridgeTCPWithStats(r.ctx, uc, stream, r.stats)
 			}(userConn)
 		}
 	}()
 	return nil
 }
 
-func (r *reverseRunner) bridgeTCP(userConn, stream net.Conn) {
+func bridgeTCPWithStats(ctx context.Context, userConn, stream net.Conn, stats *tunnelRuntimeStats) {
 	done := make(chan struct{}, 2)
 	go func() {
 		n, _ := io.Copy(stream, userConn)
 		if n > 0 {
-			r.stats.rxBytes.Add(n)
+			stats.rxBytes.Add(n)
 		}
 		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
@@ -540,7 +597,7 @@ func (r *reverseRunner) bridgeTCP(userConn, stream net.Conn) {
 	go func() {
 		n, _ := io.Copy(userConn, stream)
 		if n > 0 {
-			r.stats.txBytes.Add(n)
+			stats.txBytes.Add(n)
 		}
 		if cw, ok := userConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
@@ -549,7 +606,7 @@ func (r *reverseRunner) bridgeTCP(userConn, stream net.Conn) {
 	}()
 	select {
 	case <-done:
-	case <-r.ctx.Done():
+	case <-ctx.Done():
 	}
 	_ = userConn.Close()
 	_ = stream.Close()
@@ -610,6 +667,10 @@ func (r *reverseRunner) startIranUDPListener() error {
 				if r.ctx.Err() != nil {
 					return
 				}
+				continue
+			}
+			if r.isTrafficLimitReached() {
+				r.stats.setError("traffic limit reached")
 				continue
 			}
 			key := clientAddr.String()
@@ -704,6 +765,10 @@ func readFramedDatagram(r io.Reader, buf []byte) ([]byte, error) {
 }
 
 func (r *reverseRunner) startForeignClient() error {
+	if _, err := resolvePeerHost(r.cfg.PeerHost); err != nil {
+		r.stats.setError(err.Error())
+		return err
+	}
 	if r.isMux {
 		conns := r.preset.MuxConns
 		if conns < 1 {
@@ -733,15 +798,31 @@ func (r *reverseRunner) startForeignClient() error {
 	return nil
 }
 
+func (r *reverseRunner) selectDialMode(failSince time.Time) (string, int) {
+	if r.fallbackMode != "" && !failSince.IsZero() && time.Since(failSince) > 30*time.Second {
+		fbPort := r.cfg.TransportPort
+		if IsUDPCarrierMode(r.mode) == IsUDPCarrierMode(r.fallbackMode) {
+			fbPort = r.cfg.TransportPort + 1
+		}
+		return r.fallbackMode, fbPort
+	}
+	return r.mode, r.cfg.TransportPort
+}
+
 func (r *reverseRunner) maintainForeignSMUX() {
 	backoff := 200 * time.Millisecond
+	var failSince time.Time
 	for {
 		if r.ctx.Err() != nil {
 			return
 		}
-		conn, err := r.dialCarrier()
+		activeMode, activePort := r.selectDialMode(failSince)
+		conn, target, err := r.dialCarrierForMode(activeMode, activePort)
 		if err != nil {
-			r.stats.setError("dial iran: " + err.Error())
+			if failSince.IsZero() {
+				failSince = time.Now()
+			}
+			r.stats.setError(FormatDialError(activeMode, target, err))
 			if !sleepCtx(r.ctx, backoff) {
 				return
 			}
@@ -752,7 +833,10 @@ func (r *reverseRunner) maintainForeignSMUX() {
 		}
 		if err := clientAuthHandshake(conn, r.cfg.PSK); err != nil {
 			_ = conn.Close()
-			r.stats.setError("auth iran: " + err.Error())
+			if failSince.IsZero() {
+				failSince = time.Now()
+			}
+			r.stats.setError(FormatDialError(activeMode, target, err))
 			if !sleepCtx(r.ctx, backoff) {
 				return
 			}
@@ -761,13 +845,32 @@ func (r *reverseRunner) maintainForeignSMUX() {
 			}
 			continue
 		}
+		failSince = time.Time{}
 		backoff = 200 * time.Millisecond
+		r.stats.setError("")
+
+		if !IsMuxMode(activeMode) {
+			r.stats.activeConns.Add(1)
+			cmd, ok := r.waitPoolCommand(conn)
+			r.stats.activeConns.Add(-1)
+			if !ok {
+				_ = conn.Close()
+				continue
+			}
+			r.wg.Add(1)
+			go func(c net.Conn, command byte) {
+				defer r.wg.Done()
+				dispatchForeignCommandCommon(r.ctx, r.cfg, r.preset, r.carryTCP, r.carryUDP, r.stats, c, command)
+			}(conn, cmd)
+			continue
+		}
 
 		sess, err := smux.Client(conn, newSMUXConfig(r.preset))
 		if err != nil {
 			_ = conn.Close()
 			continue
 		}
+		r.stats.activeConns.Add(1)
 		go func(s *smux.Session) {
 			<-r.ctx.Done()
 			_ = s.Close()
@@ -781,22 +884,28 @@ func (r *reverseRunner) maintainForeignSMUX() {
 			r.wg.Add(1)
 			go func(stream net.Conn) {
 				defer r.wg.Done()
-				r.handleForeignStream(stream)
+				handleForeignStreamCommon(r.ctx, r.cfg, r.preset, r.carryTCP, r.carryUDP, r.stats, stream)
 			}(st)
 		}
+		r.stats.activeConns.Add(-1)
 		_ = sess.Close()
 	}
 }
 
 func (r *reverseRunner) maintainForeignPoolSlot() {
 	backoff := 200 * time.Millisecond
+	var failSince time.Time
 	for {
 		if r.ctx.Err() != nil {
 			return
 		}
-		conn, err := r.dialCarrier()
+		activeMode, activePort := r.selectDialMode(failSince)
+		conn, target, err := r.dialCarrierForMode(activeMode, activePort)
 		if err != nil {
-			r.stats.setError("dial iran: " + err.Error())
+			if failSince.IsZero() {
+				failSince = time.Now()
+			}
+			r.stats.setError(FormatDialError(activeMode, target, err))
 			if !sleepCtx(r.ctx, backoff) {
 				return
 			}
@@ -807,7 +916,10 @@ func (r *reverseRunner) maintainForeignPoolSlot() {
 		}
 		if err := clientAuthHandshake(conn, r.cfg.PSK); err != nil {
 			_ = conn.Close()
-			r.stats.setError("auth iran: " + err.Error())
+			if failSince.IsZero() {
+				failSince = time.Now()
+			}
+			r.stats.setError(FormatDialError(activeMode, target, err))
 			if !sleepCtx(r.ctx, backoff) {
 				return
 			}
@@ -816,9 +928,13 @@ func (r *reverseRunner) maintainForeignPoolSlot() {
 			}
 			continue
 		}
+		failSince = time.Time{}
 		backoff = 200 * time.Millisecond
+		r.stats.setError("")
 
+		r.stats.activeConns.Add(1)
 		cmd, ok := r.waitPoolCommand(conn)
+		r.stats.activeConns.Add(-1)
 		if !ok {
 			_ = conn.Close()
 			continue
@@ -826,7 +942,7 @@ func (r *reverseRunner) maintainForeignPoolSlot() {
 		r.wg.Add(1)
 		go func(c net.Conn, command byte) {
 			defer r.wg.Done()
-			r.dispatchForeignCommand(c, command)
+			dispatchForeignCommandCommon(r.ctx, r.cfg, r.preset, r.carryTCP, r.carryUDP, r.stats, c, command)
 		}(conn, cmd)
 	}
 }
@@ -850,7 +966,7 @@ func (r *reverseRunner) waitPoolCommand(conn net.Conn) (byte, bool) {
 	}
 }
 
-func (r *reverseRunner) handleForeignStream(stream net.Conn) {
+func handleForeignStreamCommon(ctx context.Context, cfg agenthub.SyncTunnelItem, preset PresetParams, carryTCP, carryUDP bool, stats *tunnelRuntimeStats, stream net.Conn) {
 	var b [1]byte
 	_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, err := io.ReadFull(stream, b[:]); err != nil {
@@ -858,24 +974,24 @@ func (r *reverseRunner) handleForeignStream(stream net.Conn) {
 		return
 	}
 	_ = stream.SetReadDeadline(time.Time{})
-	r.dispatchForeignCommand(stream, b[0])
+	dispatchForeignCommandCommon(ctx, cfg, preset, carryTCP, carryUDP, stats, stream, b[0])
 }
 
-func (r *reverseRunner) dispatchForeignCommand(stream net.Conn, cmd byte) {
+func dispatchForeignCommandCommon(ctx context.Context, cfg agenthub.SyncTunnelItem, preset PresetParams, carryTCP, carryUDP bool, stats *tunnelRuntimeStats, stream net.Conn, cmd byte) {
 	defer stream.Close()
-	targetAddr := net.JoinHostPort(resolveTargetHost(r.cfg), fmt.Sprintf("%d", r.cfg.TargetPort))
+	targetAddr := net.JoinHostPort(resolveTargetHost(cfg), fmt.Sprintf("%d", cfg.TargetPort))
 
 	switch cmd {
 	case streamTCP:
 		dialer := &net.Dialer{Timeout: 8 * time.Second}
-		localConn, err := dialer.DialContext(r.ctx, "tcp", targetAddr)
+		localConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
 		if err != nil {
-			r.stats.setError("dial local tcp " + targetAddr + ": " + err.Error())
+			stats.setError("dial local tcp " + targetAddr + ": " + err.Error())
 			return
 		}
 		defer localConn.Close()
-		tuneTCPConn(localConn, r.preset.NoDelay, r.preset.SockBufBytes)
-		r.bridgeTCP(stream, localConn)
+		tuneTCPConn(localConn, preset.NoDelay, preset.SockBufBytes)
+		bridgeTCPWithStats(ctx, stream, localConn, stats)
 
 	case streamUDP:
 		udpAddr, err := net.ResolveUDPAddr("udp", targetAddr)
@@ -884,11 +1000,11 @@ func (r *reverseRunner) dispatchForeignCommand(stream net.Conn, cmd byte) {
 		}
 		localUDP, err := net.DialUDP("udp", nil, udpAddr)
 		if err != nil {
-			r.stats.setError("dial local udp " + targetAddr + ": " + err.Error())
+			stats.setError("dial local udp " + targetAddr + ": " + err.Error())
 			return
 		}
 		defer localUDP.Close()
-		tuneUDPSocket(localUDP, r.preset.SockBufBytes)
+		tuneUDPSocket(localUDP, preset.SockBufBytes)
 
 		done := make(chan struct{}, 2)
 		go func() {
@@ -899,7 +1015,7 @@ func (r *reverseRunner) dispatchForeignCommand(stream net.Conn, cmd byte) {
 					done <- struct{}{}
 					return
 				}
-				r.stats.rxBytes.Add(int64(len(pkt)))
+				stats.rxBytes.Add(int64(len(pkt)))
 				if _, wErr := localUDP.Write(pkt); wErr != nil {
 					done <- struct{}{}
 					return
@@ -915,7 +1031,7 @@ func (r *reverseRunner) dispatchForeignCommand(stream net.Conn, cmd byte) {
 					done <- struct{}{}
 					return
 				}
-				r.stats.txBytes.Add(int64(len(rb[:n])))
+				stats.txBytes.Add(int64(len(rb[:n])))
 				if wErr := writeFramedDatagram(stream, rb[:n]); wErr != nil {
 					done <- struct{}{}
 					return
@@ -924,7 +1040,7 @@ func (r *reverseRunner) dispatchForeignCommand(stream net.Conn, cmd byte) {
 		}()
 		select {
 		case <-done:
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 		}
 		_ = localUDP.Close()
 		_ = stream.Close()
@@ -948,7 +1064,7 @@ func (r *reverseRunner) dispatchForeignCommand(stream net.Conn, cmd byte) {
 		if _, err := io.ReadFull(stream, pkt[:]); err != nil {
 			return
 		}
-		open, errMsg := checkLocalTargetPort(targetAddr, r.carryTCP, r.carryUDP)
+		open, errMsg := checkLocalTargetPort(targetAddr, carryTCP, carryUDP)
 		errBytes := []byte(errMsg)
 		if len(errBytes) > 512 {
 			errBytes = errBytes[:512]
@@ -988,19 +1104,7 @@ func checkLocalTargetPort(targetAddr string, carryTCP, carryUDP bool) (bool, str
 	return true, ""
 }
 
-func (r *reverseRunner) Probe(ctx context.Context, count int, timeout time.Duration) (float64, float64, float64, error) {
-	if count <= 0 {
-		count = 4
-	}
-	if timeout <= 0 {
-		timeout = 2 * time.Second
-	}
-	stream, err := r.acquireIranStream(ctx, streamProbe)
-	if err != nil {
-		return 0, 0, 100, err
-	}
-	defer stream.Close()
-
+func runProbeOverStream(ctx context.Context, stream net.Conn, count int, timeout time.Duration) (float64, float64, float64, error) {
 	samples := make([]float64, 0, count)
 	var req, resp [16]byte
 	for i := 0; i < count; i++ {
@@ -1033,20 +1137,7 @@ func (r *reverseRunner) Probe(ctx context.Context, count int, timeout time.Durat
 	return avgMs, jitterMs, loss, nil
 }
 
-func (r *reverseRunner) TestLink(ctx context.Context, timeout time.Duration) LinkTestResult {
-	if timeout <= 0 {
-		timeout = 4 * time.Second
-	}
-	stream, err := r.acquireIranStream(ctx, streamLinkTest)
-	if err != nil {
-		return LinkTestResult{
-			Reachable:  false,
-			PacketLoss: 100,
-			Error:      err.Error(),
-		}
-	}
-	defer stream.Close()
-
+func runLinkTestOverStream(stream net.Conn, mode string, targetPort int, timeout time.Duration) LinkTestResult {
 	var req [16]byte
 	probeID := uint64(time.Now().UnixNano())
 	sentNano := time.Now().UnixNano()
@@ -1071,7 +1162,7 @@ func (r *reverseRunner) TestLink(ctx context.Context, timeout time.Duration) Lin
 			errMsg = string(eb)
 		}
 	}
-	detail := fmt.Sprintf("Tunnel carrier %s active (RTT %.1f ms); Kharej target :%d open=%v", r.mode, rttMs, r.cfg.TargetPort, targetOpen)
+	detail := fmt.Sprintf("Tunnel carrier %s active (RTT %.1f ms); Kharej target :%d open=%v", mode, rttMs, targetPort, targetOpen)
 	if !targetOpen && errMsg != "" {
 		detail = errMsg
 	}
@@ -1084,6 +1175,37 @@ func (r *reverseRunner) TestLink(ctx context.Context, timeout time.Duration) Lin
 		Error:          errMsg,
 		Detail:         detail,
 	}
+}
+
+func (r *reverseRunner) Probe(ctx context.Context, count int, timeout time.Duration) (float64, float64, float64, error) {
+	if count <= 0 {
+		count = 4
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	stream, err := r.acquireIranStream(ctx, streamProbe)
+	if err != nil {
+		return 0, 0, 100, err
+	}
+	defer stream.Close()
+	return runProbeOverStream(ctx, stream, count, timeout)
+}
+
+func (r *reverseRunner) TestLink(ctx context.Context, timeout time.Duration) LinkTestResult {
+	if timeout <= 0 {
+		timeout = 4 * time.Second
+	}
+	stream, err := r.acquireIranStream(ctx, streamLinkTest)
+	if err != nil {
+		return LinkTestResult{
+			Reachable:  false,
+			PacketLoss: 100,
+			Error:      err.Error(),
+		}
+	}
+	defer stream.Close()
+	return runLinkTestOverStream(stream, r.mode, r.cfg.TargetPort, timeout)
 }
 
 func computeRTTAndJitter(samples []float64) (float64, float64) {

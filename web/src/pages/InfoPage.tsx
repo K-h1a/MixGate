@@ -296,7 +296,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   });
 
   const data = infoQuery.data;
-  const masterVersion = data?.master_version ?? 'v0.3.0';
+  const masterVersion = data?.master_version ?? 'v0.4.0';
   const dbEngine = (data?.db_engine || 'sqlite').toLowerCase();
   const dbEngineLabel = dbEngine === 'postgres' || dbEngine === 'postgresql' ? 'PostgreSQL' : 'SQLite';
   const liveXrayVersion = data?.xray_version || '';
@@ -745,11 +745,11 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
           <h2 className="text-sm font-semibold text-ink">{t.info.trafficChartTitle}</h2>
           <div className="flex items-center gap-4 text-xs text-inkMuted">
             <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#10b981]" />
+              <span className="h-2.5 w-2.5 rounded-full bg-[#0A84FF]" />
               {t.info.rxRate} (KB/s)
             </span>
             <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#38bdf8]" />
+              <span className="h-2.5 w-2.5 rounded-full bg-[#5E5CE6]" />
               {t.info.txRate} (KB/s)
             </span>
           </div>
@@ -760,40 +760,41 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
               <AreaChart data={chartData}>
                 <defs>
                   <linearGradient id="rxGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#10b981" stopOpacity={0.28} />
-                    <stop offset="95%" stopColor="#10b981" stopOpacity={0.02} />
+                    <stop offset="5%" stopColor="#0A84FF" stopOpacity={0.28} />
+                    <stop offset="95%" stopColor="#0A84FF" stopOpacity={0.02} />
                   </linearGradient>
                   <linearGradient id="txGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#38bdf8" stopOpacity={0.28} />
-                    <stop offset="95%" stopColor="#38bdf8" stopOpacity={0.02} />
+                    <stop offset="5%" stopColor="#5E5CE6" stopOpacity={0.28} />
+                    <stop offset="95%" stopColor="#5E5CE6" stopOpacity={0.02} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke={isDark ? '#27272a' : '#e4e4e7'} />
-                <XAxis dataKey="time" stroke="#71717a" fontSize={11} minTickGap={24} />
-                <YAxis stroke="#71717a" fontSize={11} />
+                <CartesianGrid strokeDasharray="3 3" stroke={isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'} />
+                <XAxis dataKey="time" stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={11} minTickGap={24} />
+                <YAxis stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={11} />
                 <Tooltip
                   contentStyle={{
-                    backgroundColor: isDark ? '#18181b' : '#ffffff',
-                    borderColor: isDark ? '#27272a' : '#e4e4e7',
-                    color: isDark ? '#f4f4f5' : '#09090b',
-                    borderRadius: '0.5rem',
+                    backgroundColor: isDark ? 'rgba(28, 30, 38, 0.86)' : 'rgba(255, 255, 255, 0.88)',
+                    borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.10)',
+                    color: isDark ? '#f5f5f7' : '#1d1d1f',
+                    borderRadius: '1rem',
+                    backdropFilter: 'blur(20px)',
                     fontSize: '12px',
                   }}
                 />
                 <Area
-                  type="linear"
+                  type="monotone"
                   dataKey="rxKB"
                   name={`${t.info.rxRate} (KB/s)`}
-                  stroke="#10b981"
+                  stroke="#0A84FF"
                   strokeWidth={2}
                   fill="url(#rxGrad)"
                   isAnimationActive={false}
                 />
                 <Area
-                  type="linear"
+                  type="monotone"
                   dataKey="txKB"
                   name={`${t.info.txRate} (KB/s)`}
-                  stroke="#38bdf8"
+                  stroke="#5E5CE6"
                   strokeWidth={2}
                   fill="url(#txGrad)"
                   isAnimationActive={false}

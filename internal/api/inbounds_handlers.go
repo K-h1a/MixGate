@@ -1,12 +1,14 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -208,6 +210,8 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	oldSnapshot := *existing
+
 	var req inboundPayload
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid inbound payload")
@@ -264,10 +268,325 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to reload inbound")
 		return
 	}
+
+	affectedTunnelNodes := s.cascadeInboundUpdate(r.Context(), &oldSnapshot, updated)
+
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
+		if len(affectedTunnelNodes) > 0 {
+			s.pushTunnelSync(r.Context(), affectedTunnelNodes...)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
+}
+
+func (s *Server) cascadeInboundUpdate(ctx context.Context, oldInb, updated *models.Inbound) []int64 {
+	if oldInb == nil || updated == nil {
+		return nil
+	}
+
+	s.cascadeInboundClients(ctx, updated)
+
+	if oldInb.ListenPort != updated.ListenPort {
+		if hosts, err := s.store.ListInboundHosts(ctx, updated.ID); err == nil {
+			for i := range hosts {
+				h := hosts[i]
+				if h.Port == oldInb.ListenPort || h.Port == 0 {
+					h.Port = updated.ListenPort
+					_ = s.store.UpdateInboundHost(ctx, &h)
+				}
+			}
+		}
+	}
+
+	tunnelNodesSet := make(map[int64]bool)
+	if tunnels, err := s.store.ListTunnelsByInbound(ctx, updated.ID); err == nil {
+		newTargetHost := resolveInboundTargetHost(updated.SettingsJSON)
+		newCarryUDP := isUDPInboundProto(updated.Protocol)
+		oldCarryUDP := isUDPInboundProto(oldInb.Protocol)
+		for i := range tunnels {
+			t := tunnels[i]
+			changed := false
+			if oldInb.ListenPort != updated.ListenPort && t.TargetPort == oldInb.ListenPort {
+				t.TargetPort = updated.ListenPort
+				changed = true
+			}
+			if oldCarryUDP != newCarryUDP {
+				t.Config.CarryUDP = newCarryUDP
+				if t.Config.CarryTCP && t.Config.CarryUDP {
+					t.Protocol = "both"
+				} else if t.Config.CarryUDP {
+					t.Protocol = "udp"
+				} else {
+					t.Protocol = "tcp"
+				}
+				changed = true
+			}
+			if newTargetHost != "" && t.Config.TargetHost != newTargetHost {
+				t.Config.TargetHost = newTargetHost
+				changed = true
+			}
+			if changed {
+				t.PSK = ""
+				_, _ = s.store.UpdateTunnel(ctx, &t)
+			}
+			tunnelNodesSet[t.IranNodeID] = true
+			tunnelNodesSet[t.ForeignNodeID] = true
+		}
+	}
+
+	nodes := make([]int64, 0, len(tunnelNodesSet))
+	for nid := range tunnelNodesSet {
+		if nid > 0 {
+			nodes = append(nodes, nid)
+		}
+	}
+	return nodes
+}
+
+func (s *Server) cascadeInboundClients(ctx context.Context, updated *models.Inbound) {
+	attached, err := s.store.ListClientInboundsByInbound(ctx, updated.ID)
+	if err != nil || len(attached) == 0 {
+		return
+	}
+
+	var wgSettings wg.InboundSettings
+	var wgNet *net.IPNet
+	var wgUsedIPs map[string]bool
+	if updated.Protocol == "wireguard" || updated.Protocol == "amneziawg" {
+		_ = json.Unmarshal([]byte(updated.SettingsJSON), &wgSettings)
+		if wgSettings.AddressCIDR == "" {
+			wgSettings.AddressCIDR = "10.66.66.1/24"
+		}
+		_, parsedNet, _ := net.ParseCIDR(wgSettings.AddressCIDR)
+		wgNet = parsedNet
+		wgUsedIPs = make(map[string]bool)
+		for _, ci := range attached {
+			var cc wg.ClientConfig
+			if json.Unmarshal([]byte(ci.ConfigJSON), &cc) == nil {
+				if cc.AssignedIP != "" && ipInCIDR(cc.AssignedIP, wgNet) {
+					wgUsedIPs[cc.AssignedIP] = true
+				}
+				for _, p := range cc.Peers {
+					if p.AssignedIP != "" && ipInCIDR(p.AssignedIP, wgNet) {
+						wgUsedIPs[p.AssignedIP] = true
+					}
+				}
+			}
+		}
+	}
+
+	var xraySettings xray.InboundSettings
+	if updated.Engine == "xray" {
+		xraySettings, _ = xray.ParseInboundSettings([]byte(updated.SettingsJSON))
+	}
+
+	var mtSettings mtproto.InboundSettings
+	if updated.Protocol == "mtproto" {
+		_ = json.Unmarshal([]byte(updated.SettingsJSON), &mtSettings)
+	}
+
+	for _, ci := range attached {
+		newCfgJSON := ci.ConfigJSON
+		newFlow := ci.Flow
+		changed := false
+
+		switch updated.Protocol {
+		case "vless":
+			var cc xray.ClientConfig
+			_ = json.Unmarshal([]byte(ci.ConfigJSON), &cc)
+			if strings.TrimSpace(cc.UUID) == "" {
+				cc.UUID = uuid.NewString()
+				changed = true
+			}
+			effFlow := xray.EffectiveFlowWithSecurity("vless", xraySettings.Stream.Network, xraySettings.Stream.Security, xraySettings.Flow)
+			if cc.Flow != effFlow || ci.Flow != effFlow {
+				cc.Flow = effFlow
+				newFlow = effFlow
+				changed = true
+			}
+			if changed {
+				if raw, mErr := json.Marshal(cc); mErr == nil {
+					newCfgJSON = string(raw)
+				}
+			}
+
+		case "vmess":
+			var cc xray.ClientConfig
+			_ = json.Unmarshal([]byte(ci.ConfigJSON), &cc)
+			if strings.TrimSpace(cc.UUID) == "" {
+				cc.UUID = uuid.NewString()
+				changed = true
+			}
+			if cc.Flow != "" || ci.Flow != "" {
+				cc.Flow = ""
+				newFlow = ""
+				changed = true
+			}
+			if changed {
+				if raw, mErr := json.Marshal(cc); mErr == nil {
+					newCfgJSON = string(raw)
+				}
+			}
+
+		case "trojan", "hysteria2", "shadowsocks":
+			var cc xray.ClientConfig
+			_ = json.Unmarshal([]byte(ci.ConfigJSON), &cc)
+			if strings.TrimSpace(cc.Password) == "" {
+				if updated.Protocol == "shadowsocks" && strings.HasPrefix(xraySettings.SSMethod, "2022-blake3-") {
+					size := 16
+					if strings.Contains(xraySettings.SSMethod, "256") || strings.Contains(xraySettings.SSMethod, "chacha20") {
+						size = 32
+					}
+					buf := make([]byte, size)
+					_, _ = rand.Read(buf)
+					cc.Password = base64.StdEncoding.EncodeToString(buf)
+				} else if pass, pErr := crypto.RandomPassword(20); pErr == nil {
+					cc.Password = pass
+				}
+				changed = true
+			}
+			if cc.Flow != "" || ci.Flow != "" {
+				cc.Flow = ""
+				newFlow = ""
+				changed = true
+			}
+			if changed {
+				if raw, mErr := json.Marshal(cc); mErr == nil {
+					newCfgJSON = string(raw)
+				}
+			}
+
+		case "wireguard", "amneziawg":
+			var cc wg.ClientConfig
+			_ = json.Unmarshal([]byte(ci.ConfigJSON), &cc)
+			if len(cc.Peers) == 0 && cc.PrivateKey != "" {
+				cc.Peers = []wg.PeerKeypair{{
+					DeviceName:   "device-1",
+					PrivateKey:   cc.PrivateKey,
+					PublicKey:    cc.PublicKey,
+					PresharedKey: cc.PresharedKey,
+					AssignedIP:   cc.AssignedIP,
+				}}
+				changed = true
+			}
+			if len(cc.Peers) == 0 {
+				priv, pub, psk, gErr := generateWireGuardKeypair()
+				if gErr == nil {
+					ip := allocateNextIP(wgSettings.AddressCIDR, wgUsedIPs)
+					wgUsedIPs[ip] = true
+					cc.Peers = []wg.PeerKeypair{{
+						DeviceName:   "device-1",
+						PrivateKey:   priv,
+						PublicKey:    pub,
+						PresharedKey: psk,
+						AssignedIP:   ip,
+					}}
+					changed = true
+				}
+			}
+			for idx := range cc.Peers {
+				if strings.TrimSpace(cc.Peers[idx].PrivateKey) == "" || strings.TrimSpace(cc.Peers[idx].PublicKey) == "" {
+					if priv, pub, psk, gErr := generateWireGuardKeypair(); gErr == nil {
+						cc.Peers[idx].PrivateKey = priv
+						cc.Peers[idx].PublicKey = pub
+						if cc.Peers[idx].PresharedKey == "" {
+							cc.Peers[idx].PresharedKey = psk
+						}
+						changed = true
+					}
+				}
+				if wgNet != nil && !ipInCIDR(cc.Peers[idx].AssignedIP, wgNet) {
+					newIP := allocateNextIP(wgSettings.AddressCIDR, wgUsedIPs)
+					wgUsedIPs[newIP] = true
+					cc.Peers[idx].AssignedIP = newIP
+					changed = true
+				}
+			}
+			if len(cc.Peers) > 0 {
+				if cc.PrivateKey != cc.Peers[0].PrivateKey || cc.PublicKey != cc.Peers[0].PublicKey || cc.AssignedIP != cc.Peers[0].AssignedIP {
+					cc.PrivateKey = cc.Peers[0].PrivateKey
+					cc.PublicKey = cc.Peers[0].PublicKey
+					cc.PresharedKey = cc.Peers[0].PresharedKey
+					cc.AssignedIP = cc.Peers[0].AssignedIP
+					changed = true
+				}
+			}
+			if changed {
+				if raw, mErr := json.Marshal(cc); mErr == nil {
+					newCfgJSON = string(raw)
+				}
+			}
+
+		case "mtproto":
+			var cc mtproto.ClientConfig
+			_ = json.Unmarshal([]byte(ci.ConfigJSON), &cc)
+			if cc.Secret != mtSettings.Secret || cc.BareSecret != mtSettings.BareSecret || cc.AdTag != mtSettings.AdTag {
+				cc.Secret = mtSettings.Secret
+				cc.BareSecret = mtSettings.BareSecret
+				cc.AdTag = mtSettings.AdTag
+				if raw, mErr := json.Marshal(cc); mErr == nil {
+					newCfgJSON = string(raw)
+					changed = true
+				}
+			}
+
+		case "socks5", "http", "l2tp_ipsec", "ikev2", "openvpn":
+			var cc classicvpn.ClientConfig
+			_ = json.Unmarshal([]byte(ci.ConfigJSON), &cc)
+			if strings.TrimSpace(cc.Username) == "" || strings.TrimSpace(cc.Password) == "" {
+				if cl, cErr := s.store.GetClientByID(ctx, ci.ClientID); cErr == nil && cl != nil {
+					if cc.Username == "" {
+						cc.Username = sanitizeFilename(strings.ToLower(cl.EmailOrName))
+					}
+				}
+				if cc.Password == "" {
+					if pass, pErr := crypto.RandomPassword(16); pErr == nil {
+						cc.Password = pass
+					}
+				}
+				if raw, mErr := json.Marshal(cc); mErr == nil {
+					newCfgJSON = string(raw)
+					changed = true
+				}
+			}
+		}
+
+		if !changed {
+			continue
+		}
+
+		_, _ = s.store.UpsertClientInbound(ctx, &models.ClientInbound{
+			ClientID:   ci.ClientID,
+			InboundID:  updated.ID,
+			Flow:       newFlow,
+			ConfigJSON: newCfgJSON,
+			Enabled:    ci.Enabled,
+		})
+		if cl, cErr := s.store.GetClientByID(ctx, ci.ClientID); cErr == nil && cl != nil && cl.InboundID == updated.ID {
+			cl.ConfigJSON = newCfgJSON
+			_ = s.store.UpdateClient(ctx, cl)
+		}
+	}
+}
+
+func ipInCIDR(rawAddr string, subnet *net.IPNet) bool {
+	if subnet == nil {
+		return true
+	}
+	trimmed := strings.TrimSpace(rawAddr)
+	if trimmed == "" {
+		return false
+	}
+	host := trimmed
+	if ipOnly, _, ok := strings.Cut(trimmed, "/"); ok {
+		host = ipOnly
+	}
+	parsed := net.ParseIP(strings.TrimSpace(host))
+	if parsed == nil {
+		return false
+	}
+	return subnet.Contains(parsed)
 }
 
 func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request) {

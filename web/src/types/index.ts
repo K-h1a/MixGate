@@ -67,6 +67,13 @@ export interface TOTPSetupResponse {
   otpauth_uri: string;
 }
 
+export interface TunnelEngineInfo {
+  installed: boolean;
+  version?: string;
+  path?: string;
+  error?: string;
+}
+
 export interface NodeEngineStatus {
   xray_running: boolean;
   xray_version?: string;
@@ -78,6 +85,7 @@ export interface NodeEngineStatus {
   wg_error?: string;
   active_inbounds: number;
   uptime_sec: number;
+  tunnel_engines?: Record<string, TunnelEngineInfo>;
 }
 
 export interface NodeServer {
@@ -460,6 +468,7 @@ export interface RoutingRule {
   updated_at: string;
 }
 
+export type TunnelEngine = 'native' | 'backhaul' | 'rathole' | 'gost';
 export type TunnelMode =
   | 'tcpmux'
   | 'tcp'
@@ -468,12 +477,27 @@ export type TunnelMode =
   | 'wsmux'
   | 'wssmux'
   | 'stealth'
+  | 'udp'
   | 'udp_kcp'
+  | 'udp_quic'
+  | 'icmp'
   | 'direct'
   | 'udp_direct'
   | 'udp_reverse'
   | 'tcp_mux'
-  | 'faketcp';
+  | 'faketcp'
+  | 'noise'
+  | 'tls'
+  | 'websocket'
+  | 'relay+tcp'
+  | 'relay+tls'
+  | 'relay+ws'
+  | 'relay+wss'
+  | 'relay+mwss'
+  | 'relay+kcp'
+  | 'relay+quic'
+  | 'relay+grpc'
+  | 'relay+h2';
 export type TunnelPreset = 'balanced' | 'turbo' | 'aggressive' | 'throughput';
 export type TunnelProtocol = 'udp' | 'tcp' | 'both';
 export type TunnelStatusState = 'up' | 'degraded' | 'down' | 'pending';
@@ -491,6 +515,11 @@ export interface TunnelConfig {
   heartbeat_sec?: number;
   ws_path?: string;
   target_host?: string;
+  fallback_mode?: string;
+  noise_private_key?: string;
+  noise_public_key?: string;
+  sni?: string;
+  aggressive_pool?: boolean;
 }
 
 export interface TunnelTestResponse {
@@ -501,6 +530,9 @@ export interface TunnelTestResponse {
   packet_loss: number;
   error?: string;
   detail?: string;
+  iran_error?: string;
+  foreign_error?: string;
+  required_ports?: string[];
   tunnel?: TunnelItem;
 }
 
@@ -516,6 +548,7 @@ export interface TunnelItem {
   inbound_id: number | null;
   inbound_tag?: string;
   inbound_protocol?: string;
+  engine: TunnelEngine;
   mode: TunnelMode;
   protocol: TunnelProtocol;
   listen_port: number;
@@ -523,6 +556,7 @@ export interface TunnelItem {
   transport_port: number;
   mtu: number;
   keepalive_sec: number;
+  traffic_limit_bytes?: number;
   config: TunnelConfig;
   enabled: boolean;
   status: TunnelStatusState;
@@ -530,7 +564,10 @@ export interface TunnelItem {
   packet_loss: number;
   rx_bytes: number;
   tx_bytes: number;
+  active_conns?: number;
   last_error: string;
+  iran_error?: string;
+  foreign_error?: string;
   last_checked_at: string | null;
   created_at: string;
   updated_at: string;

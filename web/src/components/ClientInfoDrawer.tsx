@@ -167,12 +167,15 @@ export function ClientInfoDrawer({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[2px]" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/45 p-3 backdrop-blur-md"
+      onClick={onClose}
+    >
       <aside
         onClick={(e) => e.stopPropagation()}
-        className="flex h-full w-full max-w-md flex-col border-s border-hairline bg-elevated shadow-2xl"
+        className="glass-modal flex h-full w-full max-w-md flex-col overflow-hidden rounded-[24px]"
       >
-        <div className="flex items-start justify-between gap-3 border-b border-hairline bg-panel px-5 py-4">
+        <div className="flex items-start justify-between gap-3 border-b border-hairline px-5 py-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="truncate text-base font-semibold text-ink">{client.email_or_name}</h2>

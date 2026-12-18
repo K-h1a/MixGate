@@ -67,11 +67,12 @@ type Hub struct {
 	mu    sync.RWMutex
 	conns map[int64]*agentConn
 
-	probeMu           sync.Mutex
-	probeWaiters      map[string]chan ProbeRealityResponsePayload
-	outboundWaiters   map[string]chan TestOutboundResponsePayload
-	networkWaiters    map[string]chan ProbeNetworkResponsePayload
-	tunnelTestWaiters map[string]chan TestTunnelResponsePayload
+	probeMu              sync.Mutex
+	probeWaiters         map[string]chan ProbeRealityResponsePayload
+	outboundWaiters      map[string]chan TestOutboundResponsePayload
+	networkWaiters       map[string]chan ProbeNetworkResponsePayload
+	tunnelTestWaiters    map[string]chan TestTunnelResponsePayload
+	engineInstallWaiters map[string]chan InstallEngineResponsePayload
 
 	srv            *http.Server
 	staleTimeout   time.Duration
@@ -95,11 +96,12 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 			WriteBufferSize: 64 * 1024,
 			CheckOrigin:     func(r *http.Request) bool { return true },
 		},
-		conns:             make(map[int64]*agentConn),
-		probeWaiters:      make(map[string]chan ProbeRealityResponsePayload),
-		outboundWaiters:   make(map[string]chan TestOutboundResponsePayload),
-		networkWaiters:    make(map[string]chan ProbeNetworkResponsePayload),
-		tunnelTestWaiters: make(map[string]chan TestTunnelResponsePayload),
+		conns:                make(map[int64]*agentConn),
+		probeWaiters:         make(map[string]chan ProbeRealityResponsePayload),
+		outboundWaiters:      make(map[string]chan TestOutboundResponsePayload),
+		networkWaiters:       make(map[string]chan ProbeNetworkResponsePayload),
+		tunnelTestWaiters:    make(map[string]chan TestTunnelResponsePayload),
+		engineInstallWaiters: make(map[string]chan InstallEngineResponsePayload),
 		staleTimeout:      30 * time.Second,
 		monitorStopCh:     make(chan struct{}),
 		monitorStopped:    make(chan struct{}),
@@ -726,6 +728,54 @@ func (h *Hub) TestTunnelOnNode(ctx context.Context, nodeID, tunnelID int64, time
 	}
 }
 
+func (h *Hub) InstallEngineOnNode(ctx context.Context, nodeID int64, engine, targetVersion string) (InstallEngineResponsePayload, error) {
+	h.mu.RLock()
+	c, ok := h.conns[nodeID]
+	h.mu.RUnlock()
+	if !ok || c == nil {
+		return InstallEngineResponsePayload{}, errors.New("node is not connected")
+	}
+
+	reqID := uuid.NewString()
+	ch := make(chan InstallEngineResponsePayload, 1)
+	h.probeMu.Lock()
+	h.engineInstallWaiters[reqID] = ch
+	h.probeMu.Unlock()
+	defer func() {
+		h.probeMu.Lock()
+		delete(h.engineInstallWaiters, reqID)
+		h.probeMu.Unlock()
+	}()
+
+	raw, err := json.Marshal(InstallEngineRequestPayload{
+		RequestID: reqID,
+		Engine:    strings.ToLower(strings.TrimSpace(engine)),
+		Version:   strings.TrimSpace(targetVersion),
+	})
+	if err != nil {
+		return InstallEngineResponsePayload{}, err
+	}
+	if err := c.send(Envelope{
+		Type:    TypeInstallEngine,
+		Seq:     time.Now().UTC().UnixNano(),
+		Payload: raw,
+	}); err != nil {
+		return InstallEngineResponsePayload{}, err
+	}
+
+	timer := time.NewTimer(180 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-ctx.Done():
+		return InstallEngineResponsePayload{}, ctx.Err()
+	case <-timer.C:
+		return InstallEngineResponsePayload{}, errors.New("engine installation timed out")
+	}
+}
+
 func (h *Hub) PushSyncTunnels(ctx context.Context, nodeID int64) error {
 	h.mu.RLock()
 	c, ok := h.conns[nodeID]
@@ -782,31 +832,53 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 				carryTCP = true
 			}
 		}
+		eng := strings.ToLower(strings.TrimSpace(t.Engine))
+		if eng == "" {
+			eng = "native"
+		}
 		items = append(items, SyncTunnelItem{
-			TunnelID:       t.ID,
-			Name:           t.Name,
-			Role:           role,
-			Mode:           t.Mode,
-			Protocol:       t.Protocol,
-			CarryTCP:       carryTCP,
-			CarryUDP:       carryUDP,
-			Preset:         t.Config.Preset,
-			ListenPort:     t.ListenPort,
-			TargetHost:     t.Config.TargetHost,
-			TargetPort:     t.TargetPort,
-			TransportPort:  t.TransportPort,
-			PeerHost:       peerHost,
-			MTU:            t.MTU,
-			KeepaliveSec:   t.KeepaliveSec,
-			HeartbeatSec:   t.Config.HeartbeatSec,
-			PSK:            t.PSK,
-			MuxConns:       muxConns,
-			ConnectionPool: t.Config.ConnectionPool,
-			ChannelSize:    t.Config.ChannelSize,
-			NoDelay:        t.Config.NoDelay,
-			ObfsTLS:        t.Config.ObfsTLS,
-			WSPath:         t.Config.WSPath,
-			Enabled:        t.Enabled,
+			TunnelID:          t.ID,
+			Name:              t.Name,
+			Role:              role,
+			Engine:            eng,
+			Mode:              t.Mode,
+			Protocol:          t.Protocol,
+			CarryTCP:          carryTCP,
+			CarryUDP:          carryUDP,
+			Preset:            t.Config.Preset,
+			ListenPort:        t.ListenPort,
+			TargetHost:        t.Config.TargetHost,
+			TargetPort:        t.TargetPort,
+			TransportPort:     t.TransportPort,
+			PeerHost:          peerHost,
+			MTU:               t.MTU,
+			KeepaliveSec:      t.KeepaliveSec,
+			HeartbeatSec:      t.Config.HeartbeatSec,
+			PSK:               t.PSK,
+			MuxConns:          muxConns,
+			ConnectionPool:    t.Config.ConnectionPool,
+			ChannelSize:       t.Config.ChannelSize,
+			NoDelay:           t.Config.NoDelay,
+			ObfsTLS:           t.Config.ObfsTLS,
+			WSPath:            t.Config.WSPath,
+			TrafficLimitBytes: t.TrafficLimitBytes,
+			FallbackMode:      t.Config.FallbackMode,
+			NoisePrivateKey:   t.Config.NoisePrivateKey,
+			NoisePublicKey:    t.Config.NoisePublicKey,
+			TLSCertPath:       t.Config.TLSCertPath,
+			TLSKeyPath:        t.Config.TLSKeyPath,
+			SNI:               t.Config.SNI,
+			AggressivePool:    t.Config.AggressivePool,
+			MuxVersion:        t.Config.MuxVersion,
+			MuxFrameSize:      t.Config.MuxFrameSize,
+			MuxReceiveBuffer:  t.Config.MuxReceiveBuffer,
+			MuxStreamBuffer:   t.Config.MuxStreamBuffer,
+			MSS:               t.Config.MSS,
+			SoRcvBuf:          t.Config.SoRcvBuf,
+			SoSndBuf:          t.Config.SoSndBuf,
+			DialTimeout:       t.Config.DialTimeout,
+			RetryInterval:     t.Config.RetryInterval,
+			Enabled:           t.Enabled,
 		})
 	}
 	return &SyncTunnelsPayload{
@@ -1142,14 +1214,31 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+		case TypeInstallEngineResult:
+			var resp InstallEngineResponsePayload
+			if err := json.Unmarshal(env.Payload, &resp); err == nil && resp.RequestID != "" {
+				h.probeMu.Lock()
+				waiter, exists := h.engineInstallWaiters[resp.RequestID]
+				h.probeMu.Unlock()
+				if exists {
+					select {
+					case waiter <- resp:
+					default:
+					}
+				}
+			}
 		}
 	}
 }
 
 func (h *Hub) applyTunnelTelemetry(ctx context.Context, item TunnelTelemetryItem) {
+	role := strings.ToLower(strings.TrimSpace(item.Role))
+	if role == "" {
+		role = "iran"
+	}
 	prev, prevErr := h.store.GetTunnelByID(ctx, item.TunnelID)
-	_ = h.store.UpdateTunnelTelemetry(ctx, item.TunnelID, item.Status, item.LatencyMs, item.PacketLoss, item.RxBytes, item.TxBytes, item.LastError)
-	if prevErr != nil || h.events == nil || prev.Status == item.Status {
+	_ = h.store.UpdateTunnelRoleTelemetry(ctx, item.TunnelID, role, item.Status, item.LatencyMs, item.PacketLoss, item.RxBytes, item.TxBytes, item.ActiveConns, item.LastError)
+	if role != "iran" || prevErr != nil || h.events == nil || prev.Status == item.Status {
 		return
 	}
 	switch {

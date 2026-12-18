@@ -1103,7 +1103,7 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 		applyXrayStreamQuery(q, settings.Stream)
 		applyHostOverridesToXrayQuery(q, settings.Stream, hostCfg)
 		effectiveSec := q.Get("security")
-		flow := xray.EffectiveFlowWithSecurity("vless", settings.Stream.Network, effectiveSec, firstNonEmpty(cc.Flow, settings.Flow))
+		flow := xray.EffectiveFlowWithSecurity("vless", settings.Stream.Network, effectiveSec, settings.Flow)
 		if flow != "" {
 			q.Set("flow", flow)
 		} else {
@@ -1270,7 +1270,7 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
 		var cc mtproto.ClientConfig
 		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
-		secret := firstNonEmpty(cc.Secret, settings.Secret)
+		secret := firstNonEmpty(settings.Secret, cc.Secret)
 		serverHost := host
 		if hostCfg == nil {
 			serverHost = firstNonEmpty(settings.PublicIPv4, host)

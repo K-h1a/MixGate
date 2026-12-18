@@ -11,38 +11,58 @@ import (
 	"strconv"
 	"strings"
 
+	"mixgate/internal/agenthub"
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
 	"mixgate/internal/middleware"
 	"mixgate/internal/models"
 	"mixgate/internal/tunnelengine"
+	"mixgate/internal/tunnelengine/external"
 )
 
 type tunnelPayload struct {
-	Name           string     `json:"name"`
-	IranNodeID     flexInt64  `json:"iran_node_id"`
-	ForeignNodeID  flexInt64  `json:"foreign_node_id"`
-	InboundID      *flexInt64 `json:"inbound_id"`
-	Mode           string     `json:"mode"`
-	Protocol       string     `json:"protocol"`
-	CarryTCP       *bool      `json:"carry_tcp"`
-	CarryUDP       *bool      `json:"carry_udp"`
-	Preset         string     `json:"preset"`
-	ListenPort     int        `json:"listen_port"`
-	TargetHost     string     `json:"target_host"`
-	TargetPort     int        `json:"target_port"`
-	TransportPort  int        `json:"transport_port"`
-	MTU            int        `json:"mtu"`
-	KeepaliveSec   int        `json:"keepalive_sec"`
-	HeartbeatSec   int        `json:"heartbeat_sec"`
-	MuxConns       int        `json:"mux_conns"`
-	ConnectionPool int        `json:"connection_pool"`
-	ChannelSize    int        `json:"channel_size"`
-	NoDelay        *bool      `json:"nodelay"`
-	ObfsTLS        *bool      `json:"obfs_tls"`
-	WSPath         string     `json:"ws_path"`
-	Enabled        *bool      `json:"enabled"`
-	AutoCreateHost bool       `json:"auto_create_host"`
+	Name              string     `json:"name"`
+	IranNodeID        flexInt64  `json:"iran_node_id"`
+	ForeignNodeID     flexInt64  `json:"foreign_node_id"`
+	InboundID         *flexInt64 `json:"inbound_id"`
+	Engine            string     `json:"engine"`
+	Mode              string     `json:"mode"`
+	Protocol          string     `json:"protocol"`
+	CarryTCP          *bool      `json:"carry_tcp"`
+	CarryUDP          *bool      `json:"carry_udp"`
+	Preset            string     `json:"preset"`
+	ListenPort        int        `json:"listen_port"`
+	TargetHost        string     `json:"target_host"`
+	TargetPort        int        `json:"target_port"`
+	TransportPort     int        `json:"transport_port"`
+	MTU               int        `json:"mtu"`
+	KeepaliveSec      int        `json:"keepalive_sec"`
+	HeartbeatSec      int        `json:"heartbeat_sec"`
+	MuxConns          int        `json:"mux_conns"`
+	ConnectionPool    int        `json:"connection_pool"`
+	ChannelSize       int        `json:"channel_size"`
+	NoDelay           *bool      `json:"nodelay"`
+	ObfsTLS           *bool      `json:"obfs_tls"`
+	WSPath            string     `json:"ws_path"`
+	TrafficLimitBytes *int64     `json:"traffic_limit_bytes"`
+	FallbackMode      string     `json:"fallback_mode"`
+	NoisePrivateKey   string     `json:"noise_private_key"`
+	NoisePublicKey    string     `json:"noise_public_key"`
+	TLSCertPath       string     `json:"tls_cert_path"`
+	TLSKeyPath        string     `json:"tls_key_path"`
+	SNI               string     `json:"sni"`
+	AggressivePool    *bool      `json:"aggressive_pool"`
+	MuxVersion        int        `json:"mux_version"`
+	MuxFrameSize      int        `json:"mux_framesize"`
+	MuxReceiveBuffer  int        `json:"mux_recievebuffer"`
+	MuxStreamBuffer   int        `json:"mux_streambuffer"`
+	MSS               int        `json:"mss"`
+	SoRcvBuf          int        `json:"so_rcvbuf"`
+	SoSndBuf          int        `json:"so_sndbuf"`
+	DialTimeout       int        `json:"dial_timeout"`
+	RetryInterval     int        `json:"retry_interval"`
+	Enabled           *bool      `json:"enabled"`
+	AutoCreateHost    bool       `json:"auto_create_host"`
 }
 
 func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
@@ -70,6 +90,9 @@ func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 }
 
 func normalizeLoadedTunnelConfig(t *models.Tunnel) {
+	if strings.TrimSpace(t.Engine) == "" {
+		t.Engine = "native"
+	}
 	if !t.Config.CarryTCP && !t.Config.CarryUDP {
 		switch t.Protocol {
 		case "udp":
@@ -269,6 +292,17 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
 		return
 	}
+	normalizeLoadedTunnelConfig(tun)
+
+	reqPorts := tunnelengine.RequiredIranPorts(agenthub.SyncTunnelItem{
+		Engine:        tun.Engine,
+		Mode:          tun.Mode,
+		Protocol:      tun.Protocol,
+		CarryTCP:      tun.Config.CarryTCP,
+		CarryUDP:      tun.Config.CarryUDP,
+		ListenPort:    tun.ListenPort,
+		TransportPort: tun.TransportPort,
+	})
 
 	if s.hub == nil || !s.hub.IsNodeConnected(tun.IranNodeID) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -279,6 +313,9 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 			"packet_loss":      100,
 			"error":            "Iran relay (mixel) is offline",
 			"detail":           "Iran relay (mixel) is currently offline and cannot probe this tunnel.",
+			"iran_error":       "Iran relay (mixel) is offline",
+			"foreign_error":    tun.ForeignError,
+			"required_ports":   reqPorts,
 			"tunnel":           tun,
 		})
 		return
@@ -294,6 +331,9 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 			"packet_loss":      100,
 			"error":            testErr.Error(),
 			"detail":           testErr.Error(),
+			"iran_error":       testErr.Error(),
+			"foreign_error":    tun.ForeignError,
+			"required_ports":   reqPorts,
 			"tunnel":           tun,
 		})
 		return
@@ -304,10 +344,15 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 	if res.Reachable && !res.TargetPortOpen && errText == "" {
 		errText = fmt.Sprintf("target port %d is not open on Kharej", tun.TargetPort)
 	}
-	_ = s.store.UpdateTunnelTelemetry(r.Context(), tun.ID, status, res.LatencyMs, res.PacketLoss, tun.RxBytes, tun.TxBytes, errText)
+	_ = s.store.UpdateTunnelRoleTelemetry(r.Context(), tun.ID, "iran", status, res.LatencyMs, res.PacketLoss, tun.RxBytes, tun.TxBytes, tun.ActiveConns, errText)
 	updated, _ := s.store.GetTunnelByID(r.Context(), tun.ID)
 	if updated != nil {
 		normalizeLoadedTunnelConfig(updated)
+	}
+
+	portsOut := res.RequiredPorts
+	if len(portsOut) == 0 {
+		portsOut = reqPorts
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -318,6 +363,9 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 		"packet_loss":      res.PacketLoss,
 		"error":            errText,
 		"detail":           res.Detail,
+		"iran_error":       errText,
+		"foreign_error":    tun.ForeignError,
+		"required_ports":   portsOut,
 		"tunnel":           updated,
 	})
 }
@@ -350,6 +398,58 @@ func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
 
+func normalizeTunnelEngine(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "native":
+		return "native"
+	case "backhaul":
+		return "backhaul"
+	case "rathole":
+		return "rathole"
+	case "gost", "gost3", "gostv3":
+		return "gost"
+	default:
+		return ""
+	}
+}
+
+func normalizeTunnelModeForEngine(engine, raw string) string {
+	m := strings.TrimSpace(strings.ToLower(raw))
+	switch engine {
+	case "backhaul":
+		switch m {
+		case "", "tcpmux", "tcp_mux":
+			return "tcpmux"
+		case "tcp", "udp", "ws", "wsmux", "wss", "wssmux":
+			return m
+		default:
+			return ""
+		}
+	case "rathole":
+		switch m {
+		case "", "noise":
+			return "noise"
+		case "tcp", "tls", "websocket":
+			return m
+		case "ws":
+			return "websocket"
+		default:
+			return ""
+		}
+	case "gost":
+		switch m {
+		case "", "relay+mwss":
+			return "relay+mwss"
+		case "relay+tcp", "relay+tls", "relay+ws", "relay+wss", "relay+kcp", "relay+quic", "relay+grpc", "relay+h2", "direct":
+			return m
+		default:
+			return ""
+		}
+	default:
+		return normalizeTunnelMode(m)
+	}
+}
+
 func normalizeTunnelMode(raw string) string {
 	switch strings.TrimSpace(strings.ToLower(raw)) {
 	case "tcp":
@@ -366,8 +466,14 @@ func normalizeTunnelMode(raw string) string {
 		return "wssmux"
 	case "stealth":
 		return "stealth"
+	case "udp":
+		return "udp"
 	case "udp_kcp", "kcp", "udp_reverse":
 		return "udp_kcp"
+	case "udp_quic", "quic":
+		return "udp_quic"
+	case "icmp":
+		return "icmp"
 	case "direct", "udp_direct":
 		return "direct"
 	default:
@@ -466,12 +572,34 @@ func (s *Server) validateAndBuildTunnel(
 		return nil, nil, nil, http.StatusBadRequest, "foreign_node_id must be a node_mix VPN node server"
 	}
 
-	mode := normalizeTunnelMode(req.Mode)
-	if mode == "" && existing != nil {
-		mode = normalizeTunnelMode(existing.Mode)
+	engine := normalizeTunnelEngine(req.Engine)
+	if strings.TrimSpace(req.Engine) == "" && existing != nil && existing.Engine != "" {
+		engine = normalizeTunnelEngine(existing.Engine)
 	}
+	if engine == "" {
+		return nil, nil, nil, http.StatusBadRequest, "engine must be native, backhaul, rathole, or gost"
+	}
+
+	rawMode := strings.TrimSpace(req.Mode)
+	if rawMode == "" {
+		if existing != nil && existing.Engine == engine {
+			rawMode = existing.Mode
+		} else {
+			switch engine {
+			case "backhaul":
+				rawMode = "tcpmux"
+			case "rathole":
+				rawMode = "noise"
+			case "gost":
+				rawMode = "relay+mwss"
+			default:
+				rawMode = "tcpmux"
+			}
+		}
+	}
+	mode := normalizeTunnelModeForEngine(engine, rawMode)
 	if mode == "" {
-		return nil, nil, nil, http.StatusBadRequest, "mode must be tcp, tcpmux, ws, wss, wsmux, wssmux, stealth, udp_kcp, or direct"
+		return nil, nil, nil, http.StatusBadRequest, fmt.Sprintf("mode %q is not valid for engine %q", rawMode, engine)
 	}
 
 	var inboundID *int64
@@ -695,6 +823,63 @@ func (s *Server) validateAndBuildTunnel(
 		}
 	}
 
+	trafficLimit := int64(0)
+	if req.TrafficLimitBytes != nil {
+		if *req.TrafficLimitBytes >= 0 {
+			trafficLimit = *req.TrafficLimitBytes
+		}
+	} else if existing != nil {
+		trafficLimit = existing.TrafficLimitBytes
+	}
+
+	fallbackMode := strings.TrimSpace(strings.ToLower(req.FallbackMode))
+	if fallbackMode == "" && existing != nil {
+		fallbackMode = existing.Config.FallbackMode
+	}
+	if fallbackMode != "" && engine == "native" {
+		fallbackMode = normalizeTunnelMode(fallbackMode)
+	}
+
+	noisePriv := strings.TrimSpace(req.NoisePrivateKey)
+	noisePub := strings.TrimSpace(req.NoisePublicKey)
+	if noisePriv == "" && existing != nil {
+		noisePriv = existing.Config.NoisePrivateKey
+	}
+	if noisePub == "" && existing != nil {
+		noisePub = existing.Config.NoisePublicKey
+	}
+	if engine == "rathole" && mode == "noise" {
+		if noisePriv == "" {
+			if p, pub, gErr := external.GenerateNoiseKeypair(); gErr == nil {
+				noisePriv = p
+				noisePub = pub
+			}
+		} else if noisePub == "" {
+			if pub, dErr := external.DeriveNoisePublicKey(noisePriv); dErr == nil {
+				noisePub = pub
+			}
+		}
+	}
+
+	sni := strings.TrimSpace(req.SNI)
+	if sni == "" && existing != nil {
+		sni = existing.Config.SNI
+	}
+	tlsCert := strings.TrimSpace(req.TLSCertPath)
+	if tlsCert == "" && existing != nil {
+		tlsCert = existing.Config.TLSCertPath
+	}
+	tlsKey := strings.TrimSpace(req.TLSKeyPath)
+	if tlsKey == "" && existing != nil {
+		tlsKey = existing.Config.TLSKeyPath
+	}
+	aggPool := preset == "aggressive"
+	if req.AggressivePool != nil {
+		aggPool = *req.AggressivePool
+	} else if existing != nil {
+		aggPool = existing.Config.AggressivePool
+	}
+
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -703,29 +888,47 @@ func (s *Server) validateAndBuildTunnel(
 	}
 
 	tun := &models.Tunnel{
-		Name:          name,
-		IranNodeID:    iranNodeID,
-		ForeignNodeID: foreignNodeID,
-		InboundID:     inboundID,
-		Mode:          mode,
-		Protocol:      protocol,
-		ListenPort:    listenPort,
-		TargetPort:    targetPort,
-		TransportPort: transportPort,
-		MTU:           mtu,
-		KeepaliveSec:  keepalive,
+		Name:              name,
+		IranNodeID:        iranNodeID,
+		ForeignNodeID:     foreignNodeID,
+		InboundID:         inboundID,
+		Engine:            engine,
+		Mode:              mode,
+		Protocol:          protocol,
+		ListenPort:        listenPort,
+		TargetPort:        targetPort,
+		TransportPort:     transportPort,
+		MTU:               mtu,
+		KeepaliveSec:      keepalive,
+		TrafficLimitBytes: trafficLimit,
 		Config: models.TunnelConfig{
-			MuxConns:       muxConns,
-			ObfsTLS:        obfsTLS,
-			CarryTCP:       carryTCP,
-			CarryUDP:       carryUDP,
-			Preset:         preset,
-			ConnectionPool: connPool,
-			ChannelSize:    chanSize,
-			NoDelay:        noDelay,
-			HeartbeatSec:   heartbeatSec,
-			WSPath:         wsPath,
-			TargetHost:     targetHost,
+			MuxConns:         muxConns,
+			ObfsTLS:          obfsTLS,
+			CarryTCP:         carryTCP,
+			CarryUDP:         carryUDP,
+			Preset:           preset,
+			ConnectionPool:   connPool,
+			ChannelSize:      chanSize,
+			NoDelay:          noDelay,
+			HeartbeatSec:     heartbeatSec,
+			WSPath:           wsPath,
+			TargetHost:       targetHost,
+			FallbackMode:     fallbackMode,
+			NoisePrivateKey:  noisePriv,
+			NoisePublicKey:   noisePub,
+			TLSCertPath:      tlsCert,
+			TLSKeyPath:       tlsKey,
+			SNI:              sni,
+			AggressivePool:   aggPool,
+			MuxVersion:       req.MuxVersion,
+			MuxFrameSize:     req.MuxFrameSize,
+			MuxReceiveBuffer: req.MuxReceiveBuffer,
+			MuxStreamBuffer:  req.MuxStreamBuffer,
+			MSS:              req.MSS,
+			SoRcvBuf:         req.SoRcvBuf,
+			SoSndBuf:         req.SoSndBuf,
+			DialTimeout:      req.DialTimeout,
+			RetryInterval:    req.RetryInterval,
 		},
 		Enabled: enabled,
 		Status:  "pending",
@@ -737,7 +940,7 @@ func defaultMTUForTunnelMode(mode string) int {
 	switch normalizeTunnelMode(mode) {
 	case "direct":
 		return 1420
-	case "udp_kcp":
+	case "udp_kcp", "udp_quic", "udp":
 		return 1340
 	default:
 		return 1280
