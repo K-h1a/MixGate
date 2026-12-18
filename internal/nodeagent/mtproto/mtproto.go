@@ -228,7 +228,21 @@ func (m *metricsEventStream) Send(ctx context.Context, evt mtglib.Event) {
 	}
 }
 
+type readyListener struct {
+	net.Listener
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (rl *readyListener) Accept() (net.Conn, error) {
+	rl.once.Do(func() {
+		close(rl.ready)
+	})
+	return rl.Listener.Accept()
+}
+
 type listenerInstance struct {
+	mu           sync.Mutex
 	inboundID    int64
 	port         int
 	secret       string
@@ -241,6 +255,9 @@ type listenerInstance struct {
 	clientIDs    []int64
 	ln           net.Listener
 	proxy        *mtglib.Proxy
+	ready        chan struct{}
+	done         chan struct{}
+	stopped      bool
 	activeConns  atomic.Int64
 	rxBytes      atomic.Int64
 	txBytes      atomic.Int64
@@ -249,11 +266,34 @@ type listenerInstance struct {
 }
 
 func (li *listenerInstance) stop() {
-	if li.ln != nil {
-		_ = li.ln.Close()
+	li.mu.Lock()
+	if li.stopped {
+		li.mu.Unlock()
+		return
 	}
-	if li.proxy != nil {
-		li.proxy.Shutdown()
+	li.stopped = true
+	ln := li.ln
+	proxy := li.proxy
+	ready := li.ready
+	done := li.done
+	li.ln = nil
+	li.proxy = nil
+	li.mu.Unlock()
+
+	if ready != nil && done != nil {
+		select {
+		case <-ready:
+		case <-done:
+		}
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if proxy != nil {
+		proxy.Shutdown()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -488,12 +528,19 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			continue
 		}
 
+		ready := make(chan struct{})
+		done := make(chan struct{})
+		wrappedLn := &readyListener{Listener: ln, ready: ready}
+
 		inst.ln = ln
 		inst.proxy = proxy
+		inst.ready = ready
+		inst.done = done
 		m.instances[id] = inst
-		go func(p *mtglib.Proxy, l net.Listener) {
+		go func(p *mtglib.Proxy, l net.Listener, ch chan struct{}) {
+			defer close(ch)
 			_ = p.Serve(l)
-		}(proxy, ln)
+		}(proxy, wrappedLn, done)
 	}
 
 	if hasAdTag && m.proxyConfig == "" {
