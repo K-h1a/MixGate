@@ -1,0 +1,517 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"mixgate/internal/crypto"
+	"mixgate/internal/database"
+	"mixgate/internal/middleware"
+	"mixgate/internal/models"
+)
+
+type tunnelPayload struct {
+	Name           string     `json:"name"`
+	IranNodeID     flexInt64  `json:"iran_node_id"`
+	ForeignNodeID  flexInt64  `json:"foreign_node_id"`
+	InboundID      *flexInt64 `json:"inbound_id"`
+	Mode           string     `json:"mode"`
+	Protocol       string     `json:"protocol"`
+	ListenPort     int        `json:"listen_port"`
+	TargetPort     int        `json:"target_port"`
+	TransportPort  int        `json:"transport_port"`
+	MTU            int        `json:"mtu"`
+	KeepaliveSec   int        `json:"keepalive_sec"`
+	MuxConns       int        `json:"mux_conns"`
+	ObfsTLS        *bool      `json:"obfs_tls"`
+	Enabled        *bool      `json:"enabled"`
+	AutoCreateHost bool       `json:"auto_create_host"`
+}
+
+func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
+	if _, ok := middleware.AuthAdminFromContext(r.Context()); !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	var nodeID int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("node_id")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
+			nodeID = parsed
+		}
+	}
+
+	tunnels, err := s.store.ListTunnels(r.Context(), nodeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load tunnels")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tunnels": tunnels})
+}
+
+func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
+	var req tunnelPayload
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tunnel payload")
+		return
+	}
+
+	tun, iranNode, inb, statusCode, errMsg := s.validateAndBuildTunnel(r.Context(), nil, req)
+	if errMsg != "" {
+		writeError(w, statusCode, errMsg)
+		return
+	}
+
+	psk, err := crypto.RandomTokenHex(32)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate tunnel psk")
+		return
+	}
+	tun.PSK = psk
+
+	var createdHost *models.InboundHost
+	if req.AutoCreateHost && inb != nil {
+		host, hErr := s.store.CreateInboundHost(r.Context(), &models.InboundHost{
+			InboundID: inb.ID,
+			Remark:    fmt.Sprintf("%s (%s Tunnel)", inb.Tag, iranNode.Name),
+			Address:   iranNode.Host,
+			Port:      tun.ListenPort,
+			Security:  "same",
+			Enabled:   tun.Enabled,
+		})
+		if hErr == nil && host != nil {
+			createdHost = host
+			tun.Config.AutoHostID = host.ID
+		}
+	}
+
+	saved, err := s.store.CreateTunnel(r.Context(), tun)
+	if err != nil {
+		if createdHost != nil {
+			_ = s.store.DeleteInboundHost(r.Context(), createdHost.ID)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			writeError(w, http.StatusConflict, "tunnel name already exists")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to create tunnel: "+err.Error())
+		return
+	}
+
+	s.pushTunnelSync(r.Context(), saved.IranNodeID, saved.ForeignNodeID)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"tunnel":    saved,
+		"auto_host": createdHost,
+	})
+}
+
+func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid tunnel id")
+		return
+	}
+
+	existing, err := s.store.GetTunnelByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "tunnel not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
+		return
+	}
+
+	var req tunnelPayload
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tunnel payload")
+		return
+	}
+
+	tun, iranNode, inb, statusCode, errMsg := s.validateAndBuildTunnel(r.Context(), existing, req)
+	if errMsg != "" {
+		writeError(w, statusCode, errMsg)
+		return
+	}
+	tun.ID = existing.ID
+	tun.PSKEnc = existing.PSKEnc
+	tun.PSK = ""
+	tun.Config.AutoHostID = existing.Config.AutoHostID
+
+	if req.AutoCreateHost && inb != nil {
+		if existing.Config.AutoHostID != "" {
+			if host, hErr := s.store.GetInboundHostByID(r.Context(), existing.Config.AutoHostID); hErr == nil {
+				host.InboundID = inb.ID
+				host.Remark = fmt.Sprintf("%s (%s Tunnel)", inb.Tag, iranNode.Name)
+				host.Address = iranNode.Host
+				host.Port = tun.ListenPort
+				host.Enabled = tun.Enabled
+				_ = s.store.UpdateInboundHost(r.Context(), host)
+			} else if newHost, cErr := s.store.CreateInboundHost(r.Context(), &models.InboundHost{
+				InboundID: inb.ID,
+				Remark:    fmt.Sprintf("%s (%s Tunnel)", inb.Tag, iranNode.Name),
+				Address:   iranNode.Host,
+				Port:      tun.ListenPort,
+				Security:  "same",
+				Enabled:   tun.Enabled,
+			}); cErr == nil && newHost != nil {
+				tun.Config.AutoHostID = newHost.ID
+			}
+		} else if newHost, cErr := s.store.CreateInboundHost(r.Context(), &models.InboundHost{
+			InboundID: inb.ID,
+			Remark:    fmt.Sprintf("%s (%s Tunnel)", inb.Tag, iranNode.Name),
+			Address:   iranNode.Host,
+			Port:      tun.ListenPort,
+			Security:  "same",
+			Enabled:   tun.Enabled,
+		}); cErr == nil && newHost != nil {
+			tun.Config.AutoHostID = newHost.ID
+		}
+	}
+
+	saved, err := s.store.UpdateTunnel(r.Context(), tun)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			writeError(w, http.StatusConflict, "tunnel name already exists")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to update tunnel")
+		return
+	}
+
+	s.pushTunnelSync(r.Context(), existing.IranNodeID, existing.ForeignNodeID, saved.IranNodeID, saved.ForeignNodeID)
+	writeJSON(w, http.StatusOK, map[string]any{"tunnel": saved})
+}
+
+func (s *Server) handleToggleTunnel(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid tunnel id")
+		return
+	}
+	existing, err := s.store.GetTunnelByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "tunnel not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
+		return
+	}
+
+	nextEnabled := !existing.Enabled
+	if err := s.store.SetTunnelEnabled(r.Context(), id, nextEnabled); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to toggle tunnel")
+		return
+	}
+	if existing.Config.AutoHostID != "" {
+		if host, hErr := s.store.GetInboundHostByID(r.Context(), existing.Config.AutoHostID); hErr == nil {
+			host.Enabled = nextEnabled
+			_ = s.store.UpdateInboundHost(r.Context(), host)
+		}
+	}
+
+	s.pushTunnelSync(r.Context(), existing.IranNodeID, existing.ForeignNodeID)
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": nextEnabled})
+}
+
+func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid tunnel id")
+		return
+	}
+	existing, err := s.store.GetTunnelByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "tunnel not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
+		return
+	}
+
+	if existing.Config.AutoHostID != "" {
+		_ = s.store.DeleteInboundHost(r.Context(), existing.Config.AutoHostID)
+	}
+	if err := s.store.DeleteTunnel(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete tunnel")
+		return
+	}
+
+	s.pushTunnelSync(r.Context(), existing.IranNodeID, existing.ForeignNodeID)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+func (s *Server) validateAndBuildTunnel(
+	ctx context.Context,
+	existing *models.Tunnel,
+	req tunnelPayload,
+) (*models.Tunnel, *models.Node, *models.Inbound, int, string) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" && existing != nil {
+		name = existing.Name
+	}
+	if name == "" || len(name) > 80 {
+		return nil, nil, nil, http.StatusBadRequest, "tunnel name is required (max 80 chars)"
+	}
+
+	iranNodeID := int64(req.IranNodeID)
+	if iranNodeID <= 0 && existing != nil {
+		iranNodeID = existing.IranNodeID
+	}
+	foreignNodeID := int64(req.ForeignNodeID)
+	if foreignNodeID <= 0 && existing != nil {
+		foreignNodeID = existing.ForeignNodeID
+	}
+	if iranNodeID <= 0 || foreignNodeID <= 0 {
+		return nil, nil, nil, http.StatusBadRequest, "iran_node_id and foreign_node_id are required"
+	}
+	if iranNodeID == foreignNodeID {
+		return nil, nil, nil, http.StatusBadRequest, "iran_node_id and foreign_node_id must be different servers"
+	}
+
+	iranNode, err := s.store.GetNodeByID(ctx, iranNodeID)
+	if err != nil {
+		return nil, nil, nil, http.StatusNotFound, "iran relay server not found"
+	}
+	if iranNode.NodeRole != models.NodeRoleMixel {
+		return nil, nil, nil, http.StatusBadRequest, "iran_node_id must be a mixel Iran relay server"
+	}
+
+	foreignNode, err := s.store.GetNodeByID(ctx, foreignNodeID)
+	if err != nil {
+		return nil, nil, nil, http.StatusNotFound, "foreign node server not found"
+	}
+	if foreignNode.NodeRole != models.NodeRoleMix {
+		return nil, nil, nil, http.StatusBadRequest, "foreign_node_id must be a node_mix VPN node server"
+	}
+
+	mode := strings.TrimSpace(strings.ToLower(req.Mode))
+	if mode == "" && existing != nil {
+		mode = existing.Mode
+	}
+	switch mode {
+	case "udp_direct", "udp_reverse", "tcp_mux", "faketcp":
+	default:
+		return nil, nil, nil, http.StatusBadRequest, "mode must be udp_direct, udp_reverse, tcp_mux, or faketcp"
+	}
+
+	protocol := strings.TrimSpace(strings.ToLower(req.Protocol))
+	if protocol == "" {
+		if existing != nil {
+			protocol = existing.Protocol
+		} else {
+			protocol = "udp"
+		}
+	}
+	switch protocol {
+	case "udp", "tcp", "both":
+	default:
+		return nil, nil, nil, http.StatusBadRequest, "protocol must be udp, tcp, or both"
+	}
+	if mode != "udp_direct" && protocol != "udp" {
+		return nil, nil, nil, http.StatusBadRequest, fmt.Sprintf("mode %q only supports udp protocol; use udp_direct for tcp or dual-stack forwarding", mode)
+	}
+
+	var inboundID *int64
+	var linkedInbound *models.Inbound
+	if req.InboundID != nil {
+		if int64(*req.InboundID) > 0 {
+			v := int64(*req.InboundID)
+			inboundID = &v
+		}
+	} else if existing != nil {
+		inboundID = existing.InboundID
+	}
+	if inboundID != nil {
+		inb, iErr := s.store.GetInboundByID(ctx, *inboundID)
+		if iErr != nil {
+			return nil, nil, nil, http.StatusNotFound, "linked inbound not found"
+		}
+		if inb.NodeID != foreignNodeID {
+			return nil, nil, nil, http.StatusBadRequest, "linked inbound must belong to the selected foreign node"
+		}
+		linkedInbound = inb
+	}
+
+	listenPort := req.ListenPort
+	if listenPort == 0 && existing != nil {
+		listenPort = existing.ListenPort
+	}
+	if listenPort < 1 || listenPort > 65535 {
+		return nil, nil, nil, http.StatusBadRequest, "listen_port must be between 1 and 65535"
+	}
+
+	targetPort := req.TargetPort
+	if targetPort == 0 {
+		if linkedInbound != nil {
+			targetPort = linkedInbound.ListenPort
+		} else if existing != nil {
+			targetPort = existing.TargetPort
+		}
+	}
+	if targetPort < 1 || targetPort > 65535 {
+		return nil, nil, nil, http.StatusBadRequest, "target_port must be between 1 and 65535"
+	}
+
+	excludeID := int64(0)
+	if existing != nil {
+		excludeID = existing.ID
+	}
+
+	if conflict, cErr := s.store.HasTunnelPortConflict(ctx, iranNodeID, listenPort, excludeID); cErr != nil {
+		return nil, nil, nil, http.StatusInternalServerError, "failed to check iran port conflict"
+	} else if conflict {
+		return nil, nil, nil, http.StatusConflict, fmt.Sprintf("listen_port %d is already in use on Iran relay server", listenPort)
+	}
+
+	transportPort := req.TransportPort
+	if transportPort == 0 && existing != nil {
+		transportPort = existing.TransportPort
+	}
+	if transportPort == 0 {
+		p, pErr := s.pickFreeTransportPort(ctx, iranNodeID, foreignNodeID, listenPort)
+		if pErr != nil {
+			return nil, nil, nil, http.StatusInternalServerError, "failed to allocate transport_port"
+		}
+		transportPort = p
+	}
+	if transportPort < 1 || transportPort > 65535 {
+		return nil, nil, nil, http.StatusBadRequest, "transport_port must be between 1 and 65535"
+	}
+	if transportPort == listenPort {
+		return nil, nil, nil, http.StatusBadRequest, "transport_port must differ from listen_port"
+	}
+	if conflict, cErr := s.store.HasTunnelPortConflict(ctx, iranNodeID, transportPort, excludeID); cErr == nil && conflict {
+		return nil, nil, nil, http.StatusConflict, fmt.Sprintf("transport_port %d is already in use on Iran relay server", transportPort)
+	}
+	if conflict, cErr := s.store.HasTunnelPortConflict(ctx, foreignNodeID, transportPort, excludeID); cErr == nil && conflict {
+		return nil, nil, nil, http.StatusConflict, fmt.Sprintf("transport_port %d is already in use on Foreign node server", transportPort)
+	}
+
+	mtu := req.MTU
+	if mtu <= 0 {
+		if existing != nil {
+			mtu = existing.MTU
+		} else {
+			mtu = defaultMTUForTunnelMode(mode)
+		}
+	}
+	if mtu < 576 || mtu > 1500 {
+		return nil, nil, nil, http.StatusBadRequest, "mtu must be between 576 and 1500"
+	}
+
+	keepalive := req.KeepaliveSec
+	if keepalive <= 0 {
+		if existing != nil {
+			keepalive = existing.KeepaliveSec
+		} else {
+			keepalive = 25
+		}
+	}
+	if keepalive < 5 || keepalive > 300 {
+		return nil, nil, nil, http.StatusBadRequest, "keepalive_sec must be between 5 and 300"
+	}
+
+	muxConns := req.MuxConns
+	if muxConns <= 0 {
+		if existing != nil && existing.Config.MuxConns > 0 {
+			muxConns = existing.Config.MuxConns
+		} else {
+			muxConns = 4
+		}
+	}
+	if muxConns > 16 {
+		muxConns = 16
+	}
+
+	obfsTLS := false
+	if req.ObfsTLS != nil {
+		obfsTLS = *req.ObfsTLS
+	} else if existing != nil {
+		obfsTLS = existing.Config.ObfsTLS
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	} else if existing != nil {
+		enabled = existing.Enabled
+	}
+
+	tun := &models.Tunnel{
+		Name:          name,
+		IranNodeID:    iranNodeID,
+		ForeignNodeID: foreignNodeID,
+		InboundID:     inboundID,
+		Mode:          mode,
+		Protocol:      protocol,
+		ListenPort:    listenPort,
+		TargetPort:    targetPort,
+		TransportPort: transportPort,
+		MTU:           mtu,
+		KeepaliveSec:  keepalive,
+		Config: models.TunnelConfig{
+			MuxConns: muxConns,
+			ObfsTLS:  obfsTLS,
+		},
+		Enabled: enabled,
+		Status:  "pending",
+	}
+	return tun, iranNode, linkedInbound, 0, ""
+}
+
+func defaultMTUForTunnelMode(mode string) int {
+	switch mode {
+	case "udp_direct":
+		return 1420
+	case "udp_reverse":
+		return 1340
+	default:
+		return 1280
+	}
+}
+
+func (s *Server) pickFreeTransportPort(ctx context.Context, iranNodeID, foreignNodeID int64, excludePort int) (int, error) {
+	usedIran, err := s.store.UsedPortsOnNode(ctx, iranNodeID)
+	if err != nil {
+		return 0, err
+	}
+	usedForeign, err := s.store.UsedPortsOnNode(ctx, foreignNodeID)
+	if err != nil {
+		return 0, err
+	}
+	for i := 0; i < 64; i++ {
+		n, err := rand.Int(rand.Reader, big.NewInt(25000))
+		if err != nil {
+			return 0, err
+		}
+		p := int(n.Int64()) + 30000
+		if p == excludePort || usedIran[p] || usedForeign[p] {
+			continue
+		}
+		return p, nil
+	}
+	return 0, errors.New("no free transport port found")
+}
+
+func (s *Server) pushTunnelSync(ctx context.Context, nodeIDs ...int64) {
+	if s.hub == nil {
+		return
+	}
+	seen := make(map[int64]bool)
+	for _, id := range nodeIDs {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		_ = s.hub.PushSyncTunnels(ctx, id)
+	}
+}

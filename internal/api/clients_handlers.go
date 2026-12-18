@@ -1,0 +1,1284 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"mixgate/internal/crypto"
+	"mixgate/internal/database"
+	"mixgate/internal/events"
+	"mixgate/internal/middleware"
+	"mixgate/internal/models"
+	"mixgate/internal/nodeagent/classicvpn"
+	"mixgate/internal/nodeagent/mtproto"
+	"mixgate/internal/nodeagent/wg"
+	"mixgate/internal/nodeagent/xray"
+	"mixgate/internal/subserver"
+)
+
+type createClientRequest struct {
+	InboundID         int64  `json:"inbound_id"`
+	EmailOrName       string `json:"email_or_name"`
+	TrafficLimitBytes int64  `json:"traffic_limit_bytes"`
+	ExpiryTime        string `json:"expiry_time"`
+	OnHold            bool   `json:"on_hold"`
+	OnHoldDurationSec int64  `json:"on_hold_duration_sec"`
+	MaxDevices        int    `json:"max_devices"`
+	Enabled           *bool  `json:"enabled"`
+}
+
+type updateClientRequest struct {
+	EmailOrName       string `json:"email_or_name"`
+	TrafficLimitBytes *int64 `json:"traffic_limit_bytes"`
+	ExpiryTime        string `json:"expiry_time"`
+	OnHold            *bool  `json:"on_hold"`
+	OnHoldDurationSec *int64 `json:"on_hold_duration_sec"`
+	MaxDevices        *int   `json:"max_devices"`
+	Enabled           *bool  `json:"enabled"`
+}
+
+func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	filter := database.ClientFilter{
+		Status: r.URL.Query().Get("status"),
+		Search: r.URL.Query().Get("search"),
+	}
+	if raw := r.URL.Query().Get("node_id"); raw != "" {
+		filter.NodeID, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	if raw := r.URL.Query().Get("inbound_id"); raw != "" {
+		filter.InboundID, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	if admin.Role != models.RoleSuperAdmin {
+		filter.AdminID = admin.ID
+	}
+
+	clients, err := s.store.ListClients(r.Context(), filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load clients")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clients": clients})
+}
+
+func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+
+	var req createClientRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid client payload")
+		return
+	}
+	req.EmailOrName = strings.TrimSpace(req.EmailOrName)
+	if req.InboundID <= 0 || req.EmailOrName == "" {
+		writeError(w, http.StatusBadRequest, "inbound_id and email_or_name are required")
+		return
+	}
+
+	inb, err := s.store.GetInboundByID(r.Context(), req.InboundID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "inbound not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load inbound")
+		return
+	}
+
+	if admin.Role != models.RoleSuperAdmin {
+		if !admin.Permissions.CanCreateClient {
+			writeError(w, http.StatusForbidden, "permission denied: cannot create clients")
+			return
+		}
+		if err := s.checkResellerCanCreateClient(r, admin, inb); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+
+	maxDevices := req.MaxDevices
+	if maxDevices <= 0 {
+		maxDevices = 1
+	}
+	if maxDevices > 10 {
+		maxDevices = 10
+	}
+
+	existingClients, _ := s.store.ListClients(r.Context(), database.ClientFilter{InboundID: inb.ID})
+	cfgJSON, err := generateClientConfigJSON(inb, req.EmailOrName, maxDevices, existingClients)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate client credentials: "+err.Error())
+		return
+	}
+
+	subToken, err := crypto.RandomTokenHex(16)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to generate subscription token")
+		return
+	}
+
+	var expiryTime *time.Time
+	if !req.OnHold && strings.TrimSpace(req.ExpiryTime) != "" {
+		t, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(req.ExpiryTime))
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, "expiry_time must be RFC3339 format")
+			return
+		}
+		utc := t.UTC()
+		expiryTime = &utc
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	client := &models.Client{
+		AdminID:           admin.ID,
+		InboundID:         inb.ID,
+		EmailOrName:       req.EmailOrName,
+		SubToken:          subToken,
+		ConfigJSON:        cfgJSON,
+		TrafficLimitBytes: req.TrafficLimitBytes,
+		ExpiryTime:        expiryTime,
+		OnHold:            req.OnHold,
+		OnHoldDurationSec: req.OnHoldDurationSec,
+		MaxDevices:        maxDevices,
+		Enabled:           enabled,
+	}
+
+	id, err := s.store.CreateClient(r.Context(), client)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create client: "+err.Error())
+		return
+	}
+	created, err := s.store.GetClientByID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load created client")
+		return
+	}
+
+	if s.hub != nil {
+		_ = s.hub.PushSyncState(r.Context(), inb.NodeID)
+	}
+	if s.events != nil {
+		s.events.Publish(events.Event{
+			Type:    events.ClientCreated,
+			Key:     fmt.Sprintf("client-%d", created.ID),
+			Title:   "Client created",
+			Message: fmt.Sprintf("Client %s created on inbound %s", created.EmailOrName, inb.Tag),
+			Data:    map[string]any{"client_id": created.ID, "name": created.EmailOrName, "admin_id": admin.ID, "inbound_id": inb.ID},
+		})
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"client": created})
+}
+
+func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid client id")
+		return
+	}
+
+	existing, err := s.store.GetClientByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "client not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load client")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin {
+		if existing.AdminID != admin.ID || !admin.Permissions.CanEditClient {
+			writeError(w, http.StatusForbidden, "permission denied")
+			return
+		}
+	}
+
+	var req updateClientRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid update payload")
+		return
+	}
+	if strings.TrimSpace(req.EmailOrName) != "" {
+		existing.EmailOrName = strings.TrimSpace(req.EmailOrName)
+	}
+	if req.TrafficLimitBytes != nil {
+		existing.TrafficLimitBytes = *req.TrafficLimitBytes
+	}
+	if req.OnHold != nil {
+		existing.OnHold = *req.OnHold
+	}
+	if req.OnHoldDurationSec != nil {
+		existing.OnHoldDurationSec = *req.OnHoldDurationSec
+	}
+	if req.ExpiryTime != "" {
+		t, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(req.ExpiryTime))
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, "expiry_time must be RFC3339")
+			return
+		}
+		utc := t.UTC()
+		existing.ExpiryTime = &utc
+	}
+	if req.MaxDevices != nil && *req.MaxDevices > 0 {
+		existing.MaxDevices = *req.MaxDevices
+	}
+	if req.Enabled != nil {
+		if *req.Enabled && admin.Role != models.RoleSuperAdmin {
+			if err := checkResellerTrafficAndExpiry(admin); err != nil {
+				writeError(w, http.StatusForbidden, err.Error())
+				return
+			}
+		}
+		existing.Enabled = *req.Enabled
+	}
+
+	if err := s.store.UpdateClient(r.Context(), existing); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update client")
+		return
+	}
+	updated, err := s.store.GetClientByID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reload client")
+		return
+	}
+	if s.hub != nil {
+		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"client": updated})
+}
+
+func (s *Server) handleResetClientTraffic(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid client id")
+		return
+	}
+	existing, err := s.store.GetClientByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "client not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load client")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin && (existing.AdminID != admin.ID || !admin.Permissions.CanEditClient) {
+		writeError(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	if err := s.store.ResetClientTraffic(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reset traffic")
+		return
+	}
+	if s.hub != nil {
+		_ = s.hub.PushSyncState(r.Context(), existing.NodeID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "reset"})
+}
+
+func (s *Server) handleToggleClient(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid client id")
+		return
+	}
+	existing, err := s.store.GetClientByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "client not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load client")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin && (existing.AdminID != admin.ID || !admin.Permissions.CanEditClient) {
+		writeError(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	nextEnabled := !existing.Enabled
+	if nextEnabled && admin.Role != models.RoleSuperAdmin {
+		if err := checkResellerTrafficAndExpiry(admin); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+	if err := s.store.SetClientEnabled(r.Context(), id, nextEnabled); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to toggle client")
+		return
+	}
+	if s.hub != nil {
+		_ = s.hub.PushSyncState(r.Context(), existing.NodeID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": nextEnabled})
+}
+
+func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid client id")
+		return
+	}
+	existing, err := s.store.GetClientByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "client not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load client")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin && (existing.AdminID != admin.ID || !admin.Permissions.CanDeleteClient) {
+		writeError(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	if err := s.store.SoftDeleteClient(r.Context(), id); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete client")
+		return
+	}
+	if s.hub != nil {
+		_ = s.hub.PushSyncState(r.Context(), existing.NodeID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
+}
+
+type exportedConfigItem = models.ExportedConfigItem
+
+type fullClientExport struct {
+	Inbound    *models.Inbound
+	Items      []exportedConfigItem
+	Bindings   []models.RemoteClientBinding
+	PrimaryURI string
+	QRPayload  string
+}
+
+func (s *Server) buildFullClientExport(ctx context.Context, client *models.Client) (*fullClientExport, error) {
+	inb, err := s.store.GetInboundByID(ctx, client.InboundID)
+	if err != nil {
+		return nil, err
+	}
+
+	host := inb.NodeHost
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {
+		host = h
+	}
+
+	globalDNS := s.store.GetSettingOrDefault(ctx, "global_dns", "1.1.1.1, 8.8.8.8")
+	hosts, _ := s.store.ListEnabledInboundHosts(ctx, inb.ID)
+	items, primaryURI, qrPayload := buildClientExportsWithHosts(client, inb, host, globalDNS, hosts)
+
+	bindings, _ := s.store.ListRemoteClientBindingsByClient(ctx, client.ID)
+	for _, b := range bindings {
+		if !b.Enabled {
+			continue
+		}
+		for idx, rawURI := range b.ShareLinks {
+			proto := detectURIProtocol(rawURI)
+			label := fmt.Sprintf("%s · %s", b.NodePanelName, strings.ToUpper(proto))
+			if len(b.ShareLinks) > 1 {
+				label = fmt.Sprintf("%s #%d", label, idx+1)
+			}
+			items = append(items, exportedConfigItem{
+				Label:           label,
+				Filename:        fmt.Sprintf("%s-%s-%d.txt", sanitizeFilename(b.NodePanelName), sanitizeFilename(b.RemoteEmail), idx+1),
+				Content:         rawURI,
+				ShareURI:        rawURI,
+				IsRemote:        true,
+				RemotePanelName: b.NodePanelName,
+				RemotePanelType: b.NodePanelType,
+				RemoteProtocol:  proto,
+			})
+		}
+	}
+
+	return &fullClientExport{
+		Inbound:    inb,
+		Items:      items,
+		Bindings:   bindings,
+		PrimaryURI: primaryURI,
+		QRPayload:  qrPayload,
+	}, nil
+}
+
+func (s *Server) ExportClient(ctx context.Context, client *models.Client) ([]models.ExportedConfigItem, error) {
+	full, err := s.buildFullClientExport(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	return full.Items, nil
+}
+
+func (s *Server) handleExportClient(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid client id")
+		return
+	}
+	client, err := s.store.GetClientByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "client not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load client")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin && client.AdminID != admin.ID {
+		writeError(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	full, err := s.buildFullClientExport(r.Context(), client)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load inbound")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"protocol":        full.Inbound.Protocol,
+		"configs":         full.Items,
+		"remote_bindings": full.Bindings,
+		"primary_uri":     full.PrimaryURI,
+		"qr_payload":      full.QRPayload,
+		"sub_url":         subserver.SubLink(r.Context(), s.store, s.cfg, client.SubToken),
+		"sub_page_url":    subserver.SubLink(r.Context(), s.store, s.cfg, client.SubToken) + "?format=html",
+	})
+}
+
+func detectURIProtocol(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.Index(lower, "://"); idx > 0 {
+		scheme := lower[:idx]
+		if scheme == "ss" {
+			return "shadowsocks"
+		}
+		return scheme
+	}
+	return "proxy"
+}
+
+func (s *Server) checkResellerCanCreateClient(r *http.Request, admin *models.Admin, inb *models.Inbound) error {
+	if err := checkResellerTrafficAndExpiry(admin); err != nil {
+		return err
+	}
+	if admin.MaxClients > 0 {
+		count, err := s.store.CountAdminActiveClients(r.Context(), admin.ID)
+		if err != nil {
+			return errors.New("failed to verify reseller client quota")
+		}
+		if count >= admin.MaxClients {
+			return errors.New("reseller max_clients quota reached")
+		}
+	}
+	if len(admin.Permissions.AllowedNodes) > 0 {
+		found := false
+		for _, id := range admin.Permissions.AllowedNodes {
+			if id == inb.NodeID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("reseller is not permitted on this node")
+		}
+	}
+	if len(admin.Permissions.AllowedInbounds) > 0 {
+		found := false
+		for _, id := range admin.Permissions.AllowedInbounds {
+			if id == inb.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("reseller is not permitted on this inbound")
+		}
+	}
+	return nil
+}
+
+func checkResellerTrafficAndExpiry(admin *models.Admin) error {
+	if admin.ExpiresAt != nil && time.Now().UTC().After(*admin.ExpiresAt) {
+		return errors.New("reseller account has expired")
+	}
+	if admin.TrafficLimitBytes > 0 && admin.TrafficUsedBytes >= admin.TrafficLimitBytes {
+		return errors.New("reseller traffic_limit_bytes quota exhausted")
+	}
+	return nil
+}
+
+func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, existing []models.Client) (string, error) {
+	switch inb.Protocol {
+	case "wireguard", "amneziawg":
+		var settings wg.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		baseCIDR := settings.AddressCIDR
+		if baseCIDR == "" {
+			baseCIDR = "10.66.66.1/24"
+		}
+		usedIPs := collectUsedWGIPs(existing)
+		peers := make([]wg.PeerKeypair, 0, maxDevices)
+		for i := 0; i < maxDevices; i++ {
+			priv, pub, psk, err := generateWireGuardKeypair()
+			if err != nil {
+				return "", err
+			}
+			ip := allocateNextIP(baseCIDR, usedIPs)
+			usedIPs[ip] = true
+			peers = append(peers, wg.PeerKeypair{
+				DeviceName:   fmt.Sprintf("device-%d", i+1),
+				PrivateKey:   priv,
+				PublicKey:    pub,
+				PresharedKey: psk,
+				AssignedIP:   ip,
+			})
+		}
+		cfg := wg.ClientConfig{
+			PublicKey:    peers[0].PublicKey,
+			PrivateKey:   peers[0].PrivateKey,
+			PresharedKey: peers[0].PresharedKey,
+			AssignedIP:   peers[0].AssignedIP,
+			Peers:        peers,
+		}
+		raw, err := json.Marshal(cfg)
+		return string(raw), err
+
+	case "vless", "vmess":
+		var inbSettings xray.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &inbSettings)
+		flow := ""
+		if inb.Protocol == "vless" {
+			flow = xray.EffectiveFlow(inbSettings.Stream.Network, inbSettings.Flow)
+		}
+		cfg := xray.ClientConfig{UUID: uuid.NewString(), Flow: flow}
+		raw, err := json.Marshal(cfg)
+		return string(raw), err
+
+	case "trojan", "hysteria2":
+		pass, err := crypto.RandomPassword(20)
+		if err != nil {
+			return "", err
+		}
+		cfg := xray.ClientConfig{Password: pass}
+		raw, err := json.Marshal(cfg)
+		return string(raw), err
+
+	case "shadowsocks":
+		var inbSettings xray.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &inbSettings)
+		var pass string
+		if strings.HasPrefix(inbSettings.SSMethod, "2022-blake3-") {
+			size := 16
+			if strings.Contains(inbSettings.SSMethod, "256") || strings.Contains(inbSettings.SSMethod, "chacha20") {
+				size = 32
+			}
+			buf := make([]byte, size)
+			_, _ = rand.Read(buf)
+			pass = base64.StdEncoding.EncodeToString(buf)
+		} else {
+			var err error
+			pass, err = crypto.RandomPassword(20)
+			if err != nil {
+				return "", err
+			}
+		}
+		cfg := xray.ClientConfig{Password: pass}
+		raw, err := json.Marshal(cfg)
+		return string(raw), err
+
+	case "socks5", "http", "l2tp_ipsec", "ikev2", "openvpn":
+		pass, err := crypto.RandomPassword(16)
+		if err != nil {
+			return "", err
+		}
+		safeUser := sanitizeFilename(strings.ToLower(name))
+		cfg := classicvpn.ClientConfig{Username: safeUser, Password: pass}
+		raw, err := json.Marshal(cfg)
+		return string(raw), err
+
+	case "mtproto":
+		var settings mtproto.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		cfg := mtproto.ClientConfig{
+			BareSecret: settings.BareSecret,
+			Secret:     settings.Secret,
+			AdTag:      settings.AdTag,
+		}
+		raw, err := json.Marshal(cfg)
+		return string(raw), err
+
+	default:
+		return "{}", nil
+	}
+}
+
+func collectUsedWGIPs(existing []models.Client) map[string]bool {
+	used := make(map[string]bool)
+	for _, cl := range existing {
+		var cc wg.ClientConfig
+		if err := json.Unmarshal([]byte(cl.ConfigJSON), &cc); err != nil {
+			continue
+		}
+		if cc.AssignedIP != "" {
+			used[cc.AssignedIP] = true
+		}
+		for _, p := range cc.Peers {
+			if p.AssignedIP != "" {
+				used[p.AssignedIP] = true
+			}
+		}
+	}
+	return used
+}
+
+func allocateNextIP(baseCIDR string, used map[string]bool) string {
+	ip, ipNet, err := net.ParseCIDR(baseCIDR)
+	if err != nil || ip.To4() == nil {
+		for host := 2; host < 254; host++ {
+			cand := fmt.Sprintf("10.66.66.%d/32", host)
+			if !used[cand] {
+				return cand
+			}
+		}
+		return "10.66.66.2/32"
+	}
+	base4 := ipNet.IP.To4()
+	serverIP := ip.To4().String()
+	for last := 2; last < 254; last++ {
+		candIP := net.IPv4(base4[0], base4[1], base4[2], byte(last)).String()
+		if candIP == serverIP {
+			continue
+		}
+		cand := candIP + "/32"
+		if !used[cand] {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%d.%d.%d.2/32", base4[0], base4[1], base4[2])
+}
+
+func buildClientExports(client *models.Client, inb *models.Inbound, host, globalDNS string) ([]exportedConfigItem, string, string) {
+	return buildClientExportsWithHosts(client, inb, host, globalDNS, nil)
+}
+
+func buildClientExportsWithHosts(client *models.Client, inb *models.Inbound, fallbackHost, globalDNS string, hosts []models.InboundHost) ([]exportedConfigItem, string, string) {
+	if len(hosts) == 0 {
+		return buildClientExportForTarget(client, inb, fallbackHost, inb.ListenPort, client.EmailOrName, globalDNS, nil)
+	}
+
+	allItems := make([]exportedConfigItem, 0, len(hosts))
+	for i := range hosts {
+		h := hosts[i]
+		targetAddr := strings.TrimSpace(h.Address)
+		if targetAddr == "" {
+			targetAddr = fallbackHost
+		}
+		targetPort := h.Port
+		if targetPort <= 0 {
+			targetPort = inb.ListenPort
+		}
+		remark := interpolateHostRemark(h.Remark, client, inb)
+		hostItems, _, _ := buildClientExportForTarget(client, inb, targetAddr, targetPort, remark, globalDNS, &h)
+		for idx := range hostItems {
+			hostItems[idx].HostID = h.ID
+			hostItems[idx].Address = targetAddr
+			hostItems[idx].Port = targetPort
+			if remark != "" && remark != client.EmailOrName {
+				if inb.Protocol == "wireguard" || inb.Protocol == "amneziawg" {
+					hostItems[idx].Label = remark + " (" + hostItems[idx].Label + ")"
+				} else {
+					hostItems[idx].Label = remark
+				}
+			} else if len(hosts) > 1 {
+				hostItems[idx].Label = fmt.Sprintf("%s (%s:%d)", hostItems[idx].Label, targetAddr, targetPort)
+			}
+		}
+		allItems = append(allItems, hostItems...)
+	}
+
+	primary := ""
+	qr := ""
+	if len(allItems) > 0 {
+		if allItems[0].ShareURI != "" {
+			primary = allItems[0].ShareURI
+			qr = allItems[0].ShareURI
+		} else {
+			primary = allItems[0].Content
+			qr = allItems[0].Content
+		}
+	}
+	return allItems, primary, qr
+}
+
+func interpolateHostRemark(template string, client *models.Client, inb *models.Inbound) string {
+	t := strings.TrimSpace(template)
+	if t == "" {
+		return client.EmailOrName
+	}
+	replacer := strings.NewReplacer(
+		"{email}", client.EmailOrName,
+		"{tag}", inb.Tag,
+		"{node}", inb.NodeName,
+	)
+	out := strings.TrimSpace(replacer.Replace(t))
+	if out == "" {
+		return client.EmailOrName
+	}
+	return out
+}
+
+func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host string, port int, remark string, globalDNS string, hostCfg *models.InboundHost) ([]exportedConfigItem, string, string) {
+	items := make([]exportedConfigItem, 0)
+	if remark == "" {
+		remark = client.EmailOrName
+	}
+	if port <= 0 {
+		port = inb.ListenPort
+	}
+
+	switch inb.Protocol {
+	case "wireguard", "amneziawg":
+		var settings wg.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc wg.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+
+		dns := settings.DNS
+		if dns == "" {
+			dns = globalDNS
+		}
+		mtu := settings.MTU
+		if mtu <= 0 {
+			mtu = 1420
+		}
+		peers := cc.Peers
+		if len(peers) == 0 && cc.PrivateKey != "" {
+			peers = []wg.PeerKeypair{{
+				DeviceName:   "device-1",
+				PrivateKey:   cc.PrivateKey,
+				PublicKey:    cc.PublicKey,
+				PresharedKey: cc.PresharedKey,
+				AssignedIP:   cc.AssignedIP,
+			}}
+		}
+		for _, p := range peers {
+			var b strings.Builder
+			b.WriteString("[Interface]\n")
+			b.WriteString("PrivateKey = " + p.PrivateKey + "\n")
+			b.WriteString("Address = " + p.AssignedIP + "\n")
+			b.WriteString("DNS = " + dns + "\n")
+			b.WriteString(fmt.Sprintf("MTU = %d\n", mtu))
+			if settings.Amnezia != nil {
+				am := settings.Amnezia
+				b.WriteString(fmt.Sprintf("Jc = %d\nJmin = %d\nJmax = %d\nS1 = %d\nS2 = %d\nH1 = %d\nH2 = %d\nH3 = %d\nH4 = %d\n",
+					am.Jc, am.Jmin, am.Jmax, am.S1, am.S2, am.H1, am.H2, am.H3, am.H4))
+			}
+			b.WriteString("\n[Peer]\n")
+			b.WriteString("PublicKey = " + settings.PublicKey + "\n")
+			if p.PresharedKey != "" {
+				b.WriteString("PresharedKey = " + p.PresharedKey + "\n")
+			}
+			b.WriteString(fmt.Sprintf("Endpoint = %s:%d\n", host, port))
+			b.WriteString("AllowedIPs = 0.0.0.0/0, ::/0\n")
+			b.WriteString("PersistentKeepalive = 25\n")
+
+			confText := b.String()
+			items = append(items, exportedConfigItem{
+				Label:    p.DeviceName,
+				Address:  host,
+				Port:     port,
+				Filename: fmt.Sprintf("%s-%s.conf", sanitizeFilename(remark), p.DeviceName),
+				Content:  confText,
+			})
+		}
+		primary := ""
+		if len(items) > 0 {
+			primary = items[0].Content
+		}
+		return items, primary, primary
+
+	case "vless":
+		var settings xray.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc xray.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+
+		q := url.Values{}
+		enc := settings.Decryption
+		if enc == "" {
+			enc = "none"
+		}
+		q.Set("encryption", enc)
+		applyXrayStreamQuery(q, settings.Stream)
+		applyHostOverridesToXrayQuery(q, settings.Stream, hostCfg)
+		flow := xray.EffectiveFlow(settings.Stream.Network, firstNonEmpty(cc.Flow, settings.Flow))
+		if flow != "" {
+			q.Set("flow", flow)
+		}
+		uri := fmt.Sprintf("vless://%s@%s:%d?%s#%s", cc.UUID, formatHostForURI(host), port, q.Encode(), url.PathEscape(remark))
+		items = append(items, exportedConfigItem{Label: "VLESS", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
+		return items, uri, uri
+
+	case "vmess":
+		var settings xray.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc xray.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+
+		netType := settings.Stream.Network
+		if netType == "" || netType == "raw" {
+			netType = "tcp"
+		}
+		path, hostHdr := extractTransportPathHost(settings.Stream)
+		sni := settings.Stream.TLS.ServerName
+		if settings.Stream.Security == "reality" && len(settings.Stream.Reality.ServerNames) > 0 {
+			sni = settings.Stream.Reality.ServerNames[0]
+		}
+		tlsMode := settings.Stream.Security
+		fp := settings.Stream.TLS.Fingerprint
+		if tlsMode == "reality" {
+			fp = firstNonEmpty(settings.Stream.Reality.Fingerprint, "chrome")
+		}
+		alpn := strings.Join(settings.Stream.TLS.ALPN, ",")
+		if hostCfg != nil {
+			if hostCfg.Path != "" {
+				path = hostCfg.Path
+			}
+			if hostCfg.HTTPHost != "" {
+				hostHdr = hostCfg.HTTPHost
+			}
+			switch hostCfg.Security {
+			case "tls":
+				tlsMode = "tls"
+			case "none":
+				tlsMode = ""
+			}
+			if hostCfg.SNI != "" {
+				sni = hostCfg.SNI
+			}
+			if hostCfg.Fingerprint != "" {
+				fp = hostCfg.Fingerprint
+			}
+			if len(hostCfg.ALPN) > 0 {
+				alpn = strings.Join(hostCfg.ALPN, ",")
+			}
+		}
+		vmObj := map[string]any{
+			"v":    "2",
+			"ps":   remark,
+			"add":  host,
+			"port": strconv.Itoa(port),
+			"id":   cc.UUID,
+			"aid":  "0",
+			"net":  netType,
+			"type": "none",
+			"host": hostHdr,
+			"path": path,
+			"tls":  tlsMode,
+			"sni":  sni,
+		}
+		if fp != "" {
+			vmObj["fp"] = fp
+		}
+		if alpn != "" {
+			vmObj["alpn"] = alpn
+		}
+		raw, _ := json.Marshal(vmObj)
+		uri := "vmess://" + base64.StdEncoding.EncodeToString(raw)
+		items = append(items, exportedConfigItem{Label: "VMess", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
+		return items, uri, uri
+
+	case "trojan":
+		var settings xray.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc xray.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+
+		q := url.Values{}
+		applyXrayStreamQuery(q, settings.Stream)
+		applyHostOverridesToXrayQuery(q, settings.Stream, hostCfg)
+		uri := fmt.Sprintf("trojan://%s@%s:%d?%s#%s", url.QueryEscape(cc.Password), formatHostForURI(host), port, q.Encode(), url.PathEscape(remark))
+		items = append(items, exportedConfigItem{Label: "Trojan", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
+		return items, uri, uri
+
+	case "shadowsocks":
+		var settings xray.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc xray.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+		method := firstNonEmpty(settings.SSMethod, "2022-blake3-aes-128-gcm")
+		secretPart := cc.Password
+		if strings.HasPrefix(method, "2022-blake3-") && settings.SSPassword != "" {
+			secretPart = settings.SSPassword + ":" + cc.Password
+		}
+		userInfo := base64.RawURLEncoding.EncodeToString([]byte(method + ":" + secretPart))
+		uri := fmt.Sprintf("ss://%s@%s:%d#%s", userInfo, formatHostForURI(host), port, url.PathEscape(remark))
+		items = append(items, exportedConfigItem{Label: "Shadowsocks", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
+		return items, uri, uri
+
+	case "hysteria2":
+		var settings xray.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc xray.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+
+		q := url.Values{}
+		sni := settings.Stream.TLS.ServerName
+		allowInsecure := settings.Stream.TLS.AllowInsecure
+		if hostCfg != nil {
+			if hostCfg.SNI != "" {
+				sni = hostCfg.SNI
+			}
+			if hostCfg.AllowInsecure {
+				allowInsecure = true
+			}
+			if hostCfg.PinnedCertSHA256 != "" {
+				q.Set("pinSHA256", hostCfg.PinnedCertSHA256)
+			}
+		}
+		if sni != "" {
+			q.Set("sni", sni)
+		}
+		if allowInsecure {
+			q.Set("insecure", "1")
+		}
+		if settings.HysteriaObfs == "salamander" && settings.HysteriaObfsPassword != "" {
+			q.Set("obfs", "salamander")
+			q.Set("obfs-password", settings.HysteriaObfsPassword)
+		}
+		if settings.HysteriaPortHopping != "" {
+			q.Set("mport", settings.HysteriaPortHopping)
+		}
+		uri := fmt.Sprintf("hysteria2://%s@%s:%d?%s#%s", url.QueryEscape(cc.Password), formatHostForURI(host), port, q.Encode(), url.PathEscape(remark))
+		items = append(items, exportedConfigItem{Label: "Hysteria2", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
+		return items, uri, uri
+
+	case "socks5":
+		var cc classicvpn.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+		authB64 := base64.StdEncoding.EncodeToString([]byte(cc.Username + ":" + cc.Password))
+		uri := fmt.Sprintf("socks://%s@%s:%d#%s", authB64, formatHostForURI(host), port, url.PathEscape(remark))
+		items = append(items, exportedConfigItem{Label: "SOCKS5", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
+		return items, uri, uri
+
+	case "http":
+		var cc classicvpn.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+		uri := fmt.Sprintf("http://%s:%s@%s:%d#%s", url.QueryEscape(cc.Username), url.QueryEscape(cc.Password), formatHostForURI(host), port, url.PathEscape(remark))
+		items = append(items, exportedConfigItem{Label: "HTTP", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
+		return items, uri, uri
+
+	case "dokodemo":
+		endpoint := fmt.Sprintf("%s:%d", host, port)
+		items = append(items, exportedConfigItem{Label: "Tunnel", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: endpoint})
+		return items, endpoint, endpoint
+
+	case "mtproto":
+		var settings mtproto.InboundSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc mtproto.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+		secret := firstNonEmpty(cc.Secret, settings.Secret)
+		serverHost := host
+		if hostCfg == nil {
+			serverHost = firstNonEmpty(settings.PublicIPv4, host)
+		}
+		uri := fmt.Sprintf("tg://proxy?server=%s&port=%d&secret=%s", url.QueryEscape(serverHost), port, url.QueryEscape(secret))
+		items = append(items, exportedConfigItem{Label: "MTProto", Address: serverHost, Port: port, Filename: sanitizeFilename(remark) + ".txt", Content: uri, ShareURI: uri})
+		return items, uri, uri
+
+	case "openvpn":
+		var settings classicvpn.OpenVPNSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc classicvpn.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+		ovpn := classicvpn.BuildOpenVPNClientProfile(host, port, settings, cc)
+		items = append(items, exportedConfigItem{Label: "OpenVPN (.ovpn)", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".ovpn", Content: ovpn})
+		return items, ovpn, ovpn
+
+	case "ikev2":
+		var settings classicvpn.IKEv2Settings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc classicvpn.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+		summary := fmt.Sprintf("Protocol: IKEv2 (EAP-MSCHAPv2)\nServer: %s\nRemote ID: %s\nUsername: %s\nPassword: %s\n",
+			host, firstNonEmpty(settings.ServerID, host), cc.Username, cc.Password)
+		mobileCfg := classicvpn.BuildIKEv2MobileConfig(host, settings, cc)
+		items = append(items,
+			exportedConfigItem{Label: "Credentials", Address: host, Port: port, Filename: sanitizeFilename(remark) + "-ikev2.txt", Content: summary},
+			exportedConfigItem{Label: "Apple .mobileconfig", Address: host, Port: port, Filename: sanitizeFilename(remark) + ".mobileconfig", Content: mobileCfg},
+		)
+		return items, summary, summary
+
+	case "l2tp_ipsec":
+		var settings classicvpn.L2TPSettings
+		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		var cc classicvpn.ClientConfig
+		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
+		summary := fmt.Sprintf("Protocol: L2TP/IPsec\nServer: %s\nIPsec PSK: %s\nUsername: %s\nPassword: %s\n",
+			host, settings.PSK, cc.Username, cc.Password)
+		items = append(items, exportedConfigItem{Label: "L2TP/IPsec", Address: host, Port: port, Filename: sanitizeFilename(remark) + "-l2tp.txt", Content: summary})
+		return items, summary, summary
+	}
+
+	return items, "", ""
+}
+
+func applyHostOverridesToXrayQuery(q url.Values, s xray.StreamSettings, h *models.InboundHost) {
+	if h == nil {
+		return
+	}
+	netType := strings.ToLower(strings.TrimSpace(s.Network))
+	if h.Path != "" {
+		if netType == "grpc" {
+			q.Set("serviceName", h.Path)
+		} else {
+			q.Set("path", h.Path)
+		}
+	}
+	if h.HTTPHost != "" {
+		if netType == "grpc" {
+			q.Set("authority", h.HTTPHost)
+		} else {
+			q.Set("host", h.HTTPHost)
+		}
+	}
+	if h.XHTTPExtraJSON != "" && netType == "xhttp" {
+		q.Set("extra", h.XHTTPExtraJSON)
+	}
+
+	switch h.Security {
+	case "none":
+		q.Set("security", "none")
+		q.Del("sni")
+		q.Del("alpn")
+		q.Del("fp")
+		q.Del("pbk")
+		q.Del("sid")
+		q.Del("spx")
+		q.Del("allowInsecure")
+		q.Del("pcs")
+		q.Del("ech")
+		return
+	case "tls":
+		q.Set("security", "tls")
+		q.Del("pbk")
+		q.Del("sid")
+		q.Del("spx")
+	}
+
+	if h.SNI != "" {
+		q.Set("sni", h.SNI)
+	}
+	if h.Fingerprint != "" {
+		q.Set("fp", h.Fingerprint)
+	}
+	if len(h.ALPN) > 0 {
+		q.Set("alpn", strings.Join(h.ALPN, ","))
+	}
+	if h.AllowInsecure {
+		q.Set("allowInsecure", "1")
+	}
+	if h.PinnedCertSHA256 != "" {
+		q.Set("pcs", h.PinnedCertSHA256)
+	}
+	if h.ECHConfigList != "" {
+		q.Set("ech", h.ECHConfigList)
+	}
+}
+
+func formatHostForURI(host string) string {
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
+func applyXrayStreamQuery(q url.Values, s xray.StreamSettings) {
+	netType := strings.ToLower(strings.TrimSpace(s.Network))
+	if netType == "" || netType == "raw" {
+		q.Set("type", "tcp")
+	} else {
+		q.Set("type", netType)
+	}
+
+	sec := strings.ToLower(strings.TrimSpace(s.Security))
+	if sec == "" {
+		sec = "none"
+	}
+	q.Set("security", sec)
+
+	switch netType {
+	case "", "raw", "tcp":
+		if s.Raw.HeaderType == "http" {
+			q.Set("headerType", "http")
+			if s.Raw.HTTPPath != "" {
+				q.Set("path", s.Raw.HTTPPath)
+			}
+			if s.Raw.HTTPHost != "" {
+				q.Set("host", s.Raw.HTTPHost)
+			}
+		}
+	case "xhttp":
+		if s.XHTTP.Path != "" {
+			q.Set("path", s.XHTTP.Path)
+		}
+		if s.XHTTP.Host != "" {
+			q.Set("host", s.XHTTP.Host)
+		}
+		if s.XHTTP.Mode != "" {
+			q.Set("mode", s.XHTTP.Mode)
+		}
+	case "ws":
+		if s.WS.Path != "" {
+			q.Set("path", s.WS.Path)
+		}
+		if s.WS.Host != "" {
+			q.Set("host", s.WS.Host)
+		}
+	case "grpc":
+		if s.GRPC.ServiceName != "" {
+			q.Set("serviceName", s.GRPC.ServiceName)
+		}
+		if s.GRPC.Authority != "" {
+			q.Set("authority", s.GRPC.Authority)
+		}
+		if s.GRPC.MultiMode {
+			q.Set("mode", "multi")
+		}
+	case "httpupgrade":
+		if s.HTTPUpgrade.Path != "" {
+			q.Set("path", s.HTTPUpgrade.Path)
+		}
+		if s.HTTPUpgrade.Host != "" {
+			q.Set("host", s.HTTPUpgrade.Host)
+		}
+	case "kcp":
+		if s.KCP.HeaderType != "" {
+			q.Set("headerType", s.KCP.HeaderType)
+		}
+		if s.KCP.Seed != "" {
+			q.Set("seed", s.KCP.Seed)
+		}
+	}
+
+	switch sec {
+	case "tls":
+		if s.TLS.ServerName != "" {
+			q.Set("sni", s.TLS.ServerName)
+		}
+		if len(s.TLS.ALPN) > 0 {
+			q.Set("alpn", strings.Join(s.TLS.ALPN, ","))
+		}
+		if s.TLS.Fingerprint != "" {
+			q.Set("fp", s.TLS.Fingerprint)
+		}
+		if s.TLS.AllowInsecure {
+			q.Set("allowInsecure", "1")
+		}
+	case "reality":
+		if len(s.Reality.ServerNames) > 0 {
+			q.Set("sni", s.Reality.ServerNames[0])
+		}
+		if s.Reality.PublicKey != "" {
+			q.Set("pbk", s.Reality.PublicKey)
+		}
+		if len(s.Reality.ShortIds) > 0 && s.Reality.ShortIds[0] != "" {
+			q.Set("sid", s.Reality.ShortIds[0])
+		}
+		if s.Reality.SpiderX != "" {
+			q.Set("spx", s.Reality.SpiderX)
+		}
+		q.Set("fp", firstNonEmpty(s.Reality.Fingerprint, "chrome"))
+	}
+}
+
+func extractTransportPathHost(s xray.StreamSettings) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(s.Network)) {
+	case "ws":
+		return s.WS.Path, s.WS.Host
+	case "xhttp":
+		return s.XHTTP.Path, s.XHTTP.Host
+	case "httpupgrade":
+		return s.HTTPUpgrade.Path, s.HTTPUpgrade.Host
+	case "grpc":
+		return s.GRPC.ServiceName, s.GRPC.Authority
+	default:
+		return s.Raw.HTTPPath, s.Raw.HTTPHost
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func sanitizeFilename(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	res := b.String()
+	if res == "" {
+		return "client"
+	}
+	return res
+}

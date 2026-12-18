@@ -1,0 +1,188 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mixgate/internal/api"
+	"mixgate/internal/auth"
+	"mixgate/internal/config"
+	"mixgate/internal/crypto"
+	"mixgate/internal/database"
+	"mixgate/internal/models"
+	"mixgate/internal/pki"
+	"mixgate/internal/version"
+)
+
+func testCLIConfig(t *testing.T) *config.Config {
+	t.Helper()
+	dir := t.TempDir()
+	return &config.Config{
+		DataDir:       dir,
+		DBPath:        filepath.Join(dir, "cli.db"),
+		MasterKeyPath: filepath.Join(dir, "master.key"),
+		PanelHost:     "127.0.0.1",
+		PanelPort:     2053,
+		SubHost:       "127.0.0.1",
+		SubPort:       2096,
+		ControlHost:   "127.0.0.1",
+		ControlPort:   2083,
+		PublicIP:      "198.51.100.5",
+	}
+}
+
+func TestMasterCLISubcommandsAndDBSync(t *testing.T) {
+	cfg := testCLIConfig(t)
+
+	var out bytes.Buffer
+	if err := runCLI(cfg, []string{"version"}, &out); err != nil {
+		t.Fatalf("version failed: %v", err)
+	}
+	if !strings.Contains(out.String(), version.Version) {
+		t.Fatalf("expected version %q in output %q", version.Version, out.String())
+	}
+
+	out.Reset()
+	if err := runCLI(cfg, []string{"init-config", "--panel-port", "0", "--sub-port", "0"}, &out); err != nil {
+		t.Fatalf("init-config random failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "PANEL_PORT=") || !strings.Contains(out.String(), "SUB_PORT=") {
+		t.Fatalf("unexpected init-config output: %s", out.String())
+	}
+	if cfg.PanelPort < 10000 || cfg.PanelPort > 60000 || cfg.SubPort < 10000 || cfg.SubPort > 60000 {
+		t.Fatalf("expected random ports in 10000-60000, got panel=%d sub=%d", cfg.PanelPort, cfg.SubPort)
+	}
+	if cfg.PanelPort == cfg.SubPort {
+		t.Fatalf("panel_port and sub_port must not collide: %d", cfg.PanelPort)
+	}
+
+	if err := runCLI(cfg, []string{"init-config", "--panel-port", "24000", "--sub-port", "24000"}, &out); err == nil {
+		t.Fatalf("expected error when panel_port == sub_port")
+	}
+
+	out.Reset()
+	if err := runCLI(cfg, []string{"set-panel-port", "25001"}, &out); err != nil {
+		t.Fatalf("set-panel-port failed: %v", err)
+	}
+	if err := runCLI(cfg, []string{"set-sub-port", "25002"}, &out); err != nil {
+		t.Fatalf("set-sub-port failed: %v", err)
+	}
+	if err := runCLI(cfg, []string{"set-panel-domain", "panel.mixgate.test"}, &out); err != nil {
+		t.Fatalf("set-panel-domain failed: %v", err)
+	}
+	if err := runCLI(cfg, []string{"set-sub-domain", "sub.mixgate.test"}, &out); err != nil {
+		t.Fatalf("set-sub-domain failed: %v", err)
+	}
+
+	store, err := openStoreForCLI(cfg)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	ctx := context.Background()
+	loaded := &config.Config{PanelPort: 2053, SubPort: 2096}
+	applyDBSettingsToConfig(ctx, store, loaded)
+	if loaded.PanelPort != 25001 || loaded.SubPort != 25002 {
+		t.Fatalf("DB sync mismatch: panel=%d sub=%d", loaded.PanelPort, loaded.SubPort)
+	}
+	if loaded.PanelDomain != "panel.mixgate.test" || loaded.SubDomain != "sub.mixgate.test" {
+		t.Fatalf("domain DB sync mismatch: panel=%q sub=%q", loaded.PanelDomain, loaded.SubDomain)
+	}
+	_ = store.Close()
+
+	out.Reset()
+	if err := runCLI(cfg, []string{"set-sub-domain", ""}, &out); err != nil {
+		t.Fatalf("clear sub-domain failed: %v", err)
+	}
+	store, _ = openStoreForCLI(cfg)
+	if got := store.GetSettingOrDefault(ctx, "sub_domain", "fallback"); got != "" {
+		t.Fatalf("expected empty sub_domain after clear, got %q", got)
+	}
+	_ = store.Close()
+
+	out.Reset()
+	if err := runCLI(cfg, []string{"debug-check"}, &out); err != nil {
+		t.Fatalf("debug-check failed: %v", err)
+	}
+	diag := out.String()
+	for _, want := range []string{"sqlite_integrity", "panel_port", "sub_port", "nodes", "tunnels"} {
+		if !strings.Contains(diag, want) {
+			t.Fatalf("debug-check output missing %q:\n%s", want, diag)
+		}
+	}
+}
+
+func TestBootstrapScriptEndpoints(t *testing.T) {
+	cfg := testCLIConfig(t)
+	key, err := crypto.LoadOrCreateMasterKey("", cfg.MasterKeyPath)
+	if err != nil {
+		t.Fatalf("master key: %v", err)
+	}
+	enc, err := crypto.NewEncryptor(key)
+	if err != nil {
+		t.Fatalf("encryptor: %v", err)
+	}
+	store, err := database.Open(cfg.DBPath, enc)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	authMgr, _ := auth.NewManager("0123456789abcdef0123456789abcdef", time.Hour, false)
+	limiter := auth.NewRateLimiter(5, 15*time.Minute, 15*time.Minute)
+	srv := api.NewServer(cfg, store, authMgr, limiter, nil)
+	handler := srv.Handler()
+
+	ctx := context.Background()
+	nodeToken := "tok-node-bootstrap-123"
+	mixelToken := "tok-mixel-bootstrap-456"
+	exp := time.Now().UTC().Add(10 * time.Minute)
+	_, err = store.CreateEnrollmentToken(ctx, pki.HashToken(nodeToken), models.NodeRoleMix, "de-node-1", exp)
+	if err != nil {
+		t.Fatalf("create node token: %v", err)
+	}
+	_, err = store.CreateEnrollmentToken(ctx, pki.HashToken(mixelToken), models.NodeRoleMixel, "ir-relay-1", exp)
+	if err != nil {
+		t.Fatalf("create mixel token: %v", err)
+	}
+
+	reqNode := httptest.NewRequest(http.MethodGet, "/api/bootstrap/node/"+nodeToken, nil)
+	recNode := httptest.NewRecorder()
+	handler.ServeHTTP(recNode, reqNode)
+	if recNode.Code != http.StatusOK {
+		t.Fatalf("bootstrap node expected 200, got %d (%s)", recNode.Code, recNode.Body.String())
+	}
+	bodyNode := recNode.Body.String()
+	if !strings.HasPrefix(bodyNode, "#!/usr/bin/env bash") || !strings.Contains(bodyNode, nodeToken) || !strings.Contains(bodyNode, "sha256sum -c -") {
+		t.Fatalf("unexpected node bootstrap script content")
+	}
+
+	reqMixel := httptest.NewRequest(http.MethodGet, "/api/bootstrap/mixel/"+mixelToken, nil)
+	recMixel := httptest.NewRecorder()
+	handler.ServeHTTP(recMixel, reqMixel)
+	if recMixel.Code != http.StatusOK {
+		t.Fatalf("bootstrap mixel expected 200, got %d (%s)", recMixel.Code, recMixel.Body.String())
+	}
+	if !strings.Contains(recMixel.Body.String(), "mixel") || !strings.Contains(recMixel.Body.String(), mixelToken) {
+		t.Fatalf("unexpected mixel bootstrap script content")
+	}
+
+	reqMismatch := httptest.NewRequest(http.MethodGet, "/api/bootstrap/mixel/"+nodeToken, nil)
+	recMismatch := httptest.NewRecorder()
+	handler.ServeHTTP(recMismatch, reqMismatch)
+	if recMismatch.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on role mismatch, got %d", recMismatch.Code)
+	}
+
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/bootstrap/node/invalid-token", nil)
+	recBad := httptest.NewRecorder()
+	handler.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on invalid token, got %d", recBad.Code)
+	}
+}

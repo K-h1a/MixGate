@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in MixGate
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clearly describe what happened and what you expected.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Master Panel (mixgate-master)
+        - Node Agent (node_mix)
+        - Iran Tunnel Agent (mixel)
+        - Subscription Server
+        - Web UI
+        - CLI Scripts (mix / install.sh)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MixGate Version
+      placeholder: "e.g. v1.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostics & Logs
+      description: Output from `mix` Option 9 (Debugger), `node_mix doctor`, or `mixel doctor` (redact any secrets).
+      render: shell

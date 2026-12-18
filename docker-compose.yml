@@ -1,0 +1,26 @@
+services:
+  mixgate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/mrzinex/mixgate:latest
+    container_name: mixgate-master
+    restart: unless-stopped
+    ports:
+      - "${MIXGATE_PANEL_PORT:-2053}:2053"
+      - "${MIXGATE_SUB_PORT:-2096}:2096"
+      - "${MIXGATE_CONTROL_PORT:-2083}:2083"
+    environment:
+      MIXGATE_DATA_DIR: /data
+      MIXGATE_PANEL_PORT: "2053"
+      MIXGATE_SUB_PORT: "2096"
+      MIXGATE_CONTROL_PORT: "2083"
+      MIXGATE_PANEL_DOMAIN: "${MIXGATE_PANEL_DOMAIN:-}"
+      MIXGATE_SUB_DOMAIN: "${MIXGATE_SUB_DOMAIN:-}"
+      MIXGATE_PUBLIC_IP: "${MIXGATE_PUBLIC_IP:-}"
+      MIXGATE_SECURE_COOKIES: "${MIXGATE_SECURE_COOKIES:-false}"
+    volumes:
+      - mixgate_data:/data
+
+volumes:
+  mixgate_data:

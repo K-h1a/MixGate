@@ -1,0 +1,24 @@
+ALTER TABLE nodes ADD COLUMN node_uuid TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN active_clients INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN error_log_json TEXT NOT NULL DEFAULT '[]';
+
+ALTER TABLE clients ADD COLUMN online INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clients ADD COLUMN last_handshake DATETIME NULL;
+ALTER TABLE clients ADD COLUMN last_rx_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clients ADD COLUMN last_tx_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clients ADD COLUMN flapping_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clients ADD COLUMN throttled INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS traffic_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL,
+    rx_bytes INTEGER NOT NULL DEFAULT 0,
+    tx_bytes INTEGER NOT NULL DEFAULT 0,
+    online_clients INTEGER NOT NULL DEFAULT 0,
+    recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_traffic_history_recorded_at ON traffic_history(recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_nodes_node_uuid ON nodes(node_uuid);
+CREATE INDEX IF NOT EXISTS idx_inbounds_node_port ON inbounds(node_id, listen_port);

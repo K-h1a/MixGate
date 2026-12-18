@@ -1,0 +1,144 @@
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+
+	"mixgate/internal/models"
+	"mixgate/internal/pki"
+	"mixgate/internal/version"
+)
+
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version": version.Version,
+	})
+}
+
+func (s *Server) handleBootstrapNode(w http.ResponseWriter, r *http.Request) {
+	s.serveBootstrapScript(w, r, models.NodeRoleMix)
+}
+
+func (s *Server) handleBootstrapMixel(w http.ResponseWriter, r *http.Request) {
+	s.serveBootstrapScript(w, r, models.NodeRoleMixel)
+}
+
+func (s *Server) serveBootstrapScript(w http.ResponseWriter, r *http.Request, expectedRole string) {
+	rawToken := strings.TrimSpace(r.PathValue("token"))
+	if rawToken == "" || len(rawToken) > 128 {
+		writeError(w, http.StatusNotFound, "invalid enrollment token")
+		return
+	}
+
+	tok, err := s.store.GetValidEnrollmentToken(r.Context(), pki.HashToken(rawToken))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "enrollment token invalid or expired")
+		return
+	}
+	if tok.TargetType != expectedRole {
+		writeError(w, http.StatusNotFound, "enrollment token role mismatch")
+		return
+	}
+
+	masterURL := s.resolveMasterEnrollURL(r)
+	script := renderAgentBootstrapScript(expectedRole, masterURL, rawToken, version.Version)
+
+	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(script))
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func renderAgentBootstrapScript(role, masterURL, token, ver string) string {
+	binName := "node_mix"
+	serviceName := "node_mix"
+	dataDir := "/var/lib/mixgate/node_mix"
+	menuScript := "node_mix_menu.sh"
+	if role == models.NodeRoleMixel {
+		binName = "mixel"
+		serviceName = "mixel"
+		dataDir = "/var/lib/mixgate/mixel"
+		menuScript = "mixel_menu.sh"
+	}
+
+	var b strings.Builder
+	b.WriteString("#!/usr/bin/env bash\n")
+	b.WriteString("set -euo pipefail\n\n")
+	b.WriteString("MASTER_URL=" + shellSingleQuote(masterURL) + "\n")
+	b.WriteString("ENROLL_TOKEN=" + shellSingleQuote(token) + "\n")
+	b.WriteString("TARGET_VERSION=" + shellSingleQuote(ver) + "\n")
+	b.WriteString("REPO_SLUG=\"${REPO_SLUG:-Mrzinex/MixGate}\"\n")
+	b.WriteString("BIN_NAME=" + shellSingleQuote(binName) + "\n")
+	b.WriteString("SERVICE_NAME=" + shellSingleQuote(serviceName) + "\n")
+	b.WriteString("DATA_DIR=" + shellSingleQuote(dataDir) + "\n")
+	b.WriteString("MENU_SCRIPT=" + shellSingleQuote(menuScript) + "\n")
+	b.WriteString("INSTALL_DIR=\"/usr/local/bin\"\n\n")
+	b.WriteString("if [[ \"$(id -u)\" -ne 0 ]]; then\n")
+	b.WriteString("  echo \"Error: this installer must be run as root.\" >&2\n")
+	b.WriteString("  exit 1\n")
+	b.WriteString("fi\n\n")
+	b.WriteString("detect_arch() {\n")
+	b.WriteString("  local m\n")
+	b.WriteString("  m=\"$(uname -m)\"\n")
+	b.WriteString("  case \"${m}\" in\n")
+	b.WriteString("    x86_64|amd64) echo \"amd64\" ;;\n")
+	b.WriteString("    aarch64|arm64) echo \"arm64\" ;;\n")
+	b.WriteString("    armv7l|armv7) echo \"armv7\" ;;\n")
+	b.WriteString("    *) echo \"Unsupported architecture: ${m}\" >&2; exit 1 ;;\n")
+	b.WriteString("  esac\n")
+	b.WriteString("}\n\n")
+	b.WriteString("ARCH=\"$(detect_arch)\"\n")
+	b.WriteString("TMP_DIR=\"$(mktemp -d)\"\n")
+	b.WriteString("trap 'rm -rf \"${TMP_DIR}\"' EXIT\n\n")
+	b.WriteString("if [[ \"${TARGET_VERSION}\" == *\"-dev\"* || -z \"${TARGET_VERSION}\" ]]; then\n")
+	b.WriteString("  RELEASE_BASE=\"https://github.com/${REPO_SLUG}/releases/latest/download\"\n")
+	b.WriteString("else\n")
+	b.WriteString("  RELEASE_BASE=\"https://github.com/${REPO_SLUG}/releases/download/${TARGET_VERSION}\"\n")
+	b.WriteString("fi\n\n")
+	b.WriteString("ASSET_NAME=\"${BIN_NAME}-linux-${ARCH}\"\n")
+	b.WriteString("echo \"Downloading ${ASSET_NAME} from ${RELEASE_BASE}...\"\n")
+	b.WriteString("curl -fsSL \"${RELEASE_BASE}/${ASSET_NAME}\" -o \"${TMP_DIR}/${ASSET_NAME}\"\n")
+	b.WriteString("curl -fsSL \"${RELEASE_BASE}/checksums.txt\" -o \"${TMP_DIR}/checksums.txt\"\n\n")
+	b.WriteString("(cd \"${TMP_DIR}\" && grep \" ${ASSET_NAME}$\" checksums.txt | sha256sum -c -)\n")
+	b.WriteString("install -m 0755 \"${TMP_DIR}/${ASSET_NAME}\" \"${INSTALL_DIR}/${BIN_NAME}-bin\"\n")
+	b.WriteString("if curl -fsSL \"${RELEASE_BASE}/${MENU_SCRIPT}\" -o \"${TMP_DIR}/${MENU_SCRIPT}\"; then\n")
+	b.WriteString("  install -m 0755 \"${TMP_DIR}/${MENU_SCRIPT}\" \"${INSTALL_DIR}/${BIN_NAME}\"\n")
+	b.WriteString("else\n")
+	b.WriteString("  ln -sf \"${INSTALL_DIR}/${BIN_NAME}-bin\" \"${INSTALL_DIR}/${BIN_NAME}\"\n")
+	b.WriteString("fi\n\n")
+	b.WriteString("mkdir -p \"${DATA_DIR}\"\n")
+	b.WriteString("chmod 0700 \"${DATA_DIR}\"\n")
+	b.WriteString("printf '%s\\n' \"${MASTER_URL}\" > \"${DATA_DIR}/master_url\"\n")
+	b.WriteString("printf '%s\\n' \"${TARGET_VERSION}\" > \"${DATA_DIR}/master_version\"\n\n")
+	b.WriteString("PUBLIC_HOST=\"$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')\"\n")
+	b.WriteString("INSECURE_FLAG=\"\"\n")
+	b.WriteString("if [[ \"${MASTER_URL}\" == https://* ]]; then\n")
+	b.WriteString("  if ! curl -fsSL --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null 2>&1; then\n")
+	b.WriteString("    INSECURE_FLAG=\"--insecure\"\n")
+	b.WriteString("  fi\n")
+	b.WriteString("fi\n\n")
+	b.WriteString("\"${INSTALL_DIR}/${BIN_NAME}-bin\" enroll --master \"${MASTER_URL}\" --token \"${ENROLL_TOKEN}\" --data-dir \"${DATA_DIR}\" --host \"${PUBLIC_HOST}\" ${INSECURE_FLAG}\n\n")
+	b.WriteString("cat > \"/etc/systemd/system/${SERVICE_NAME}.service\" <<EOF\n")
+	b.WriteString("[Unit]\n")
+	b.WriteString(fmt.Sprintf("Description=MixGate %s Agent\n", serviceName))
+	b.WriteString("After=network-online.target\n")
+	b.WriteString("Wants=network-online.target\n\n")
+	b.WriteString("[Service]\n")
+	b.WriteString("Type=simple\n")
+	b.WriteString("ExecStart=${INSTALL_DIR}/${BIN_NAME}-bin run --data-dir ${DATA_DIR}\n")
+	b.WriteString("Restart=always\n")
+	b.WriteString("RestartSec=3\n")
+	b.WriteString("LimitNOFILE=1048576\n\n")
+	b.WriteString("[Install]\n")
+	b.WriteString("WantedBy=multi-user.target\n")
+	b.WriteString("EOF\n\n")
+	b.WriteString("systemctl daemon-reload\n")
+	b.WriteString("systemctl enable --now \"${SERVICE_NAME}.service\"\n")
+	b.WriteString("echo \"${BIN_NAME} enrolled and started successfully. Run '${BIN_NAME}' for the management menu.\"\n")
+	return b.String()
+}
