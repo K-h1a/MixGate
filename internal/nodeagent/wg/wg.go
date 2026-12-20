@@ -262,31 +262,26 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			if err := json.Unmarshal(cl.Config, &cc); err != nil {
 				continue
 			}
-			if len(cc.Peers) > 0 {
-				for _, pk := range cc.Peers {
-					if pk.PublicKey == "" || pk.AssignedIP == "" {
-						continue
-					}
-					ps := PeerSpec{
-						ClientID:     cl.ClientID,
-						InboundID:    inb.InboundID,
-						PublicKey:    pk.PublicKey,
-						PresharedKey: pk.PresharedKey,
-						AllowedIPs:   []string{ensureHostCIDR(pk.AssignedIP)},
-					}
-					peers = append(peers, ps)
-					newLookup[pk.PublicKey] = ps
-				}
-			} else if cc.PublicKey != "" && cc.AssignedIP != "" {
+			var pubKey, psk, assignedIP string
+			if cc.PublicKey != "" && cc.AssignedIP != "" {
+				pubKey = cc.PublicKey
+				psk = cc.PresharedKey
+				assignedIP = cc.AssignedIP
+			} else if len(cc.Peers) > 0 && cc.Peers[0].PublicKey != "" && cc.Peers[0].AssignedIP != "" {
+				pubKey = cc.Peers[0].PublicKey
+				psk = cc.Peers[0].PresharedKey
+				assignedIP = cc.Peers[0].AssignedIP
+			}
+			if pubKey != "" && assignedIP != "" {
 				ps := PeerSpec{
 					ClientID:     cl.ClientID,
 					InboundID:    inb.InboundID,
-					PublicKey:    cc.PublicKey,
-					PresharedKey: cc.PresharedKey,
-					AllowedIPs:   []string{ensureHostCIDR(cc.AssignedIP)},
+					PublicKey:    pubKey,
+					PresharedKey: psk,
+					AllowedIPs:   []string{ensureHostCIDR(assignedIP)},
 				}
 				peers = append(peers, ps)
-				newLookup[cc.PublicKey] = ps
+				newLookup[pubKey] = ps
 			}
 		}
 

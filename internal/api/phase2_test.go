@@ -273,8 +273,8 @@ func TestPhase2EnrollmentInboundsClientsAndRBAC(t *testing.T) {
 		Configs []exportedConfigItem `json:"configs"`
 	}
 	_ = json.Unmarshal(expClientRec.Body.Bytes(), &expClientResp)
-	if len(expClientResp.Configs) != 2 || !strings.Contains(expClientResp.Configs[0].Content, "[Interface]") {
-		t.Fatalf("expected 2 wireguard .conf device configs, got %d", len(expClientResp.Configs))
+	if len(expClientResp.Configs) != 1 || !strings.Contains(expClientResp.Configs[0].Content, "[Interface]") {
+		t.Fatalf("expected 1 wireguard .conf device config (device_limit must not duplicate configs), got %d", len(expClientResp.Configs))
 	}
 
 	if delRec := doAuthedJSON(handler, http.MethodDelete, fmt.Sprintf("%s/api/clients/%d", resPath, cl1Resp.Client.ID), resCookies, resCSRF, nil); delRec.Code != http.StatusForbidden {

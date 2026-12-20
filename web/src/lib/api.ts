@@ -205,9 +205,27 @@ export const api = {
 
   getSettings: () => request<{ settings: PanelSettings; public_ip?: string }>('/api/settings'),
 
+  applyNginxSettings: (payload: {
+    panel_domain: string;
+    sub_domain: string;
+    strict_domain_lock?: boolean;
+    dry_run?: boolean;
+  }) =>
+    request<{ result: import('../types').NginxApplyResult }>('/api/settings/nginx/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePanelPath: (panel_path: string) =>
+    request<{ panel_path: string }>('/api/settings/panel-path', {
+      method: 'PATCH',
+      body: JSON.stringify({ panel_path }),
+    }),
+
   updateSettings: (payload: {
     panel_domain: string;
     sub_domain: string;
+    strict_domain_lock?: boolean;
     panel_port: number;
     sub_port: number;
     global_dns: string;

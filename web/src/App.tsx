@@ -20,6 +20,7 @@ import { OutboundsPage } from './pages/OutboundsPage';
 import { RoutingPage } from './pages/RoutingPage';
 import { MigrationPage } from './pages/MigrationPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { BotPage } from './pages/BotPage';
 import { ApiDocsPage } from './pages/ApiDocsPage';
 
 function PermissionGuard({
@@ -164,6 +165,14 @@ export function App() {
                     currentAdmin={currentAdmin}
                     onAdminUpdated={() => queryClient.invalidateQueries({ queryKey: ['me'] })}
                   />
+                </PermissionGuard>
+              }
+            />
+            <Route
+              path="/bot"
+              element={
+                <PermissionGuard admin={currentAdmin} section="bot">
+                  <BotPage />
                 </PermissionGuard>
               }
             />

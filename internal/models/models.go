@@ -83,6 +83,8 @@ type NodeEngineStatus struct {
 	WGInterfaces   int                         `json:"wg_interfaces"`
 	WGPeers        int                         `json:"wg_peers"`
 	WGError        string                      `json:"wg_error,omitempty"`
+	MTProtoRunning bool                        `json:"mtproto_running"`
+	MTProtoError   string                      `json:"mtproto_error,omitempty"`
 	ActiveInbounds int                         `json:"active_inbounds"`
 	UptimeSec      int64                       `json:"uptime_sec"`
 	TunnelEngines  map[string]TunnelEngineInfo `json:"tunnel_engines,omitempty"`
@@ -204,9 +206,12 @@ type TunnelConfig struct {
 	FallbackMode     string `json:"fallback_mode,omitempty"`
 	NoisePrivateKey  string `json:"noise_private_key,omitempty"`
 	NoisePublicKey   string `json:"noise_public_key,omitempty"`
-	TLSCertPath      string `json:"tls_cert_path,omitempty"`
-	TLSKeyPath       string `json:"tls_key_path,omitempty"`
-	SNI              string `json:"sni,omitempty"`
+	TLSCertPath        string `json:"tls_cert_path,omitempty"`
+	TLSKeyPath         string `json:"tls_key_path,omitempty"`
+	TLSCertPEM         string `json:"tls_cert_pem,omitempty"`
+	TLSKeyPEM          string `json:"tls_key_pem,omitempty"`
+	TLSCertFingerprint string `json:"tls_cert_fingerprint,omitempty"`
+	SNI                string `json:"sni,omitempty"`
 	AggressivePool   bool   `json:"aggressive_pool,omitempty"`
 	MuxVersion       int    `json:"mux_version,omitempty"`
 	MuxFrameSize     int    `json:"mux_framesize,omitempty"`
@@ -380,10 +385,12 @@ type Client struct {
 }
 
 type TrafficPoint struct {
-	Timestamp     string `json:"timestamp"`
-	RxBytes       int64  `json:"rx_bytes"`
-	TxBytes       int64  `json:"tx_bytes"`
-	OnlineClients int    `json:"online_clients"`
+	Timestamp      string `json:"timestamp"`
+	RxBytes        int64  `json:"rx_bytes"`
+	TxBytes        int64  `json:"tx_bytes"`
+	OnlineClients  int    `json:"online_clients"`
+	TCPConnections int    `json:"tcp_connections"`
+	UDPConnections int    `json:"udp_connections"`
 }
 
 type DashboardInfo struct {
@@ -398,10 +405,13 @@ type DashboardInfo struct {
 	TotalTraffic     int64          `json:"total_traffic_bytes"`
 	OnlineNodes      int            `json:"online_nodes"`
 	TotalNodes       int            `json:"total_nodes"`
+	TCPConnections   int            `json:"tcp_connections"`
+	UDPConnections   int            `json:"udp_connections"`
 	Nodes            []Node         `json:"nodes"`
 	NodePanels       []NodePanel    `json:"node_panels"`
 	Tunnels          []Tunnel       `json:"tunnels"`
 	TrafficTimeline  []TrafficPoint `json:"traffic_timeline"`
+	LiveMetrics      []TrafficPoint `json:"live_metrics"`
 }
 
 type Outbound struct {
@@ -468,6 +478,8 @@ type AuditLog struct {
 type PanelSettings struct {
 	PanelDomain              string `json:"panel_domain"`
 	SubDomain                string `json:"sub_domain"`
+	StrictDomainLock         bool   `json:"strict_domain_lock"`
+	PanelPath                string `json:"panel_path,omitempty"`
 	EffectiveSubHost         string `json:"effective_sub_host"`
 	EffectiveSubURL          string `json:"effective_sub_url"`
 	PanelPort                int    `json:"panel_port"`

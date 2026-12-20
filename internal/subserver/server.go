@@ -96,13 +96,35 @@ func New(opts Options) *Server {
 
 	srv.httpServer = &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", opts.Host, opts.Port),
-		Handler:           subSecurityHeaders(mux),
+		Handler:           subSecurityHeaders(srv.strictDomainMiddleware(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	return srv
+}
+
+func (s *Server) strictDomainMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.store != nil && strings.EqualFold(s.store.GetSettingOrDefault(r.Context(), "strict_domain_lock", "false"), "true") {
+			subDomain := strings.ToLower(strings.TrimSpace(s.store.GetSettingOrDefault(r.Context(), "sub_domain", "")))
+			if subDomain == "" {
+				subDomain = strings.ToLower(strings.TrimSpace(s.store.GetSettingOrDefault(r.Context(), "panel_domain", "")))
+			}
+			if subDomain != "" {
+				reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+				if h, _, err := net.SplitHostPort(reqHost); err == nil {
+					reqHost = h
+				}
+				if reqHost != subDomain {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) Handler() http.Handler {

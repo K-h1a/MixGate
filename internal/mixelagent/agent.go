@@ -13,7 +13,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -76,9 +75,24 @@ type DoctorCheck struct {
 	Detail string `json:"detail"`
 }
 
-func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost string, insecureSkipVerify bool) (*Config, error) {
+func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost, caCertPath, caPinSHA256 string) (*Config, error) {
 	if masterURL == "" || token == "" {
 		return nil, errors.New("master URL and enrollment token are required")
+	}
+	parsedMaster, err := pki.ValidateEnrollURL(masterURL)
+	if err != nil {
+		return nil, err
+	}
+	var caPEM []byte
+	if strings.TrimSpace(caCertPath) != "" {
+		caPEM, err = os.ReadFile(strings.TrimSpace(caCertPath))
+		if err != nil {
+			return nil, fmt.Errorf("read ca cert %s: %w", caCertPath, err)
+		}
+	}
+	enrollTLS, err := pki.BuildEnrollTLSConfig(caPEM, caPinSHA256)
+	if err != nil {
+		return nil, fmt.Errorf("init enrollment TLS config: %w", err)
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
@@ -94,10 +108,6 @@ func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost string
 		return nil, fmt.Errorf("write local private key: %w", err)
 	}
 
-	parsedMaster, err := url.Parse(strings.TrimRight(masterURL, "/"))
-	if err != nil {
-		return nil, fmt.Errorf("parse master URL: %w", err)
-	}
 	if advertiseHost == "" {
 		if h, err := os.Hostname(); err == nil && h != "" {
 			advertiseHost = h
@@ -116,10 +126,7 @@ func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost string
 	httpClient := &http.Client{
 		Timeout: 20 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: insecureSkipVerify,
-			},
+			TLSClientConfig: enrollTLS,
 		},
 	}
 
@@ -219,6 +226,9 @@ func NewAgent(dataDir string) (*Agent, error) {
 	}
 
 	tunMgr := tunnelengine.NewManager(dataDir)
+	if cfg.ControlPort > 0 {
+		tunMgr.SetReservedPorts(cfg.ControlPort)
+	}
 	masterControlBase := ""
 	if strings.TrimSpace(cfg.MasterHost) != "" && cfg.ControlPort > 0 {
 		masterControlBase = fmt.Sprintf("https://%s", net.JoinHostPort(strings.TrimSpace(cfg.MasterHost), fmt.Sprintf("%d", cfg.ControlPort)))
@@ -380,25 +390,23 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 				continue
 			}
 			_ = a.tunnelMgr.PersistState(tunState)
-			applyErr := a.tunnelMgr.Reconcile(tunState.Tunnels)
-			ack := agenthub.SyncAckPayload{
+			ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
 				Version: tunState.Version,
-				Success: applyErr == nil,
-			}
-			if applyErr != nil {
-				ack.Message = applyErr.Error()
-				a.recordError("tunnel: " + applyErr.Error())
-			}
-			ackRaw, _ := json.Marshal(ack)
+				Success: true,
+				Message: "tunnel reconcile queued",
+			})
 			_ = sendEnvelope(agenthub.Envelope{
 				Type:    agenthub.TypeSyncAck,
 				Seq:     tunState.Version,
 				Payload: ackRaw,
 			})
-			go func() {
+			a.tunnelMgr.EnqueueReconcile(tunState.Tunnels, func(applyErr error) {
+				if applyErr != nil {
+					a.recordError("tunnel: " + applyErr.Error())
+				}
 				a.tunnelMgr.ProbeNow(ctx)
 				_ = sendEnvelope(a.buildHeartbeatEnvelope())
-			}()
+			})
 
 		case agenthub.TypeInstallEngine:
 			var instReq agenthub.InstallEngineRequestPayload
@@ -481,6 +489,11 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 
 		case agenthub.TypeRestartEngine:
 			go func(seq int64) {
+				defer func() {
+					if rec := recover(); rec != nil {
+						a.recordError(fmt.Sprintf("restart engine panic recovered: %v", rec))
+					}
+				}()
 				a.tunnelMgr.StopAll()
 				_ = a.tunnelMgr.LoadPersistedState()
 				ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
@@ -598,6 +611,8 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		NetRxRate:         snap.NetRxRate,
 		NetTxRate:         snap.NetTxRate,
 		ActiveConnections: a.tunnelMgr.ActiveCount(),
+		TCPConnections:    snap.TCPConnections + int(a.tunnelMgr.TotalActiveConns()),
+		UDPConnections:    snap.UDPConnections,
 		EngineStatus: models.NodeEngineStatus{
 			UptimeSec:     snap.UptimeSec,
 			TunnelEngines: a.tunnelMgr.DetectEngines(),

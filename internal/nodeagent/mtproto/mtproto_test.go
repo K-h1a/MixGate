@@ -3,11 +3,13 @@ package mtproto
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/9seconds/mtg/v2/mtglib"
 
@@ -121,12 +123,77 @@ func TestMTProtoManagerLifecycleWithMTGv2(t *testing.T) {
 	if err := mgr.Reconcile(inbounds); err != nil {
 		t.Fatalf("Reconcile mtg/v2 failed: %v", err)
 	}
+	if !mgr.IsRunning() {
+		t.Fatalf("expected mtproto manager IsRunning() == true")
+	}
 
-	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", "0"))
-	_ = conn
-	_ = err
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", freePort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial mtproto listener on :%d failed: %v", freePort, err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	clientHello := []byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00}
+	if _, wErr := conn.Write(clientHello); wErr != nil {
+		t.Fatalf("write fake-tls probe failed: %v", wErr)
+	}
+	_ = conn.Close()
 
 	if err := mgr.Reconcile(nil); err != nil {
 		t.Fatalf("Reconcile stop failed: %v", err)
+	}
+	if mgr.IsRunning() {
+		t.Fatalf("expected mtproto manager IsRunning() == false after stop")
+	}
+}
+
+func TestMTProtoDefaultConcurrency8192AndSecretMatch(t *testing.T) {
+	secret, err := GenerateFakeTLSSecret("cloudflare.com")
+	if err != nil {
+		t.Fatalf("GenerateFakeTLSSecret: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("alloc port: %v", err)
+	}
+	freePort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	settingsRaw, _ := json.Marshal(InboundSettings{
+		Secret:        secret,
+		FakeTLSDomain: "cloudflare.com",
+		ListenIP:      "127.0.0.1",
+	})
+	mgr := NewManager()
+	defer mgr.StopAll()
+
+	if err := mgr.Reconcile([]agenthub.SyncInbound{
+		{
+			InboundID:  88,
+			Tag:        "tg-default-conc",
+			Protocol:   "mtproto",
+			Engine:     "mtproto",
+			ListenPort: freePort,
+			Enabled:    true,
+			Settings:   settingsRaw,
+		},
+	}); err != nil {
+		t.Fatalf("Reconcile failed: %v", err)
+	}
+
+	mgr.mu.Lock()
+	inst := mgr.instances[88]
+	mgr.mu.Unlock()
+	if inst == nil {
+		t.Fatal("expected active instance 88")
+	}
+	if inst.concurrency != 8192 {
+		t.Fatalf("expected default concurrency 8192, got %d", inst.concurrency)
+	}
+	if inst.secret != strings.ToLower(secret) {
+		t.Fatalf("secret mismatch: inst=%q want=%q", inst.secret, strings.ToLower(secret))
+	}
+	tgURI, tmeURL := BuildTelegramLinks("127.0.0.1", freePort, inst.secret)
+	if !strings.Contains(tgURI, "secret="+inst.secret) || !strings.Contains(tmeURL, "secret="+inst.secret) {
+		t.Fatalf("exported telegram links do not match active secret: %s / %s", tgURI, tmeURL)
 	}
 }

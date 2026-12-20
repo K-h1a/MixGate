@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -14,6 +15,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/url"
+	"strings"
 	"time"
 
 	"mixgate/internal/database"
@@ -350,9 +353,119 @@ func GenerateClientKeyAndCSR(commonName string, bits int) ([]byte, []byte, error
 	return keyPEM, csrPEM, nil
 }
 
+func GenerateSelfSignedTunnelCert(sni string) (certPEM string, keyPEM string, fingerprintHex string, err error) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return "", "", "", fmt.Errorf("generate tunnel rsa key: %w", err)
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return "", "", "", err
+	}
+	cn := strings.TrimSpace(sni)
+	if cn == "" {
+		cn = "cdn-edge.cloudflare-dns.com"
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: cn},
+		DNSNames:     []string{cn},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return "", "", "", fmt.Errorf("create tunnel cert: %w", err)
+	}
+	cPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	kPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	sum := sha256.Sum256(der)
+	return string(cPEM), string(kPEM), hex.EncodeToString(sum[:]), nil
+}
+
 func CertFingerprint(cert *x509.Certificate) string {
 	sum := sha256.Sum256(cert.Raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func ValidateEnrollURL(rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	if trimmed == "" {
+		return nil, errors.New("master URL is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("parse master URL: %w", err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, errors.New("master URL must include a host")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		return u, nil
+	case "http":
+		if IsLoopbackHost(host) {
+			return u, nil
+		}
+		return nil, errors.New("insecure http enrollment is forbidden for non-loopback hosts; use verified https")
+	default:
+		return nil, fmt.Errorf("unsupported master URL scheme %q (must be https)", u.Scheme)
+	}
+}
+
+func BuildEnrollTLSConfig(caPEM []byte, caPinSHA256 string) (*tls.Config, error) {
+	cfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: false,
+	}
+	if len(caPEM) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, errors.New("invalid CA certificate PEM")
+		}
+		cfg.RootCAs = pool
+	}
+	pin := strings.ToLower(strings.TrimSpace(caPinSHA256))
+	if pin != "" {
+		pinBytes, err := hex.DecodeString(pin)
+		if err != nil || len(pinBytes) != sha256.Size {
+			return nil, errors.New("ca_pin must be a 64-character hex SHA-256 fingerprint")
+		}
+		cfg.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+			for _, raw := range rawCerts {
+				sum := sha256.Sum256(raw)
+				if subtle.ConstantTimeCompare(sum[:], pinBytes) == 1 {
+					return nil
+				}
+			}
+			for _, chain := range verifiedChains {
+				for _, cert := range chain {
+					sum := sha256.Sum256(cert.Raw)
+					if subtle.ConstantTimeCompare(sum[:], pinBytes) == 1 {
+						return nil
+					}
+				}
+			}
+			return errors.New("peer certificate does not match pinned SHA-256 fingerprint")
+		}
+	}
+	return cfg, nil
 }
 
 func HashToken(token string) string {

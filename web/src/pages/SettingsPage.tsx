@@ -91,6 +91,16 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
 
   const [panelDomain, setPanelDomain] = useState('');
   const [subDomain, setSubDomain] = useState('');
+  const [strictDomainLock, setStrictDomainLock] = useState(false);
+  const [nginxBusy, setNginxBusy] = useState(false);
+  const [nginxPreview, setNginxPreview] = useState<{
+    message: string;
+    config: string;
+    panelDNS?: string;
+    subDNS?: string;
+  } | null>(null);
+  const [panelPathDraft, setPanelPathDraft] = useState('');
+  const [panelPathBusy, setPanelPathBusy] = useState(false);
   const [panelPort, setPanelPort] = useState('2053');
   const [subPort, setSubPort] = useState('2096');
   const [globalDns, setGlobalDns] = useState('1.1.1.1, 8.8.8.8');
@@ -241,6 +251,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     if (!s) return;
     setPanelDomain(s.panel_domain);
     setSubDomain(s.sub_domain);
+    setStrictDomainLock(Boolean(s.strict_domain_lock));
+    setPanelPathDraft((s.panel_path || currentAdmin.custom_path || '').replace(/^\/+/, ''));
     setPanelPort(String(s.panel_port));
     setSubPort(String(s.sub_port));
     setGlobalDns(s.global_dns);
@@ -333,6 +345,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     saveSettingsMutation.mutate({
       panel_domain: panelDomain,
       sub_domain: subDomain,
+      strict_domain_lock: strictDomainLock,
       panel_port: Number(panelPort),
       sub_port: Number(subPort),
       global_dns: globalDns,
@@ -349,6 +362,76 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       antiban_block_bittorrent: antiBanTorrent,
       antiban_block_abuse_ports: antiBanPorts,
     });
+  };
+
+  const handleApplyNginx = async (dryRun: boolean) => {
+    setFeedback(null);
+    setNginxBusy(true);
+    try {
+      const resp = await api.applyNginxSettings({
+        panel_domain: panelDomain.trim(),
+        sub_domain: subDomain.trim(),
+        strict_domain_lock: strictDomainLock,
+        dry_run: dryRun,
+      });
+      const r = resp.result;
+      setNginxPreview({
+        message: r.message,
+        config: r.config_preview,
+        panelDNS: r.panel_dns
+          ? `${r.panel_dns.domain}: ${r.panel_dns.error || (r.panel_dns.resolved_ips || []).join(', ') || 'none'}`
+          : undefined,
+        subDNS: r.sub_dns
+          ? `${r.sub_dns.domain}: ${r.sub_dns.error || (r.sub_dns.resolved_ips || []).join(', ') || 'none'}`
+          : undefined,
+      });
+      setFeedback({ type: 'ok', text: r.message });
+      if (!dryRun) {
+        queryClient.invalidateQueries({ queryKey: ['settings'] });
+      }
+    } catch (err) {
+      setFeedback({ type: 'err', text: (err as Error).message });
+    } finally {
+      setNginxBusy(false);
+    }
+  };
+
+  const generateRandomPanelPath = () => {
+    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    let out = 'mg-';
+    for (let i = 0; i < 8; i++) {
+      out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    setPanelPathDraft(out);
+  };
+
+  const handleSavePanelPath = async () => {
+    const clean = panelPathDraft.trim().replace(/^\/+|\/+$/g, '');
+    if (!clean) return;
+    const confirmMsg =
+      lang === 'fa'
+        ? `آدرس مخفی پنل به /${clean} تغییر می‌کند و صفحه به آدرس جدید هدایت می‌شود. ادامه می‌دهید؟`
+        : `Change the secret panel path to /${clean} and redirect immediately?`;
+    if (!window.confirm(confirmMsg)) {
+      return;
+    }
+    setFeedback(null);
+    setPanelPathBusy(true);
+    try {
+      const resp = await api.updatePanelPath(clean);
+      const nextPath = resp.panel_path;
+      setFeedback({
+        type: 'ok',
+        text: lang === 'fa' ? `مسیر پنل به ${nextPath} تغییر یافت. در حال انتقال...` : `Panel path updated to ${nextPath}. Redirecting...`,
+      });
+      window.setTimeout(() => {
+        window.location.href = `${nextPath}/settings`;
+      }, 450);
+    } catch (err) {
+      setFeedback({ type: 'err', text: (err as Error).message });
+    } finally {
+      setPanelPathBusy(false);
+    }
   };
 
   const handleSubTemplateFile = async (file: File | null) => {
@@ -914,6 +997,125 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 />
               </div>
             </div>
+
+            <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-sky-700 dark:text-sky-300">
+                    {lang === 'fa'
+                      ? 'پروکسی معکوس خودکار Nginx و قفل دامنه (مسدودسازی دسترسی مستقیم IP:Port)'
+                      : 'Automatic Nginx Reverse Proxy & Strict Domain Lock'}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-inkMuted">
+                    {lang === 'fa'
+                      ? 'وقتی فعال باشد، Nginx برای دامنه‌های پنل و ساب پیکربندی می‌شود و دسترسی مستقیم از طریق IP مسدود می‌گردد. ابتدا رکورد DNS دامنه را بررسی کنید (بازیابی اضطراری از طریق دستور mix امکان‌پذیر است).'
+                      : 'When enabled, Nginx serves your Panel & Sub domains while rejecting raw IP:port access (return 444). Verify DNS first; emergency recovery is always available via the mix CLI.'}
+                  </p>
+                </div>
+              </div>
+              <Switch
+                checked={strictDomainLock}
+                onChange={setStrictDomainLock}
+                label={
+                  lang === 'fa'
+                    ? 'فعال‌سازی قفل دامنه (مسدود کردن دسترسی مستقیم با IP)'
+                    : 'Enable Strict Domain Lock (Block direct IP:port access)'
+                }
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={nginxBusy || (!panelDomain.trim() && !subDomain.trim())}
+                  onClick={() => handleApplyNginx(true)}
+                >
+                  {nginxBusy
+                    ? '...'
+                    : lang === 'fa'
+                      ? 'بررسی DNS و پیش‌نمایش Nginx'
+                      : 'Verify DNS & Preview Nginx'}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={nginxBusy || (!panelDomain.trim() && !subDomain.trim())}
+                  onClick={() => handleApplyNginx(false)}
+                >
+                  {nginxBusy
+                    ? '...'
+                    : lang === 'fa'
+                      ? 'اعمال خودکار Nginx و قفل دامنه'
+                      : 'Apply Nginx & Domain Lock'}
+                </Button>
+              </div>
+              {nginxPreview && (
+                <div className="space-y-2 pt-1">
+                  <div className="text-[11px] text-inkSecondary">{nginxPreview.message}</div>
+                  {nginxPreview.panelDNS && (
+                    <div dir="ltr" className="break-all font-mono text-[11px] text-inkMuted">
+                      Panel DNS: {nginxPreview.panelDNS}
+                    </div>
+                  )}
+                  {nginxPreview.subDNS && (
+                    <div dir="ltr" className="break-all font-mono text-[11px] text-inkMuted">
+                      Sub DNS: {nginxPreview.subDNS}
+                    </div>
+                  )}
+                  {nginxPreview.config && (
+                    <pre
+                      dir="ltr"
+                      className="max-h-48 overflow-auto rounded-lg border border-hairline bg-inset p-3 font-mono text-[11px] text-inkSecondary"
+                    >
+                      {nginxPreview.config}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {isSuper && (
+              <div className="rounded-lg border border-hairline bg-subtle p-4 space-y-3">
+                <div>
+                  <div className="text-xs font-semibold text-ink">
+                    {lang === 'fa' ? 'مسیر مخفی پنل سوپرادمین (Panel Secret Path)' : 'Panel Secret Path'}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-inkMuted">
+                    {lang === 'fa'
+                      ? 'مسیر اختصاصی ورود و مدیریت پنل را بدون نیاز به ری‌استارت تغییر دهید.'
+                      : 'Customize the secret base URL path for your Super-Admin panel with zero-downtime live hot-swap.'}
+                  </p>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5" dir="ltr">
+                    <span className="text-xs font-mono text-inkMuted">/</span>
+                    <Input
+                      dir="ltr"
+                      className="font-mono"
+                      value={panelPathDraft}
+                      onChange={(e) => setPanelPathDraft(e.target.value.replace(/^\/+/, ''))}
+                      placeholder="my-secret-panel"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button type="button" variant="secondary" size="sm" onClick={generateRandomPanelPath}>
+                      {lang === 'fa' ? 'تولید تصادفی' : 'Random'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={panelPathBusy || !panelPathDraft.trim()}
+                      onClick={handleSavePanelPath}
+                    >
+                      {panelPathBusy ? '...' : lang === 'fa' ? 'ذخیره مسیر جدید' : 'Save Panel Path'}
+                    </Button>
+                  </div>
+                </div>
+                <div dir="ltr" className="break-all font-mono text-[11px] text-inkMuted">
+                  {window.location.origin}/{panelPathDraft.trim().replace(/^\/+|\/+$/g, '') || 'mg-panel'}
+                </div>
+              </div>
+            )}
 
             <div className="rounded-lg border border-hairline bg-subtle p-3.5 space-y-2">
               <Switch

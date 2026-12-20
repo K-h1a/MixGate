@@ -32,6 +32,7 @@ type InboundSettings struct {
 	DecoyDomain   string `json:"decoy_domain,omitempty"`
 	Secret        string `json:"secret"`
 	AdTag         string `json:"ad_tag,omitempty"`
+	ListenIP      string `json:"listen_ip,omitempty"`
 	PublicIPv4    string `json:"public_ipv4,omitempty"`
 	PublicIPv6    string `json:"public_ipv6,omitempty"`
 	Concurrency   uint   `json:"concurrency,omitempty"`
@@ -369,10 +370,48 @@ func (n *dualCountingNetwork) NativeDialer() *net.Dialer {
 	return n.base.NativeDialer()
 }
 
+type countingDialer struct {
+	base    network.Dialer
+	totalRx *atomic.Int64
+	totalTx *atomic.Int64
+	deltaRx *atomic.Int64
+	deltaTx *atomic.Int64
+}
+
+func (d *countingDialer) Dial(networkName, address string) (essentials.Conn, error) {
+	conn, err := d.base.Dial(networkName, address)
+	if err != nil {
+		return nil, err
+	}
+	return &countingDualConn{
+		Conn:    conn,
+		totalRx: d.totalRx,
+		totalTx: d.totalTx,
+		deltaRx: d.deltaRx,
+		deltaTx: d.deltaTx,
+	}, nil
+}
+
+func (d *countingDialer) DialContext(ctx context.Context, networkName, address string) (essentials.Conn, error) {
+	conn, err := d.base.DialContext(ctx, networkName, address)
+	if err != nil {
+		return nil, err
+	}
+	return &countingDualConn{
+		Conn:    conn,
+		totalRx: d.totalRx,
+		totalTx: d.totalTx,
+		deltaRx: d.deltaRx,
+		deltaTx: d.deltaTx,
+	}, nil
+}
+
 type Manager struct {
 	mu          sync.Mutex
+	errMu       sync.Mutex
 	instances   map[int64]*listenerInstance
 	proxyConfig string
+	lastErr     string
 }
 
 func NewManager() *Manager {
@@ -416,7 +455,7 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 		preferIP := normalizePreferIP(settings.PreferIP)
 		concurrency := settings.Concurrency
 		if concurrency == 0 {
-			concurrency = mtglib.DefaultConcurrency
+			concurrency = 8192
 		}
 		if inst.port != inb.ListenPort || inst.secret != secret || inst.decoyDomain != decoy ||
 			inst.adTag != settings.AdTag || inst.preferIP != preferIP || inst.concurrency != concurrency {
@@ -458,24 +497,17 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			continue
 		}
 
-		dialer, err := network.NewDefaultDialer(network.DefaultTimeout, 0)
+		baseDialer, err := network.NewDefaultDialer(10*time.Second, 16384)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("init mtg dialer: %w", err)
 			}
 			continue
 		}
-		baseNet, err := network.NewNetwork(dialer, "MixGate-MTProto/0.3.0", "1.1.1.1", 5*time.Second)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("init mtg network: %w", err)
-			}
-			continue
-		}
 
 		concurrency := settings.Concurrency
 		if concurrency == 0 {
-			concurrency = mtglib.DefaultConcurrency
+			concurrency = 8192
 		}
 		preferIP := normalizePreferIP(settings.PreferIP)
 
@@ -492,24 +524,34 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			clientIDs:   extractEnabledClientIDs(inb.Clients),
 		}
 
-		countingNet := &dualCountingNetwork{
-			base:    baseNet,
+		wrappedDialer := &countingDialer{
+			base:    baseDialer,
 			totalRx: &inst.rxBytes,
 			totalTx: &inst.txBytes,
 			deltaRx: &inst.rxBytesDelta,
 			deltaTx: &inst.txBytesDelta,
 		}
+		mtgNet, err := network.NewNetwork(wrappedDialer, "MixGate-MTG", "1.1.1.1", 10*time.Second)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("init mtg network: %w", err)
+			}
+			continue
+		}
 
 		proxy, err := mtglib.NewProxy(mtglib.ProxyOpts{
 			Secret:                   parsedSecret,
-			Network:                  countingNet,
-			AntiReplayCache:          antireplay.NewStableBloomFilter(antireplay.DefaultStableBloomFilterMaxSize, antireplay.DefaultStableBloomFilterErrorRate),
+			Network:                  mtgNet,
+			AntiReplayCache:          antireplay.NewNoop(),
 			IPBlocklist:              ipblocklist.NewNoop(),
 			IPAllowlist:              ipblocklist.NewNoop(),
 			EventStream:              &metricsEventStream{activeConns: &inst.activeConns},
 			Logger:                   logger.NewNoopLogger(),
-			Concurrency:              concurrency,
 			PreferIP:                 preferIP,
+			DomainFrontingPort:       443,
+			TolerateTimeSkewness:     5 * time.Second,
+			Concurrency:              concurrency,
+			BufferSize:               16384,
 			AllowFallbackOnUnknownDC: true,
 		})
 		if err != nil {
@@ -519,11 +561,15 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			continue
 		}
 
-		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", inb.ListenPort))
+		listenIP := strings.TrimSpace(settings.ListenIP)
+		if listenIP == "" {
+			listenIP = "0.0.0.0"
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(listenIP, fmt.Sprintf("%d", inb.ListenPort)))
 		if err != nil {
 			proxy.Shutdown()
 			if firstErr == nil {
-				firstErr = fmt.Errorf("listen mtproto port %d: %w", inb.ListenPort, err)
+				firstErr = fmt.Errorf("listen mtproto %s:%d: %w", listenIP, inb.ListenPort, err)
 			}
 			continue
 		}
@@ -537,11 +583,30 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 		inst.ready = ready
 		inst.done = done
 		m.instances[id] = inst
-		go func(p *mtglib.Proxy, l net.Listener, ch chan struct{}) {
+		go func(p *mtglib.Proxy, l net.Listener, ch chan struct{}, inboundID int64) {
 			defer close(ch)
-			_ = p.Serve(l)
-		}(proxy, wrappedLn, done)
+			defer func() {
+				if rec := recover(); rec != nil {
+					m.errMu.Lock()
+					m.lastErr = fmt.Sprintf("mtproto inbound %d panic recovered: %v", inboundID, rec)
+					m.errMu.Unlock()
+				}
+			}()
+			if sErr := p.Serve(l); sErr != nil {
+				m.errMu.Lock()
+				m.lastErr = sErr.Error()
+				m.errMu.Unlock()
+			}
+		}(proxy, wrappedLn, done, id)
 	}
+
+	m.errMu.Lock()
+	if firstErr != nil {
+		m.lastErr = firstErr.Error()
+	} else {
+		m.lastErr = ""
+	}
+	m.errMu.Unlock()
 
 	if hasAdTag && m.proxyConfig == "" {
 		go func() {
@@ -580,7 +645,7 @@ func resolveDecoyDomain(s InboundSettings) string {
 
 func resolveFullSecret(s InboundSettings) string {
 	if strings.TrimSpace(s.Secret) != "" {
-		return strings.TrimSpace(s.Secret)
+		return strings.ToLower(strings.TrimSpace(s.Secret))
 	}
 	if s.BareSecret != "" {
 		if full, err := BuildFakeTLSSecret(s.BareSecret, resolveDecoyDomain(s)); err == nil {
@@ -588,6 +653,18 @@ func resolveFullSecret(s InboundSettings) string {
 		}
 	}
 	return ""
+}
+
+func (m *Manager) IsRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.instances) > 0
+}
+
+func (m *Manager) LastError() string {
+	m.errMu.Lock()
+	defer m.errMu.Unlock()
+	return m.lastErr
 }
 
 func (m *Manager) ActiveConnections() int {
@@ -640,9 +717,13 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 
 func (m *Manager) StopAll() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	list := make([]*listenerInstance, 0, len(m.instances))
 	for id, inst := range m.instances {
-		inst.stop()
+		list = append(list, inst)
 		delete(m.instances, id)
+	}
+	m.mu.Unlock()
+	for _, inst := range list {
+		inst.stop()
 	}
 }

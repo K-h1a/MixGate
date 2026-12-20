@@ -248,7 +248,12 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	cfg.APIGeneration = gen
 
+	if err := mixgatefed.ValidateRemotePanelURL(baseURL); err != nil {
+		return nil, err
+	}
+	safeDialer := mixgatefed.NewSSRFSafeDialer(timeout)
 	transport := &http.Transport{
+		DialContext:         safeDialer.DialContext,
 		TLSClientConfig:     tlsCfg,
 		MaxIdleConns:        10,
 		IdleConnTimeout:     60 * time.Second,

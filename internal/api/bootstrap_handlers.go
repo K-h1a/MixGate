@@ -42,7 +42,11 @@ func (s *Server) serveBootstrapScript(w http.ResponseWriter, r *http.Request, ex
 	}
 
 	masterURL := s.resolveMasterEnrollURL(r)
-	script := renderAgentBootstrapScript(expectedRole, masterURL, rawToken, version.Version)
+	caPEM := ""
+	if s.ca != nil && len(s.ca.CertPEM) > 0 {
+		caPEM = strings.TrimSpace(string(s.ca.CertPEM))
+	}
+	script := renderAgentBootstrapScript(expectedRole, masterURL, rawToken, version.Version, caPEM)
 
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -54,7 +58,7 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
-func renderAgentBootstrapScript(role, masterURL, token, ver string) string {
+func renderAgentBootstrapScript(role, masterURL, token, ver, caPEM string) string {
 	binName := "node_mix"
 	serviceName := "node_mix"
 	dataDir := "/var/lib/mixgate/node_mix"
@@ -155,6 +159,11 @@ func renderAgentBootstrapScript(role, masterURL, token, ver string) string {
 	b.WriteString("(cd \"${TMP_DIR}\" && grep \" ${ASSET_NAME}$\" checksums.txt | sha256sum -c -)\n")
 	b.WriteString("install -m 0755 \"${TMP_DIR}/${ASSET_NAME}\" \"${INSTALL_DIR}/${BIN_NAME}-bin\"\n")
 	b.WriteString("if curl -fsSL \"${RELEASE_BASE}/${MENU_SCRIPT}\" -o \"${TMP_DIR}/${MENU_SCRIPT}\"; then\n")
+	b.WriteString("  if ! grep -q \" ${MENU_SCRIPT}$\" \"${TMP_DIR}/checksums.txt\"; then\n")
+	b.WriteString("    echo \"Error: checksum missing for ${MENU_SCRIPT} in checksums.txt\" >&2\n")
+	b.WriteString("    exit 1\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  (cd \"${TMP_DIR}\" && grep \" ${MENU_SCRIPT}$\" checksums.txt | sha256sum -c -)\n")
 	b.WriteString("  install -m 0755 \"${TMP_DIR}/${MENU_SCRIPT}\" \"${INSTALL_DIR}/${BIN_NAME}\"\n")
 	b.WriteString("else\n")
 	b.WriteString("  ln -sf \"${INSTALL_DIR}/${BIN_NAME}-bin\" \"${INSTALL_DIR}/${BIN_NAME}\"\n")
@@ -164,13 +173,16 @@ func renderAgentBootstrapScript(role, masterURL, token, ver string) string {
 	b.WriteString("printf '%s\\n' \"${MASTER_URL}\" > \"${DATA_DIR}/master_url\"\n")
 	b.WriteString("printf '%s\\n' \"${TARGET_VERSION}\" > \"${DATA_DIR}/master_version\"\n\n")
 	b.WriteString("PUBLIC_HOST=\"$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')\"\n")
-	b.WriteString("INSECURE_FLAG=\"\"\n")
-	b.WriteString("if [[ \"${MASTER_URL}\" == https://* ]]; then\n")
-	b.WriteString("  if ! curl -fsSL --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null 2>&1; then\n")
-	b.WriteString("    INSECURE_FLAG=\"--insecure\"\n")
-	b.WriteString("  fi\n")
-	b.WriteString("fi\n\n")
-	b.WriteString("\"${INSTALL_DIR}/${BIN_NAME}-bin\" enroll --master \"${MASTER_URL}\" --token \"${ENROLL_TOKEN}\" --data-dir \"${DATA_DIR}\" --host \"${PUBLIC_HOST}\" ${INSECURE_FLAG}\n\n")
+	b.WriteString("ENROLL_ARGS=()\n")
+	if caPEM != "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(masterURL)), "https://") {
+		b.WriteString("cat > \"${TMP_DIR}/master-ca.crt\" <<'MIXGATE_CA_EOF'\n")
+		b.WriteString(strings.TrimSpace(caPEM) + "\n")
+		b.WriteString("MIXGATE_CA_EOF\n")
+		b.WriteString("chmod 0600 \"${TMP_DIR}/master-ca.crt\"\n")
+		b.WriteString("curl -fsSL --cacert \"${TMP_DIR}/master-ca.crt\" --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null\n")
+		b.WriteString("ENROLL_ARGS+=(--ca-cert \"${TMP_DIR}/master-ca.crt\")\n\n")
+	}
+	b.WriteString("\"${INSTALL_DIR}/${BIN_NAME}-bin\" enroll --master \"${MASTER_URL}\" --token \"${ENROLL_TOKEN}\" --data-dir \"${DATA_DIR}\" --host \"${PUBLIC_HOST}\" \"${ENROLL_ARGS[@]}\"\n\n")
 	b.WriteString("cat > \"/etc/systemd/system/${SERVICE_NAME}.service\" <<EOF\n")
 	b.WriteString("[Unit]\n")
 	b.WriteString(fmt.Sprintf("Description=MixGate %s Agent\n", serviceName))

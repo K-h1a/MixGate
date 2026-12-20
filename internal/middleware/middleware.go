@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -45,6 +46,25 @@ func SecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func StrictDomainLock(store *database.Store, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if store != nil && strings.EqualFold(store.GetSettingOrDefault(r.Context(), "strict_domain_lock", "false"), "true") {
+			panelDomain := strings.ToLower(strings.TrimSpace(store.GetSettingOrDefault(r.Context(), "panel_domain", "")))
+			if panelDomain != "" {
+				reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+				if h, _, err := net.SplitHostPort(reqHost); err == nil {
+					reqHost = h
+				}
+				if reqHost != panelDomain {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -11,8 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -220,10 +223,72 @@ func BuildTLSConfig(tlsMode string, pinnedSHA256 string) (*tls.Config, error) {
 	}
 }
 
+func IsBlockedSSRFIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 169 && ip4[1] == 254 {
+			return true
+		}
+		if ip4[0] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func ValidateRemotePanelURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("base_url is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid base_url: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported base_url scheme %q (only http and https are allowed)", u.Scheme)
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return errors.New("base_url must contain a valid host")
+	}
+	if ip := net.ParseIP(host); ip != nil && IsBlockedSSRFIP(ip) {
+		return fmt.Errorf("base_url host %q is blocked by SSRF policy", host)
+	}
+	return nil
+}
+
+func NewSSRFSafeDialer(timeout time.Duration) *net.Dialer {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+		Control: func(_ string, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("invalid dial address: %w", err)
+			}
+			ip := net.ParseIP(host)
+			if ip == nil || IsBlockedSSRFIP(ip) {
+				return fmt.Errorf("connection to %q blocked by SSRF policy", host)
+			}
+			return nil
+		},
+	}
+}
+
 func NewClient(cfg Config) (*Client, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if base == "" {
-		return nil, errors.New("base_url is required")
+	if err := ValidateRemotePanelURL(base); err != nil {
+		return nil, err
 	}
 	bp := strings.Trim(strings.TrimSpace(cfg.BasePath), "/")
 	if bp != "" {
@@ -239,7 +304,9 @@ func NewClient(cfg Config) (*Client, error) {
 		timeout = 12 * time.Second
 	}
 
+	safeDialer := NewSSRFSafeDialer(timeout)
 	transport := &http.Transport{
+		DialContext:         safeDialer.DialContext,
 		TLSClientConfig:     tlsCfg,
 		MaxIdleConns:        10,
 		IdleConnTimeout:     60 * time.Second,

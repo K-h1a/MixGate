@@ -46,6 +46,7 @@ type ProcessRunner struct {
 	running    bool
 	lastLog    string
 	startErr   string
+	activeCmd  *exec.Cmd
 	restartCnt atomic.Int64
 }
 
@@ -143,7 +144,25 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 
 func (r *ProcessRunner) Stop() {
 	r.cancel()
-	r.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		r.mu.RLock()
+		cmd := r.activeCmd
+		r.mu.RUnlock()
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
 	if r.configPath != "" {
 		_ = os.Remove(r.configPath)
 	}
@@ -151,6 +170,15 @@ func (r *ProcessRunner) Stop() {
 
 func (r *ProcessRunner) superviseLoop() {
 	defer r.wg.Done()
+	defer func() {
+		if rec := recover(); rec != nil {
+			msg := fmt.Sprintf("%s supervisor panic recovered: %v", r.cfg.Engine, rec)
+			r.setRunState(false, msg)
+			if r.sink != nil {
+				r.sink.SetError(msg)
+			}
+		}
+	}()
 	backoff := 1 * time.Second
 	for {
 		if r.ctx.Err() != nil {
@@ -175,6 +203,10 @@ func (r *ProcessRunner) superviseLoop() {
 			continue
 		}
 
+		r.mu.Lock()
+		r.activeCmd = cmd
+		r.mu.Unlock()
+
 		r.setRunState(true, "")
 		if r.sink != nil {
 			r.sink.SetError("")
@@ -189,6 +221,9 @@ func (r *ProcessRunner) superviseLoop() {
 			logWG.Add(1)
 			go func() {
 				defer logWG.Done()
+				defer func() {
+					_ = recover()
+				}()
 				sc := bufio.NewScanner(pipe)
 				for sc.Scan() {
 					line := strings.TrimSpace(sc.Text())
@@ -203,6 +238,11 @@ func (r *ProcessRunner) superviseLoop() {
 
 		waitErr := cmd.Wait()
 		logWG.Wait()
+		r.mu.Lock()
+		if r.activeCmd == cmd {
+			r.activeCmd = nil
+		}
+		r.mu.Unlock()
 		r.setRunState(false, "")
 
 		if r.ctx.Err() != nil {
@@ -280,6 +320,11 @@ func (r *ProcessRunner) IsRunning() bool {
 
 func (r *ProcessRunner) scrapeStatsLoop() {
 	defer r.wg.Done()
+	defer func() {
+		if rec := recover(); rec != nil && r.sink != nil {
+			r.sink.SetError(fmt.Sprintf("%s stats panic recovered: %v", r.cfg.Engine, rec))
+		}
+	}()
 	ticker := time.NewTicker(8 * time.Second)
 	defer ticker.Stop()
 	for {

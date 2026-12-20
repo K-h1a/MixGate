@@ -372,6 +372,16 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	autoUpdate := !strings.EqualFold(s.store.GetSettingOrDefault(r.Context(), "auto_update_agents", "true"), "false")
 
+	tcpConns, udpConns := 0, 0
+	liveMetrics := []models.TrafficPoint{}
+	if s.hub != nil {
+		tcpConns, udpConns = s.hub.ClusterConnections()
+		liveMetrics = s.hub.MetricsTimeline(30)
+	}
+	if len(liveMetrics) == 0 && len(timeline) > 0 {
+		liveMetrics = timeline
+	}
+
 	writeJSON(w, http.StatusOK, models.DashboardInfo{
 		MasterVersion:    version.Version,
 		DBEngine:         s.store.Engine(),
@@ -384,10 +394,13 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 		TotalTraffic:     totalTraffic,
 		OnlineNodes:      onlineNodes,
 		TotalNodes:       len(nodes),
+		TCPConnections:   tcpConns,
+		UDPConnections:   udpConns,
 		Nodes:            nodes,
 		NodePanels:       nodePanels,
 		Tunnels:          tunnels,
 		TrafficTimeline:  timeline,
+		LiveMetrics:      liveMetrics,
 	})
 }
 

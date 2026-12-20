@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
@@ -589,8 +590,12 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 	if menuPath := strings.TrimSpace(opts.MenuScriptPath); menuPath != "" {
 		if st, err := os.Stat(menuPath); err == nil && !st.IsDir() {
 			if menuName, ok := menuByBinary[opts.BinaryName]; ok {
-				menuURL := fmt.Sprintf("%s/%s/%s", baseURL, strings.TrimSpace(opts.TargetVersion), menuName)
-				_ = updateMenuScript(ctx, client, menuURL, menuPath)
+				if sums, cErr := FetchChecksums(ctx, client, baseURL, opts.TargetVersion); cErr == nil {
+					if menuSHA := strings.TrimSpace(sums[menuName]); menuSHA != "" {
+						menuURL := fmt.Sprintf("%s/%s/%s", baseURL, strings.TrimSpace(opts.TargetVersion), menuName)
+						_ = UpdateMenuScriptVerified(ctx, client, menuURL, menuPath, menuSHA)
+					}
+				}
 			}
 		}
 	}
@@ -599,14 +604,18 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 	return nil
 }
 
-func updateMenuScript(ctx context.Context, client *http.Client, menuURL, menuPath string) error {
+func UpdateMenuScriptVerified(ctx context.Context, client *http.Client, menuURL, menuPath, expectedSHA256 string) error {
+	cleanExpected, err := ValidateSHA256(expectedSHA256)
+	if err != nil {
+		return fmt.Errorf("menu script checksum required: %w", err)
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, menuURL, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "MixGate-Updater/0.4.1")
+	req.Header.Set("User-Agent", "MixGate-Updater/0.6.0")
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -621,6 +630,11 @@ func updateMenuScript(ctx context.Context, client *http.Client, menuURL, menuPat
 	}
 	if !strings.HasPrefix(string(data), "#!/") {
 		return errors.New("invalid menu script header")
+	}
+	sum := sha256.Sum256(data)
+	actualHex := hex.EncodeToString(sum[:])
+	if subtle.ConstantTimeCompare([]byte(actualHex), []byte(cleanExpected)) != 1 {
+		return fmt.Errorf("menu script sha256 mismatch: expected %s got %s", cleanExpected, actualHex)
 	}
 	tmpFile, err := os.CreateTemp(filepath.Dir(menuPath), ".mixgate-menu-*.tmp")
 	if err != nil {

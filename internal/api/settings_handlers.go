@@ -2,21 +2,46 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"mixgate/internal/crypto"
+	"mixgate/internal/database"
+	"mixgate/internal/middleware"
 	"mixgate/internal/models"
+	"mixgate/internal/nginxmgr"
 	"mixgate/internal/nodeagent/xray"
 	"mixgate/internal/subserver"
+)
+
+var (
+	validPanelPathSegmentRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{2,48}$`)
+	reservedPanelPaths      = map[string]bool{
+		"api":     true,
+		"sub":     true,
+		"assets":  true,
+		"agent":   true,
+		"health":  true,
+		"version": true,
+		"login":   true,
+		"logout":  true,
+		"static":  true,
+		"public":  true,
+		"ws":      true,
+	}
 )
 
 type updateSettingsRequest struct {
 	PanelDomain              string  `json:"panel_domain"`
 	SubDomain                string  `json:"sub_domain"`
+	StrictDomainLock         *bool   `json:"strict_domain_lock"`
 	PanelPort                int     `json:"panel_port"`
 	SubPort                  int     `json:"sub_port"`
 	GlobalDNS                string  `json:"global_dns"`
@@ -39,6 +64,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 
 	panelDomain := s.store.GetSettingOrDefault(ctx, "panel_domain", s.cfg.PanelDomain)
 	subDomain := s.store.GetSettingOrDefault(ctx, "sub_domain", s.cfg.SubDomain)
+	strictDomainLock := strings.EqualFold(s.store.GetSettingOrDefault(ctx, "strict_domain_lock", "false"), "true")
+	panelPath := middleware.BasePathFromContext(ctx)
+	if authAdmin, ok := middleware.AuthAdminFromContext(ctx); ok && authAdmin.CustomPath != "" {
+		panelPath = authAdmin.CustomPath
+	}
 	panelPortStr := s.store.GetSettingOrDefault(ctx, "panel_port", strconv.Itoa(s.cfg.PanelPort))
 	subPortStr := s.store.GetSettingOrDefault(ctx, "sub_port", strconv.Itoa(s.cfg.SubPort))
 	globalDNS := s.store.GetSettingOrDefault(ctx, "global_dns", "1.1.1.1, 8.8.8.8")
@@ -73,6 +103,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	settings := models.PanelSettings{
 		PanelDomain:              panelDomain,
 		SubDomain:                subDomain,
+		StrictDomainLock:         strictDomainLock,
+		PanelPath:                panelPath,
 		EffectiveSubHost:         effectiveHost,
 		EffectiveSubURL:          effectiveURL,
 		PanelPort:                panelPort,
@@ -124,6 +156,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		"global_dns":    strings.TrimSpace(req.GlobalDNS),
 		"panel_enabled": strconv.FormatBool(req.PanelEnabled),
 		"sub_theme":     subserver.NormalizeTheme(req.SubTheme),
+	}
+	if req.StrictDomainLock != nil {
+		updates["strict_domain_lock"] = strconv.FormatBool(*req.StrictDomainLock)
 	}
 	if req.SubBrandTitle != nil {
 		updates["sub_brand_title"] = strings.TrimSpace(*req.SubBrandTitle)
@@ -413,4 +448,157 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		"logs":  logs,
 		"total": total,
 	})
+}
+
+type applyNginxRequest struct {
+	PanelDomain      string `json:"panel_domain"`
+	SubDomain        string `json:"sub_domain"`
+	StrictDomainLock *bool  `json:"strict_domain_lock"`
+	DryRun           bool   `json:"dry_run"`
+}
+
+func (s *Server) handleApplyNginxSettings(w http.ResponseWriter, r *http.Request) {
+	var req applyNginxRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx := r.Context()
+	panelDomain := strings.TrimSpace(req.PanelDomain)
+	if panelDomain == "" {
+		panelDomain = strings.TrimSpace(s.store.GetSettingOrDefault(ctx, "panel_domain", s.cfg.PanelDomain))
+	}
+	subDomain := strings.TrimSpace(req.SubDomain)
+	if subDomain == "" {
+		subDomain = strings.TrimSpace(s.store.GetSettingOrDefault(ctx, "sub_domain", s.cfg.SubDomain))
+	}
+	strictLock := true
+	if req.StrictDomainLock != nil {
+		strictLock = *req.StrictDomainLock
+	} else if panelDomain == "" && subDomain == "" {
+		strictLock = false
+	}
+
+	panelPort, _ := strconv.Atoi(s.store.GetSettingOrDefault(ctx, "panel_port", strconv.Itoa(s.cfg.PanelPort)))
+	if panelPort <= 0 {
+		panelPort = s.cfg.PanelPort
+	}
+	subPort, _ := strconv.Atoi(s.store.GetSettingOrDefault(ctx, "sub_port", strconv.Itoa(s.cfg.SubPort)))
+	if subPort <= 0 {
+		subPort = s.cfg.SubPort
+	}
+
+	res, err := nginxmgr.ApplyNginxConfig(ctx, nginxmgr.Config{
+		PanelDomain:      panelDomain,
+		SubDomain:        subDomain,
+		PanelPort:        panelPort,
+		SubPort:          subPort,
+		StrictDomainLock: strictLock,
+	}, s.cfg.PublicIP, req.DryRun)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":  err.Error(),
+			"result": res,
+		})
+		return
+	}
+
+	if !req.DryRun && res.Applied {
+		_ = s.store.SetSetting(ctx, "panel_domain", panelDomain, false)
+		_ = s.store.SetSetting(ctx, "sub_domain", subDomain, false)
+		_ = s.store.SetSetting(ctx, "strict_domain_lock", strconv.FormatBool(strictLock), false)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result": res,
+	})
+}
+
+type updatePanelPathRequest struct {
+	PanelPath string `json:"panel_path"`
+}
+
+func (s *Server) handleUpdatePanelPath(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok || admin.Role != models.RoleSuperAdmin {
+		writeError(w, http.StatusForbidden, "super admin privileges required")
+		return
+	}
+
+	var req updatePanelPathRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	segment := strings.TrimSpace(req.PanelPath)
+	segment = strings.TrimPrefix(segment, "/")
+	segment = strings.TrimSuffix(segment, "/")
+	if !validPanelPathSegmentRe.MatchString(segment) {
+		writeError(w, http.StatusBadRequest, "panel_path must be 3-49 alphanumeric, underscore, or hyphen characters starting with alphanumeric")
+		return
+	}
+	if reservedPanelPaths[strings.ToLower(segment)] {
+		writeError(w, http.StatusBadRequest, "panel_path uses a reserved system prefix")
+		return
+	}
+
+	newPath := "/" + segment
+	if existing, err := s.store.GetAdminByCustomPath(r.Context(), newPath); err == nil && existing != nil && existing.ID != admin.ID {
+		writeError(w, http.StatusConflict, "panel_path is already assigned to another admin")
+		return
+	} else if err != nil && !errors.Is(err, database.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, "failed to verify panel_path uniqueness")
+		return
+	}
+
+	oldPath := admin.CustomPath
+	admin.CustomPath = newPath
+	if err := s.store.UpdateAdmin(r.Context(), admin); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to persist panel_path")
+		return
+	}
+	_ = s.store.SetSetting(r.Context(), "super_admin_panel_path", newPath, false)
+	_ = upsertConfigEnvVar("/etc/mixgate/config.env", "MIXGATE_PANEL_PATH", newPath)
+
+	if token, err := s.authMgr.IssueToken(admin); err == nil {
+		if oldPath != "" && oldPath != newPath {
+			s.authMgr.ClearSessionCookie(w, oldPath)
+			s.authMgr.ClearCSRFCookie(w, oldPath)
+		}
+		s.authMgr.SetSessionCookie(w, token, newPath)
+		if csrfTok, cErr := crypto.RandomTokenHex(24); cErr == nil {
+			s.authMgr.SetCSRFCookie(w, csrfTok, newPath)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"panel_path": newPath,
+	})
+}
+
+func upsertConfigEnvVar(filePath, key, value string) error {
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	prefix := key + "="
+	replaced := false
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			lines[i] = prefix + value
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		lines = append(lines, prefix+value)
+	}
+	content := strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
+	tmp := filePath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filePath)
 }

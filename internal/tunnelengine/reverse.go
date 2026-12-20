@@ -265,7 +265,7 @@ func (r *reverseRunner) listenCarrierForMode(mode string, port int) (net.Listene
 			return nil, err
 		}
 		if r.cfg.ObfsTLS {
-			tlsCfg, terr := loadOrGenerateTLSConfig(r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI, nil)
+			tlsCfg, terr := loadOrGenerateTLSConfigWithPEM(r.cfg.TLSCertPEM, r.cfg.TLSKeyPEM, r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI, nil)
 			if terr != nil {
 				_ = ln.Close()
 				return nil, terr
@@ -278,16 +278,16 @@ func (r *reverseRunner) listenCarrierForMode(mode string, port int) (net.Listene
 		if err != nil {
 			return nil, err
 		}
-		tlsCfg, terr := loadOrGenerateTLSConfig(r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI, nil)
+		tlsCfg, terr := loadOrGenerateTLSConfigWithPEM(r.cfg.TLSCertPEM, r.cfg.TLSKeyPEM, r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI, nil)
 		if terr != nil {
 			_ = ln.Close()
 			return nil, terr
 		}
 		return tls.NewListener(ln, tlsCfg), nil
 	case "ws", "wsmux":
-		return listenWebSocketWithTLS(addr, resolveWSPath(r.cfg), false, "", "", r.cfg.SNI)
+		return listenWebSocketWithTLS(addr, resolveWSPath(r.cfg), false, "", "", "", "", r.cfg.SNI)
 	case "wss", "wssmux":
-		return listenWebSocketWithTLS(addr, resolveWSPath(r.cfg), true, r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI)
+		return listenWebSocketWithTLS(addr, resolveWSPath(r.cfg), true, r.cfg.TLSCertPEM, r.cfg.TLSKeyPEM, r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI)
 	case "udp_kcp":
 		block, err := kcpCryptBlock(r.cfg.PSK)
 		if err != nil {
@@ -322,11 +322,11 @@ func (r *reverseRunner) dialCarrierForMode(mode string, port int) (net.Conn, str
 	switch mode {
 	case "tcp", "tcpmux":
 		if r.cfg.ObfsTLS {
-			c, dErr := tls.DialWithDialer(dialer, "tcp", target, &tls.Config{
-				MinVersion:         tls.VersionTLS13,
-				InsecureSkipVerify: true,
-				ServerName:         r.cfg.SNI,
-			})
+			tlsCfg, tErr := BuildTunnelClientTLSConfig(r.cfg, nil)
+			if tErr != nil {
+				return nil, target, tErr
+			}
+			c, dErr := tls.DialWithDialer(dialer, "tcp", target, tlsCfg)
 			return c, target, dErr
 		}
 		c, dErr := dialer.DialContext(r.ctx, "tcp", target)
@@ -336,17 +336,21 @@ func (r *reverseRunner) dialCarrierForMode(mode string, port int) (net.Conn, str
 		tuneTCPConn(c, r.preset.NoDelay, r.preset.SockBufBytes)
 		return c, target, nil
 	case "stealth":
-		c, dErr := tls.DialWithDialer(dialer, "tcp", target, &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			InsecureSkipVerify: true,
-			ServerName:         r.cfg.SNI,
-		})
+		tlsCfg, tErr := BuildTunnelClientTLSConfig(r.cfg, nil)
+		if tErr != nil {
+			return nil, target, tErr
+		}
+		c, dErr := tls.DialWithDialer(dialer, "tcp", target, tlsCfg)
 		return c, target, dErr
 	case "ws", "wsmux":
-		c, dErr := dialWebSocketWithSNI(r.ctx, target, resolveWSPath(r.cfg), false, r.cfg.SNI)
+		c, dErr := dialWebSocketWithTLSConfig(r.ctx, target, resolveWSPath(r.cfg), false, r.cfg.SNI, nil)
 		return c, target, dErr
 	case "wss", "wssmux":
-		c, dErr := dialWebSocketWithSNI(r.ctx, target, resolveWSPath(r.cfg), true, r.cfg.SNI)
+		tlsCfg, tErr := BuildTunnelClientTLSConfig(r.cfg, []string{"http/1.1"})
+		if tErr != nil {
+			return nil, target, tErr
+		}
+		c, dErr := dialWebSocketWithTLSConfig(r.ctx, target, resolveWSPath(r.cfg), true, r.cfg.SNI, tlsCfg)
 		return c, target, dErr
 	case "udp_kcp":
 		block, bErr := kcpCryptBlock(r.cfg.PSK)

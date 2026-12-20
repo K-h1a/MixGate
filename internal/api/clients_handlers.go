@@ -810,28 +810,25 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 			baseCIDR = "10.66.66.1/24"
 		}
 		usedIPs := collectUsedWGIPs(existing)
-		peers := make([]wg.PeerKeypair, 0, maxDevices)
-		for i := 0; i < maxDevices; i++ {
-			priv, pub, psk, err := generateWireGuardKeypair()
-			if err != nil {
-				return "", err
-			}
-			ip := allocateNextIP(baseCIDR, usedIPs)
-			usedIPs[ip] = true
-			peers = append(peers, wg.PeerKeypair{
-				DeviceName:   fmt.Sprintf("device-%d", i+1),
-				PrivateKey:   priv,
-				PublicKey:    pub,
-				PresharedKey: psk,
-				AssignedIP:   ip,
-			})
+		priv, pub, psk, err := generateWireGuardKeypair()
+		if err != nil {
+			return "", err
+		}
+		ip := allocateNextIP(baseCIDR, usedIPs)
+		usedIPs[ip] = true
+		peer := wg.PeerKeypair{
+			DeviceName:   "device-1",
+			PrivateKey:   priv,
+			PublicKey:    pub,
+			PresharedKey: psk,
+			AssignedIP:   ip,
 		}
 		cfg := wg.ClientConfig{
-			PublicKey:    peers[0].PublicKey,
-			PrivateKey:   peers[0].PrivateKey,
-			PresharedKey: peers[0].PresharedKey,
-			AssignedIP:   peers[0].AssignedIP,
-			Peers:        peers,
+			PublicKey:    peer.PublicKey,
+			PrivateKey:   peer.PrivateKey,
+			PresharedKey: peer.PresharedKey,
+			AssignedIP:   peer.AssignedIP,
+			Peers:        []wg.PeerKeypair{peer},
 		}
 		raw, err := json.Marshal(cfg)
 		return string(raw), err
@@ -1043,8 +1040,8 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 		if mtu <= 0 {
 			mtu = 1420
 		}
-		peers := cc.Peers
-		if len(peers) == 0 && cc.PrivateKey != "" {
+		var peers []wg.PeerKeypair
+		if cc.PrivateKey != "" && cc.AssignedIP != "" {
 			peers = []wg.PeerKeypair{{
 				DeviceName:   "device-1",
 				PrivateKey:   cc.PrivateKey,
@@ -1052,6 +1049,8 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 				PresharedKey: cc.PresharedKey,
 				AssignedIP:   cc.AssignedIP,
 			}}
+		} else if len(cc.Peers) > 0 {
+			peers = []wg.PeerKeypair{cc.Peers[0]}
 		}
 		for _, p := range peers {
 			var b strings.Builder
@@ -1270,7 +1269,12 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
 		var cc mtproto.ClientConfig
 		_ = json.Unmarshal([]byte(client.ConfigJSON), &cc)
-		secret := firstNonEmpty(settings.Secret, cc.Secret)
+		secret := strings.ToLower(strings.TrimSpace(firstNonEmpty(settings.Secret, cc.Secret)))
+		if secret == "" && strings.TrimSpace(settings.BareSecret) != "" {
+			if built, bErr := mtproto.BuildFakeTLSSecret(settings.BareSecret, firstNonEmpty(settings.FakeTLSDomain, settings.DecoyDomain, "cloudflare.com")); bErr == nil {
+				secret = built
+			}
+		}
 		serverHost := host
 		if hostCfg == nil {
 			serverHost = firstNonEmpty(settings.PublicIPv4, host)

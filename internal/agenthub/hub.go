@@ -58,6 +58,15 @@ func (a *agentConn) close() {
 	_ = a.ws.Close()
 }
 
+type nodeLiveMetric struct {
+	RxRate         int64
+	TxRate         int64
+	TCPConnections int
+	UDPConnections int
+	OnlineClients  int
+	UpdatedAt      time.Time
+}
+
 type Hub struct {
 	store    *database.Store
 	ca       *pki.CA
@@ -66,6 +75,10 @@ type Hub struct {
 
 	mu    sync.RWMutex
 	conns map[int64]*agentConn
+
+	metricsMu   sync.RWMutex
+	nodeMetrics map[int64]nodeLiveMetric
+	metricsRing []models.TrafficPoint
 
 	probeMu              sync.Mutex
 	probeWaiters         map[string]chan ProbeRealityResponsePayload
@@ -98,6 +111,8 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 			CheckOrigin:     func(r *http.Request) bool { return true },
 		},
 		conns:                make(map[int64]*agentConn),
+		nodeMetrics:          make(map[int64]nodeLiveMetric),
+		metricsRing:          make([]models.TrafficPoint, 0, 60),
 		probeWaiters:         make(map[string]chan ProbeRealityResponsePayload),
 		outboundWaiters:      make(map[string]chan TestOutboundResponsePayload),
 		networkWaiters:       make(map[string]chan ProbeNetworkResponsePayload),
@@ -873,6 +888,24 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 		if eng == "" {
 			eng = "native"
 		}
+		tlsCertPEM := ""
+		tlsKeyPEM := ""
+		tlsFingerprint := strings.ToLower(strings.TrimSpace(t.Config.TLSCertFingerprint))
+		if strings.TrimSpace(t.Config.TLSCertPath) == "" {
+			if t.Config.TLSCertPEM == "" || t.Config.TLSKeyPEM == "" || tlsFingerprint == "" {
+				if cPEM, kPEM, fp, gErr := pki.GenerateSelfSignedTunnelCert(t.Config.SNI); gErr == nil {
+					t.Config.TLSCertPEM = cPEM
+					t.Config.TLSKeyPEM = kPEM
+					t.Config.TLSCertFingerprint = fp
+					tlsFingerprint = fp
+					_, _ = h.store.UpdateTunnel(ctx, &t)
+				}
+			}
+			if role == "iran" {
+				tlsCertPEM = t.Config.TLSCertPEM
+				tlsKeyPEM = t.Config.TLSKeyPEM
+			}
+		}
 		items = append(items, SyncTunnelItem{
 			TunnelID:          t.ID,
 			Name:              t.Name,
@@ -902,9 +935,13 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 			FallbackMode:      t.Config.FallbackMode,
 			NoisePrivateKey:   t.Config.NoisePrivateKey,
 			NoisePublicKey:    t.Config.NoisePublicKey,
-			TLSCertPath:       t.Config.TLSCertPath,
-			TLSKeyPath:        t.Config.TLSKeyPath,
-			SNI:               t.Config.SNI,
+			TLSCertPath:        t.Config.TLSCertPath,
+			TLSKeyPath:         t.Config.TLSKeyPath,
+			TLSCertPEM:         tlsCertPEM,
+			TLSKeyPEM:          tlsKeyPEM,
+			TLSCertFingerprint: tlsFingerprint,
+			PeerFingerprint:    tlsFingerprint,
+			SNI:                t.Config.SNI,
 			AggressivePool:    t.Config.AggressivePool,
 			MuxVersion:        t.Config.MuxVersion,
 			MuxFrameSize:      t.Config.MuxFrameSize,
@@ -1298,6 +1335,77 @@ func (h *Hub) applyTunnelTelemetry(ctx context.Context, item TunnelTelemetryItem
 	}
 }
 
+func (h *Hub) recordClusterMetrics(nodeID int64, rxRate, txRate int64, tcpConns, udpConns, onlineClients int) {
+	now := time.Now().UTC()
+	h.metricsMu.Lock()
+	defer h.metricsMu.Unlock()
+
+	h.nodeMetrics[nodeID] = nodeLiveMetric{
+		RxRate:         rxRate,
+		TxRate:         txRate,
+		TCPConnections: tcpConns,
+		UDPConnections: udpConns,
+		OnlineClients:  onlineClients,
+		UpdatedAt:      now,
+	}
+
+	var totalRx, totalTx int64
+	var totalTCP, totalUDP, totalOnline int
+	for id, m := range h.nodeMetrics {
+		if now.Sub(m.UpdatedAt) > 2*time.Minute {
+			delete(h.nodeMetrics, id)
+			continue
+		}
+		totalRx += m.RxRate
+		totalTx += m.TxRate
+		totalTCP += m.TCPConnections
+		totalUDP += m.UDPConnections
+		totalOnline += m.OnlineClients
+	}
+
+	pt := models.TrafficPoint{
+		Timestamp:      now.Format(time.RFC3339),
+		RxBytes:        totalRx,
+		TxBytes:        totalTx,
+		OnlineClients:  totalOnline,
+		TCPConnections: totalTCP,
+		UDPConnections: totalUDP,
+	}
+	h.metricsRing = append(h.metricsRing, pt)
+	if len(h.metricsRing) > 60 {
+		h.metricsRing = h.metricsRing[len(h.metricsRing)-60:]
+	}
+}
+
+func (h *Hub) ClusterConnections() (tcp int, udp int) {
+	now := time.Now().UTC()
+	h.metricsMu.RLock()
+	defer h.metricsMu.RUnlock()
+	for _, m := range h.nodeMetrics {
+		if now.Sub(m.UpdatedAt) <= 2*time.Minute {
+			tcp += m.TCPConnections
+			udp += m.UDPConnections
+		}
+	}
+	return tcp, udp
+}
+
+func (h *Hub) MetricsTimeline(limit int) []models.TrafficPoint {
+	h.metricsMu.RLock()
+	defer h.metricsMu.RUnlock()
+	n := len(h.metricsRing)
+	if n == 0 {
+		return []models.TrafficPoint{}
+	}
+	start := 0
+	if limit > 0 && n > limit {
+		start = n - limit
+	}
+	out := make([]models.TrafficPoint, n-start)
+	copy(out, h.metricsRing[start:])
+	return out
+}
+
 func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPayload) {
 	if strings.TrimSpace(hb.AgentArch) != "" {
 		h.mu.Lock()
@@ -1321,6 +1429,8 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 		delete(h.updateTrackers, nodeID)
 		h.updateMu.Unlock()
 	}
+
+	h.recordClusterMetrics(nodeID, hb.NetRxRate, hb.NetTxRate, hb.TCPConnections, hb.UDPConnections, hb.ActiveConnections)
 
 	_ = h.store.UpdateNodeTelemetryFull(
 		ctx,

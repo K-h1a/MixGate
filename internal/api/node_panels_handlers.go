@@ -77,8 +77,8 @@ func normalizeNodePanelInput(req *nodePanelRequest) error {
 	if req.PanelType != models.PanelTypeMixGate && req.PanelType != models.PanelType3xUI {
 		return errors.New("panel_type must be 'mixgate' or '3xui'")
 	}
-	if req.BaseURL == "" {
-		return errors.New("base_url is required")
+	if err := mixgatefed.ValidateRemotePanelURL(req.BaseURL); err != nil {
+		return err
 	}
 	if req.TLSMode == "" {
 		req.TLSMode = models.TLSModeVerify

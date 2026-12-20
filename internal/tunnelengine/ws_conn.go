@@ -98,17 +98,17 @@ type wsListener struct {
 }
 
 func listenWebSocket(addr, path string, useTLS bool) (net.Listener, error) {
-	return listenWebSocketWithTLS(addr, path, useTLS, "", "", "")
+	return listenWebSocketWithTLS(addr, path, useTLS, "", "", "", "", "")
 }
 
-func listenWebSocketWithTLS(addr, path string, useTLS bool, certPath, keyPath, sni string) (net.Listener, error) {
+func listenWebSocketWithTLS(addr, path string, useTLS bool, certPEM, keyPEM, certPath, keyPath, sni string) (net.Listener, error) {
 	baseLn, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	ln := baseLn
 	if useTLS {
-		tlsCfg, terr := loadOrGenerateTLSConfig(certPath, keyPath, sni, []string{"http/1.1"})
+		tlsCfg, terr := loadOrGenerateTLSConfigWithPEM(certPEM, keyPEM, certPath, keyPath, sni, []string{"http/1.1"})
 		if terr != nil {
 			_ = baseLn.Close()
 			return nil, terr
@@ -180,10 +180,14 @@ func (w *wsListener) Addr() net.Addr {
 }
 
 func dialWebSocket(ctx context.Context, targetAddr, path string, useTLS bool) (net.Conn, error) {
-	return dialWebSocketWithSNI(ctx, targetAddr, path, useTLS, "")
+	return dialWebSocketWithTLSConfig(ctx, targetAddr, path, useTLS, "", nil)
 }
 
 func dialWebSocketWithSNI(ctx context.Context, targetAddr, path string, useTLS bool, sni string) (net.Conn, error) {
+	return dialWebSocketWithTLSConfig(ctx, targetAddr, path, useTLS, sni, nil)
+}
+
+func dialWebSocketWithTLSConfig(ctx context.Context, targetAddr, path string, useTLS bool, sni string, tlsCfg *tls.Config) (net.Conn, error) {
 	scheme := "ws"
 	if useTLS {
 		scheme = "wss"
@@ -195,11 +199,10 @@ func dialWebSocketWithSNI(ctx context.Context, targetAddr, path string, useTLS b
 		WriteBufferSize:  64 * 1024,
 	}
 	if useTLS {
-		dialer.TLSClientConfig = &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			InsecureSkipVerify: true,
-			ServerName:         sni,
+		if tlsCfg == nil {
+			return nil, errors.New("verified TLS config is required for wss tunnel dialer")
 		}
+		dialer.TLSClientConfig = tlsCfg
 	}
 	hdr := http.Header{}
 	hdr.Set("User-Agent", browserUserAgent)

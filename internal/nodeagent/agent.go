@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,9 +61,24 @@ type EnrollResponse struct {
 	MasterVersion string `json:"master_version,omitempty"`
 }
 
-func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost string, insecureSkipVerify bool) (*Config, error) {
+func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost, caCertPath, caPinSHA256 string) (*Config, error) {
 	if masterURL == "" || token == "" {
 		return nil, errors.New("master URL and enrollment token are required")
+	}
+	parsedMaster, err := pki.ValidateEnrollURL(masterURL)
+	if err != nil {
+		return nil, err
+	}
+	var caPEM []byte
+	if strings.TrimSpace(caCertPath) != "" {
+		caPEM, err = os.ReadFile(strings.TrimSpace(caCertPath))
+		if err != nil {
+			return nil, fmt.Errorf("read ca cert %s: %w", caCertPath, err)
+		}
+	}
+	enrollTLS, err := pki.BuildEnrollTLSConfig(caPEM, caPinSHA256)
+	if err != nil {
+		return nil, fmt.Errorf("init enrollment TLS config: %w", err)
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
@@ -80,10 +94,6 @@ func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost string
 		return nil, fmt.Errorf("write local private key: %w", err)
 	}
 
-	parsedMaster, err := url.Parse(strings.TrimRight(masterURL, "/"))
-	if err != nil {
-		return nil, fmt.Errorf("parse master URL: %w", err)
-	}
 	if advertiseHost == "" {
 		if h, err := os.Hostname(); err == nil && h != "" {
 			advertiseHost = h
@@ -102,10 +112,7 @@ func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost string
 	httpClient := &http.Client{
 		Timeout: 20 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: insecureSkipVerify,
-			},
+			TLSClientConfig: enrollTLS,
 		},
 	}
 
@@ -208,6 +215,9 @@ func NewAgent(dataDir string) (*Agent, error) {
 
 	xrayMgr := xray.NewManager(dataDir, xray.StealthBinaryPath(xray.DefaultStealthAlias), 10085)
 	tunMgr := tunnelengine.NewManager(dataDir)
+	if cfg.ControlPort > 0 {
+		tunMgr.SetReservedPorts(cfg.ControlPort)
+	}
 	if strings.TrimSpace(cfg.MasterHost) != "" && cfg.ControlPort > 0 {
 		masterControlBase := fmt.Sprintf("https://%s", net.JoinHostPort(strings.TrimSpace(cfg.MasterHost), fmt.Sprintf("%d", cfg.ControlPort)))
 		xrayMgr.SetMasterRelay(masterControlBase, tlsCfg)
@@ -268,7 +278,14 @@ func (a *Agent) Stop() {
 	a.tunnelMgr.StopAll()
 }
 
-func (a *Agent) ApplySyncState(state agenthub.SyncStatePayload) error {
+func (a *Agent) ApplySyncState(state agenthub.SyncStatePayload) (retErr error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			msg := fmt.Sprintf("sync state panic recovered: %v", rec)
+			a.recordError(msg)
+			retErr = errors.New(msg)
+		}
+	}()
 	raw, err := json.MarshalIndent(state, "", "  ")
 	if err == nil {
 		statePath := filepath.Join(a.dataDir, "state.json")
@@ -441,25 +458,22 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 				continue
 			}
 			_ = a.tunnelMgr.PersistState(tunState)
-			applyErr := a.tunnelMgr.Reconcile(tunState.Tunnels)
-			ack := agenthub.SyncAckPayload{
+			ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
 				Version: tunState.Version,
-				Success: applyErr == nil,
-			}
-			if applyErr != nil {
-				ack.Message = applyErr.Error()
-				a.recordError("tunnel: " + applyErr.Error())
-			}
-			ackRaw, _ := json.Marshal(ack)
+				Success: true,
+				Message: "tunnel reconcile queued",
+			})
 			_ = sendEnvelope(agenthub.Envelope{
 				Type:    agenthub.TypeSyncAck,
 				Seq:     tunState.Version,
 				Payload: ackRaw,
 			})
-			go func() {
-				time.Sleep(1500 * time.Millisecond)
+			a.tunnelMgr.EnqueueReconcile(tunState.Tunnels, func(applyErr error) {
+				if applyErr != nil {
+					a.recordError("tunnel: " + applyErr.Error())
+				}
 				_ = sendEnvelope(a.buildHeartbeatEnvelope())
-			}()
+			})
 		} else if env.Type == agenthub.TypeInstallEngine {
 			var instReq agenthub.InstallEngineRequestPayload
 			if err := json.Unmarshal(env.Payload, &instReq); err != nil {
@@ -702,6 +716,8 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		NetRxRate:         snap.NetRxRate,
 		NetTxRate:         snap.NetTxRate,
 		ActiveConnections: activeConns,
+		TCPConnections:    snap.TCPConnections,
+		UDPConnections:    snap.UDPConnections,
 		EngineStatus: models.NodeEngineStatus{
 			XrayRunning:    xraySt.Running,
 			XrayVersion:    xrayVer,
@@ -711,6 +727,8 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 			WGInterfaces:   wgSt.Interfaces,
 			WGPeers:        wgSt.Peers,
 			WGError:        wgSt.LastError,
+			MTProtoRunning: a.mtMgr.IsRunning(),
+			MTProtoError:   a.mtMgr.LastError(),
 			ActiveInbounds: activeInbounds,
 			UptimeSec:      snap.UptimeSec,
 			TunnelEngines:  a.tunnelMgr.DetectEngines(),

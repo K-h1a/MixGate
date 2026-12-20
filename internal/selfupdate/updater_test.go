@@ -55,6 +55,8 @@ func TestApplyUpdateSHA256VerificationAndAtomicSwap(t *testing.T) {
 	validSHA := hex.EncodeToString(sumBytes[:])
 	badSHA := strings.Repeat("a", 64)
 	menuPayload := []byte("#!/usr/bin/env bash\necho updated-menu\n")
+	menuSumBytes := sha256.Sum256(menuPayload)
+	menuSHA := hex.EncodeToString(menuSumBytes[:])
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -66,7 +68,7 @@ func TestApplyUpdateSHA256VerificationAndAtomicSwap(t *testing.T) {
 			_, _ = w.Write(menuPayload)
 		case "/v0.2.0/checksums.txt":
 			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprintf(w, "%s  node_mix-linux-amd64\n", validSHA)
+			_, _ = fmt.Fprintf(w, "%s  node_mix-linux-amd64\n%s  node_mix_menu.sh\n", validSHA, menuSHA)
 		default:
 			http.NotFound(w, r)
 		}

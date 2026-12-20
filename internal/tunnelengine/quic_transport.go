@@ -2,7 +2,6 @@ package tunnelengine
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -129,7 +128,7 @@ func (r *quicReverseRunner) isTrafficLimitReached() bool {
 }
 
 func (r *quicReverseRunner) startIranServer() error {
-	tlsCfg, err := loadOrGenerateTLSConfig(r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI, []string{quicALPN})
+	tlsCfg, err := loadOrGenerateTLSConfigWithPEM(r.cfg.TLSCertPEM, r.cfg.TLSKeyPEM, r.cfg.TLSCertPath, r.cfg.TLSKeyPath, r.cfg.SNI, []string{quicALPN})
 	if err != nil {
 		return fmt.Errorf("quic tls config: %w", err)
 	}
@@ -431,15 +430,10 @@ func (r *quicReverseRunner) startForeignClient() error {
 
 func (r *quicReverseRunner) maintainForeignQUIC(target string) {
 	backoff := 200 * time.Millisecond
-	sni := r.cfg.SNI
-	if sni == "" {
-		sni = "cdn-edge.cloudflare-dns.com"
-	}
-	tlsCfg := &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: true,
-		ServerName:         sni,
-		NextProtos:         []string{quicALPN},
+	tlsCfg, tlsErr := BuildTunnelClientTLSConfig(r.cfg, []string{quicALPN})
+	if tlsErr != nil {
+		r.stats.setError(FormatDialError("udp_quic", target, tlsErr))
+		return
 	}
 
 	for {

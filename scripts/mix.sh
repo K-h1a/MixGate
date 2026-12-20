@@ -416,6 +416,22 @@ option_debugger() {
   journalctl -u "${SERVICE_NAME}" -n 50 --no-pager || true
 }
 
+option_disable_domain_lock() {
+  log_info "Disabling strict domain lock and removing MixGate Nginx site..."
+  rm -f /etc/nginx/sites-enabled/mixgate.conf
+  if command -v nginx >/dev/null 2>&1; then
+    nginx -t >/dev/null 2>&1 && (systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null || true)
+  fi
+  if [[ -f "${DATA_DIR}/mixgate.db" ]] && command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "${DATA_DIR}/mixgate.db" "INSERT OR REPLACE INTO settings (key, value, is_secret) VALUES ('strict_domain_lock', 'false', 0);" 2>/dev/null || true
+  fi
+  if [[ -x "${BIN_PATH}" ]]; then
+    "${BIN_PATH}" set-setting strict_domain_lock false >/dev/null 2>&1 || true
+  fi
+  systemctl restart "${SERVICE_NAME}" 2>/dev/null || true
+  log_ok "Strict domain lock disabled. Direct IP:port panel access restored."
+}
+
 option_uninstall() {
   read -r -p "Are you sure you want to uninstall MixGate Master Panel? [y/N]: " confirm
   if [[ "${confirm}" != "y" && "${confirm}" != "Y" ]]; then
@@ -470,6 +486,7 @@ show_menu() {
   printf " 11) Restart Panel\n"
   printf " 12) Debugger\n"
   printf " 13) Uninstall Panel\n"
+  printf " 14) Disable Domain Lock / Reset to IP Access\n"
   printf "  0) Exit\n"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
 }
@@ -478,7 +495,7 @@ main() {
   require_root
   while true; do
     show_menu
-    read -r -p "Select an option [0-13]: " choice || exit 0
+    read -r -p "Select an option [0-14]: " choice || exit 0
     case "${choice}" in
       1) option_install_update ;;
       2) option_change_version ;;
@@ -493,6 +510,7 @@ main() {
       11) option_restart_service ;;
       12) option_debugger ;;
       13) option_uninstall ;;
+      14) option_disable_domain_lock ;;
       0) exit 0 ;;
       *) log_warn "Invalid choice." ;;
     esac

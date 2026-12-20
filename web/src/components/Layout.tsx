@@ -6,6 +6,7 @@ import {
   ArrowRightLeft,
   ArrowUpFromLine,
   BookOpen,
+  Bot,
   GitBranch,
   Globe,
   Languages,
@@ -42,7 +43,7 @@ interface NavItemDef {
 }
 
 interface NavGroupDef {
-  groupKey: 'overview' | 'access' | 'networking' | 'infrastructure' | 'system';
+  groupKey: 'overview' | 'management' | 'network' | 'administration' | 'system';
   items: NavItemDef[];
 }
 
@@ -52,33 +53,34 @@ const navGroups: NavGroupDef[] = [
     items: [{ key: 'info', to: '/', icon: Activity, end: true }],
   },
   {
-    groupKey: 'access',
+    groupKey: 'management',
     items: [
+      { key: 'client', to: '/clients', icon: Users, end: false },
       { key: 'inbound', to: '/inbounds', icon: ArrowDownToLine, end: false },
       { key: 'hosts', to: '/hosts', icon: Globe, end: false },
-      { key: 'client', to: '/clients', icon: Users, end: false },
     ],
   },
   {
-    groupKey: 'networking',
+    groupKey: 'network',
     items: [
       { key: 'tunnels', to: '/tunnels', icon: Network, end: false },
+      { key: 'nodes', to: '/nodes', icon: Server, end: false },
       { key: 'outbound', to: '/outbounds', icon: ArrowUpFromLine, end: false },
       { key: 'routing', to: '/routing', icon: GitBranch, end: false },
     ],
   },
   {
-    groupKey: 'infrastructure',
+    groupKey: 'administration',
     items: [
-      { key: 'nodes', to: '/nodes', icon: Server, end: false },
-      { key: 'migration', to: '/migration', icon: ArrowRightLeft, end: false },
       { key: 'admins', to: '/admins', icon: UserCog, end: false },
+      { key: 'migration', to: '/migration', icon: ArrowRightLeft, end: false },
     ],
   },
   {
     groupKey: 'system',
     items: [
       { key: 'settings', to: '/settings', icon: Settings, end: false },
+      { key: 'bot', to: '/bot', icon: Bot, end: false },
       { key: 'docs', to: '/api-docs', icon: BookOpen, end: false },
     ],
   },
@@ -200,7 +202,7 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
   );
 
   return (
-    <div className="flex min-h-screen text-ink">
+    <div className="flex min-h-screen w-full max-w-full overflow-x-hidden text-ink">
       <aside className="hidden w-[276px] shrink-0 p-3 lg:block">
         <div className="glass-sidebar sticky top-3 h-[calc(100vh-24px)] overflow-hidden rounded-[24px]">
           {sidebarContent}
@@ -213,29 +215,30 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
             className="backdrop-fade fixed inset-0 bg-black/45 backdrop-blur-[10px]"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="glass-sidebar sheet-slide relative z-50 w-[252px] overflow-hidden rounded-[24px]">
+          <aside className="glass-sidebar sheet-slide relative z-50 w-[min(272px,calc(100vw-24px))] overflow-hidden rounded-[24px]">
             {sidebarContent}
           </aside>
         </div>
       )}
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
         <header className="sticky top-3 z-30 mx-3 mt-3 sm:mx-6">
-          <div className="glass-panel flex items-center justify-between rounded-[20px] px-4 py-2">
-            <div className="flex items-center gap-3">
+          <div className="glass-panel flex items-center justify-between gap-2 rounded-[20px] px-3 py-2 sm:px-4">
+            <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
               <button
                 type="button"
                 onClick={() => setMobileOpen(true)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-subtle text-inkSecondary hover:text-ink lg:hidden"
+                aria-label="Open menu"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-subtle text-inkSecondary hover:text-ink lg:hidden"
               >
                 <Menu className="h-4 w-4" />
               </button>
-              <div className="text-[16px] font-semibold tracking-[-0.025em] text-ink">
+              <div className="truncate text-[15px] font-semibold tracking-[-0.025em] text-ink sm:text-[16px]">
                 {activeNavItem ? t.nav[activeNavItem.key] : t.appName}
               </div>
             </div>
 
-            <div className="glass-pill inline-flex items-center gap-1 rounded-full p-1">
+            <div className="glass-pill inline-flex shrink-0 items-center gap-1 rounded-full p-1">
               <button
                 type="button"
                 onClick={toggleTheme}
@@ -263,7 +266,7 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 pt-5 sm:p-6">{children}</main>
+        <main className="mx-auto w-full min-w-0 max-w-[1440px] flex-1 p-3 pt-4 sm:p-6">{children}</main>
       </div>
     </div>
   );

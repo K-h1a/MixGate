@@ -5,12 +5,14 @@ package telemetry
 import "time"
 
 type Snapshot struct {
-	CPUUsage  float64
-	RAMUsage  float64
-	DiskUsage float64
-	NetRxRate int64
-	NetTxRate int64
-	UptimeSec int64
+	CPUUsage       float64
+	RAMUsage       float64
+	DiskUsage      float64
+	NetRxRate      int64
+	NetTxRate      int64
+	UptimeSec      int64
+	TCPConnections int
+	UDPConnections int
 }
 
 type Collector struct {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/pki"
 )
 
 func allocateFreeUDPPort(t *testing.T) int {
@@ -202,33 +203,44 @@ func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
 				carryTCP = false
 			}
 
+			certPEM, keyPEM, fp, certErr := pki.GenerateSelfSignedTunnelCert("cdn.example.com")
+			if certErr != nil {
+				t.Fatalf("GenerateSelfSignedTunnelCert: %v", certErr)
+			}
+
 			iranItem := agenthub.SyncTunnelItem{
-				TunnelID:       int64(idx + 1),
-				Name:           "tun-" + tc.name,
-				Role:           "iran",
-				Engine:         "native",
-				Mode:           tc.mode,
-				Protocol:       proto,
-				CarryTCP:       carryTCP,
-				CarryUDP:       true,
-				Preset:         tc.preset,
-				ListenPort:     listenPort,
-				TargetHost:     "127.0.0.1",
-				TargetPort:     tcpEchoPort,
-				TransportPort:  transportPort,
-				PeerHost:       "127.0.0.1",
-				MTU:            1280,
-				KeepaliveSec:   10,
-				HeartbeatSec:   10,
-				PSK:            psk,
-				MuxConns:       2,
-				ConnectionPool: 4,
-				ChannelSize:    64,
-				NoDelay:        true,
-				Enabled:        true,
+				TunnelID:           int64(idx + 1),
+				Name:               "tun-" + tc.name,
+				Role:               "iran",
+				Engine:             "native",
+				Mode:               tc.mode,
+				Protocol:           proto,
+				CarryTCP:           carryTCP,
+				CarryUDP:           true,
+				Preset:             tc.preset,
+				ListenPort:         listenPort,
+				TargetHost:         "127.0.0.1",
+				TargetPort:         tcpEchoPort,
+				TransportPort:      transportPort,
+				PeerHost:           "127.0.0.1",
+				MTU:                1280,
+				KeepaliveSec:       10,
+				HeartbeatSec:       10,
+				PSK:                psk,
+				MuxConns:           2,
+				ConnectionPool:     4,
+				ChannelSize:        64,
+				NoDelay:            true,
+				TLSCertPEM:         certPEM,
+				TLSKeyPEM:          keyPEM,
+				TLSCertFingerprint: fp,
+				SNI:                "cdn.example.com",
+				Enabled:            true,
 			}
 			foreignItem := iranItem
 			foreignItem.Role = "foreign"
+			foreignItem.TLSCertPEM = ""
+			foreignItem.TLSKeyPEM = ""
 
 			if err := iranMgr.Reconcile([]agenthub.SyncTunnelItem{iranItem}); err != nil {
 				t.Fatalf("iran reconcile: %v", err)

@@ -296,19 +296,21 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   });
 
   const data = infoQuery.data;
-  const masterVersion = data?.master_version ?? 'v0.4.0';
+  const masterVersion = data?.master_version ?? 'v0.6.0';
   const dbEngine = (data?.db_engine || 'sqlite').toLowerCase();
   const dbEngineLabel = dbEngine === 'postgres' || dbEngine === 'postgresql' ? 'PostgreSQL' : 'SQLite';
   const liveXrayVersion = data?.xray_version || '';
-  const chartData = useMemo(
-    () =>
-      (data?.traffic_timeline ?? []).map((pt) => ({
-        time: formatLocalTime(pt.timestamp),
-        rxKB: Number((pt.rx_bytes / 1024).toFixed(1)),
-        txKB: Number((pt.tx_bytes / 1024).toFixed(1)),
-      })),
-    [data?.traffic_timeline],
-  );
+  const chartData = useMemo(() => {
+    const source = (data?.live_metrics && data.live_metrics.length > 0 ? data.live_metrics : data?.traffic_timeline) ?? [];
+    return source.map((pt) => ({
+      time: formatLocalTime(pt.timestamp),
+      rxKB: Number((pt.rx_bytes / 1024).toFixed(1)),
+      txKB: Number((pt.tx_bytes / 1024).toFixed(1)),
+      tcp: pt.tcp_connections ?? 0,
+      udp: pt.udp_connections ?? 0,
+      online: pt.online_clients ?? 0,
+    }));
+  }, [data?.live_metrics, data?.traffic_timeline]);
 
   const allNodes = data?.nodes ?? [];
   const vpnNodes = useMemo(() => allNodes.filter((n) => n.node_role !== 'mixel'), [allNodes]);
@@ -740,74 +742,197 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
         })}
       </div>
 
-      <Card className="p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-ink">{t.info.trafficChartTitle}</h2>
-          <div className="flex items-center gap-4 text-xs text-inkMuted">
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#0A84FF]" />
-              {t.info.rxRate} (KB/s)
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#5E5CE6]" />
-              {t.info.txRate} (KB/s)
-            </span>
-          </div>
-        </div>
-        <div dir="ltr" className="h-60 w-full">
-          {chartData.length > 0 ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={chartData}>
-                <defs>
-                  <linearGradient id="rxGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#0A84FF" stopOpacity={0.28} />
-                    <stop offset="95%" stopColor="#0A84FF" stopOpacity={0.02} />
-                  </linearGradient>
-                  <linearGradient id="txGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#5E5CE6" stopOpacity={0.28} />
-                    <stop offset="95%" stopColor="#5E5CE6" stopOpacity={0.02} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke={isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'} />
-                <XAxis dataKey="time" stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={11} minTickGap={24} />
-                <YAxis stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={11} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: isDark ? 'rgba(28, 30, 38, 0.86)' : 'rgba(255, 255, 255, 0.88)',
-                    borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.10)',
-                    color: isDark ? '#f5f5f7' : '#1d1d1f',
-                    borderRadius: '1rem',
-                    backdropFilter: 'blur(20px)',
-                    fontSize: '12px',
-                  }}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="rxKB"
-                  name={`${t.info.rxRate} (KB/s)`}
-                  stroke="#0A84FF"
-                  strokeWidth={2}
-                  fill="url(#rxGrad)"
-                  isAnimationActive={false}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="txKB"
-                  name={`${t.info.txRate} (KB/s)`}
-                  stroke="#5E5CE6"
-                  strokeWidth={2}
-                  fill="url(#txGrad)"
-                  isAnimationActive={false}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          ) : (
-            <div className="flex h-full items-center justify-center text-xs text-inkMuted">
-              {t.noData}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <Card className="min-w-0 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-ink">{t.info.trafficChartTitle}</h2>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-inkMuted">
+              <span className="flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#0A84FF]" />
+                {t.info.rxRate}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#5E5CE6]" />
+                {t.info.txRate}
+              </span>
             </div>
-          )}
-        </div>
-      </Card>
+          </div>
+          <div dir="ltr" className="h-52 w-full sm:h-56">
+            {chartData.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={chartData}>
+                  <defs>
+                    <linearGradient id="rxGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#0A84FF" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="#0A84FF" stopOpacity={0.02} />
+                    </linearGradient>
+                    <linearGradient id="txGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#5E5CE6" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="#5E5CE6" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke={isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'} />
+                  <XAxis dataKey="time" stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} minTickGap={24} />
+                  <YAxis stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} width={38} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: isDark ? 'rgba(28, 30, 38, 0.86)' : 'rgba(255, 255, 255, 0.88)',
+                      borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.10)',
+                      color: isDark ? '#f5f5f7' : '#1d1d1f',
+                      borderRadius: '1rem',
+                      backdropFilter: 'blur(20px)',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="rxKB"
+                    name={`${t.info.rxRate} (KB/s)`}
+                    stroke="#0A84FF"
+                    strokeWidth={2}
+                    fill="url(#rxGrad)"
+                    isAnimationActive={false}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="txKB"
+                    name={`${t.info.txRate} (KB/s)`}
+                    stroke="#5E5CE6"
+                    strokeWidth={2}
+                    fill="url(#txGrad)"
+                    isAnimationActive={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="flex h-full items-center justify-center text-xs text-inkMuted">
+                {t.noData}
+              </div>
+            )}
+          </div>
+        </Card>
+
+        <Card className="min-w-0 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-ink">
+              {lang === 'fa' ? 'اتصالات فعال (TCP و UDP)' : 'Active Connections (TCP & UDP)'}
+            </h2>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-inkMuted">
+              <span className="flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#30D158]" />
+                TCP ({data?.tcp_connections ?? 0})
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#FF9F0A]" />
+                UDP ({data?.udp_connections ?? 0})
+              </span>
+            </div>
+          </div>
+          <div dir="ltr" className="h-52 w-full sm:h-56">
+            {chartData.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={chartData}>
+                  <defs>
+                    <linearGradient id="tcpGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#30D158" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="#30D158" stopOpacity={0.02} />
+                    </linearGradient>
+                    <linearGradient id="udpGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#FF9F0A" stopOpacity={0.28} />
+                      <stop offset="95%" stopColor="#FF9F0A" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke={isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'} />
+                  <XAxis dataKey="time" stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} minTickGap={24} />
+                  <YAxis stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} width={34} allowDecimals={false} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: isDark ? 'rgba(28, 30, 38, 0.86)' : 'rgba(255, 255, 255, 0.88)',
+                      borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.10)',
+                      color: isDark ? '#f5f5f7' : '#1d1d1f',
+                      borderRadius: '1rem',
+                      backdropFilter: 'blur(20px)',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="tcp"
+                    name="TCP"
+                    stroke="#30D158"
+                    strokeWidth={2}
+                    fill="url(#tcpGrad)"
+                    isAnimationActive={false}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="udp"
+                    name="UDP"
+                    stroke="#FF9F0A"
+                    strokeWidth={2}
+                    fill="url(#udpGrad)"
+                    isAnimationActive={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="flex h-full items-center justify-center text-xs text-inkMuted">
+                {t.noData}
+              </div>
+            )}
+          </div>
+        </Card>
+
+        <Card className="min-w-0 p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-ink">{t.info.onlineUsers}</h2>
+            <div className="flex items-center gap-2 text-[11px] text-inkMuted">
+              <span className="h-2.5 w-2.5 rounded-full bg-[#BF5AF2]" />
+              <span>{data?.online_users ?? 0}</span>
+            </div>
+          </div>
+          <div dir="ltr" className="h-52 w-full sm:h-56">
+            {chartData.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={chartData}>
+                  <defs>
+                    <linearGradient id="onlineGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#BF5AF2" stopOpacity={0.30} />
+                      <stop offset="95%" stopColor="#BF5AF2" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke={isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'} />
+                  <XAxis dataKey="time" stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} minTickGap={24} />
+                  <YAxis stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} width={34} allowDecimals={false} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: isDark ? 'rgba(28, 30, 38, 0.86)' : 'rgba(255, 255, 255, 0.88)',
+                      borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.10)',
+                      color: isDark ? '#f5f5f7' : '#1d1d1f',
+                      borderRadius: '1rem',
+                      backdropFilter: 'blur(20px)',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="online"
+                    name={t.info.onlineUsers}
+                    stroke="#BF5AF2"
+                    strokeWidth={2}
+                    fill="url(#onlineGrad)"
+                    isAnimationActive={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="flex h-full items-center justify-center text-xs text-inkMuted">
+                {t.noData}
+              </div>
+            )}
+          </div>
+        </Card>
+      </div>
 
       {tunnels.length > 0 && (
         <div className="space-y-3">

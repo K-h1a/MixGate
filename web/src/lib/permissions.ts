@@ -2,16 +2,17 @@ import type { Admin } from '../types';
 
 export type SectionKey =
   | 'info'
+  | 'client'
   | 'inbound'
   | 'hosts'
-  | 'client'
   | 'tunnels'
+  | 'nodes'
   | 'outbound'
   | 'routing'
-  | 'nodes'
-  | 'migration'
   | 'admins'
+  | 'migration'
   | 'settings'
+  | 'bot'
   | 'docs';
 
 export interface SectionDef {
@@ -22,16 +23,17 @@ export interface SectionDef {
 
 export const ALL_SECTIONS: SectionDef[] = [
   { key: 'info', path: '/', end: true },
+  { key: 'client', path: '/clients' },
   { key: 'inbound', path: '/inbounds' },
   { key: 'hosts', path: '/hosts' },
-  { key: 'client', path: '/clients' },
   { key: 'tunnels', path: '/tunnels' },
+  { key: 'nodes', path: '/nodes' },
   { key: 'outbound', path: '/outbounds' },
   { key: 'routing', path: '/routing' },
-  { key: 'nodes', path: '/nodes' },
-  { key: 'migration', path: '/migration' },
   { key: 'admins', path: '/admins' },
+  { key: 'migration', path: '/migration' },
   { key: 'settings', path: '/settings' },
+  { key: 'bot', path: '/bot' },
   { key: 'docs', path: '/api-docs' },
 ];
 
@@ -44,6 +46,7 @@ export function canAccessSection(admin: Admin, key: SectionKey): boolean {
     case 'admins':
     case 'migration':
     case 'settings':
+    case 'bot':
       return false;
     case 'info':
       return Boolean(p.can_view_stats);

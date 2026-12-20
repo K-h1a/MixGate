@@ -21,6 +21,7 @@ import (
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
 	"mixgate/internal/models"
+	"mixgate/internal/nginxmgr"
 	"mixgate/internal/panelpoller"
 	"mixgate/internal/pki"
 	"mixgate/internal/subserver"
@@ -122,8 +123,21 @@ func run() error {
 		activeTLS = tlsMgr.TLSConfig()
 	}
 
+	panelBindHost := cfg.PanelHost
+	subBindHost := cfg.SubHost
+	if store.GetSettingOrDefault(ctx, "strict_domain_lock", "false") == "true" {
+		if _, stErr := os.Stat(nginxmgr.DefaultSitesEnabled); stErr == nil {
+			if cfg.PanelDomain != "" && (panelBindHost == "" || panelBindHost == "0.0.0.0") {
+				panelBindHost = "127.0.0.1"
+			}
+			if cfg.SubDomain != "" && (subBindHost == "" || subBindHost == "0.0.0.0") {
+				subBindHost = "127.0.0.1"
+			}
+		}
+	}
+
 	panelHTTP := &http.Server{
-		Addr:              fmt.Sprintf("%s:%d", cfg.PanelHost, cfg.PanelPort),
+		Addr:              fmt.Sprintf("%s:%d", panelBindHost, cfg.PanelPort),
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -132,7 +146,7 @@ func run() error {
 	}
 
 	subSrv := subserver.New(subserver.Options{
-		Host:     cfg.SubHost,
+		Host:     subBindHost,
 		Port:     cfg.SubPort,
 		Store:    store,
 		Config:   cfg,

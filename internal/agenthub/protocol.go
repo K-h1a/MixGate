@@ -190,6 +190,8 @@ type HeartbeatPayload struct {
 	NetRxRate         int64                   `json:"net_rx_rate"`
 	NetTxRate         int64                   `json:"net_tx_rate"`
 	ActiveConnections int                     `json:"active_connections"`
+	TCPConnections    int                     `json:"tcp_connections"`
+	UDPConnections    int                     `json:"udp_connections"`
 	EngineStatus      models.NodeEngineStatus `json:"engine_status"`
 	UpdateStatus      *UpdateStatusPayload    `json:"update_status,omitempty"`
 	PeerStats         []PeerTrafficStat       `json:"peer_stats"`
@@ -227,9 +229,13 @@ type SyncTunnelItem struct {
 	FallbackMode      string `json:"fallback_mode,omitempty"`
 	NoisePrivateKey   string `json:"noise_private_key,omitempty"`
 	NoisePublicKey    string `json:"noise_public_key,omitempty"`
-	TLSCertPath       string `json:"tls_cert_path,omitempty"`
-	TLSKeyPath        string `json:"tls_key_path,omitempty"`
-	SNI               string `json:"sni,omitempty"`
+	TLSCertPath        string `json:"tls_cert_path,omitempty"`
+	TLSKeyPath         string `json:"tls_key_path,omitempty"`
+	TLSCertPEM         string `json:"tls_cert_pem,omitempty"`
+	TLSKeyPEM          string `json:"tls_key_pem,omitempty"`
+	TLSCertFingerprint string `json:"tls_cert_fingerprint,omitempty"`
+	PeerFingerprint    string `json:"peer_fingerprint,omitempty"`
+	SNI                string `json:"sni,omitempty"`
 	AggressivePool    bool   `json:"aggressive_pool,omitempty"`
 	MuxVersion        int    `json:"mux_version,omitempty"`
 	MuxFrameSize      int    `json:"mux_framesize,omitempty"`

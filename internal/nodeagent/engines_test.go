@@ -89,7 +89,7 @@ func TestWGReconcileAndFlappingDetector(t *testing.T) {
 		t.Fatalf("wg reconcile: %v", err)
 	}
 	spec, ok := drv.specs["wg0"]
-	if !ok || len(spec.Peers) != 2 || spec.Amnezia == nil || spec.Amnezia.Jc != 4 {
+	if !ok || len(spec.Peers) != 1 || spec.Amnezia == nil || spec.Amnezia.Jc != 4 {
 		t.Fatalf("unexpected reconciled wg spec: %+v", spec)
 	}
 

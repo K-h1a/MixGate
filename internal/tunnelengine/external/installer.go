@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	DefaultEnginesDir  = "/usr/local/lib/mixgate/engines"
-	DefaultGOSTVersion = "3.2.6"
+	DefaultEnginesDir     = "/usr/local/lib/mixgate/engines"
+	DefaultGOSTVersion    = "3.2.6"
+	DefaultRatholeVersion = "0.5.0"
 )
 
 var (
@@ -46,6 +47,7 @@ type InstallOptions struct {
 	MasterHTTPClient  *http.Client
 	GOARCH            string
 	AllowTestBaseURL  string
+	GitHubAPIBaseURL  string
 	StreamTimeout     time.Duration
 	StallTimeout      time.Duration
 	RetryBaseDelay    time.Duration
@@ -116,7 +118,7 @@ func RatholeAssetName(goarch string) (string, error) {
 	}
 	switch arch {
 	case "amd64":
-		return "rathole-x86_64-unknown-linux-musl.zip", nil
+		return "rathole-x86_64-unknown-linux-gnu.zip", nil
 	case "arm64":
 		return "rathole-aarch64-unknown-linux-musl.zip", nil
 	case "armv7":
@@ -144,13 +146,21 @@ func BuildEngineDownloadURL(ctx context.Context, engine, targetVer, goarch strin
 	}
 	eng := strings.ToLower(strings.TrimSpace(engine))
 	baseTest := ""
+	apiBase := "https://api.github.com"
 	var client *http.Client
 	if opts != nil {
 		baseTest = strings.TrimRight(strings.TrimSpace(opts.AllowTestBaseURL), "/")
+		if strings.TrimSpace(opts.GitHubAPIBaseURL) != "" {
+			apiBase = strings.TrimRight(strings.TrimSpace(opts.GitHubAPIBaseURL), "/")
+		}
 		client = opts.HTTPClient
 	}
 	if client == nil {
 		client = selfupdate.NewStreamingHTTPClient(nil)
+	}
+	mappedArch, archErr := selfupdate.MapArch(goarch)
+	if archErr != nil {
+		return "", "", fmt.Errorf("unsupported architecture for %s: %s", eng, goarch)
 	}
 
 	switch eng {
@@ -161,6 +171,9 @@ func BuildEngineDownloadURL(ctx context.Context, engine, targetVer, goarch strin
 		}
 		if baseTest != "" {
 			return baseTest + "/" + asset, "tar.gz", nil
+		}
+		if resolvedURL, resolvedArchType, rErr := ResolveGitHubReleaseAsset(ctx, client, apiBase, "Musixal/Backhaul", targetVer, "backhaul", mappedArch); rErr == nil && resolvedURL != "" {
+			return resolvedURL, resolvedArchType, nil
 		}
 		if targetVer != "" && !strings.EqualFold(targetVer, "latest") {
 			tag := ensureVPrefix(targetVer)
@@ -176,17 +189,25 @@ func BuildEngineDownloadURL(ctx context.Context, engine, targetVer, goarch strin
 		if baseTest != "" {
 			return baseTest + "/" + asset, "zip", nil
 		}
-		if targetVer != "" && !strings.EqualFold(targetVer, "latest") {
-			tag := ensureVPrefix(targetVer)
-			return fmt.Sprintf("https://github.com/rathole-org/rathole/releases/download/%s/%s", tag, asset), "zip", nil
+		if resolvedURL, resolvedArchType, rErr := ResolveGitHubReleaseAsset(ctx, client, apiBase, "rathole-org/rathole", targetVer, "rathole", mappedArch); rErr == nil && resolvedURL != "" {
+			return resolvedURL, resolvedArchType, nil
 		}
-		return "https://github.com/rathole-org/rathole/releases/latest/download/" + asset, "zip", nil
+		tag := ensureVPrefix(targetVer)
+		if tag == "" || strings.EqualFold(targetVer, "latest") {
+			tag = "v" + DefaultRatholeVersion
+		}
+		return fmt.Sprintf("https://github.com/rathole-org/rathole/releases/download/%s/%s", tag, asset), "zip", nil
 
 	case "gost":
+		if baseTest == "" {
+			if resolvedURL, resolvedArchType, rErr := ResolveGitHubReleaseAsset(ctx, client, apiBase, "go-gost/gost", targetVer, "gost", mappedArch); rErr == nil && resolvedURL != "" {
+				return resolvedURL, resolvedArchType, nil
+			}
+		}
 		ver := strings.TrimSpace(targetVer)
 		if ver == "" || strings.EqualFold(ver, "latest") {
 			if baseTest == "" {
-				if resolved, rErr := resolveLatestGitHubTag(ctx, client, "go-gost/gost"); rErr == nil && resolved != "" {
+				if resolved, rErr := resolveLatestGitHubTag(ctx, client, apiBase, "go-gost/gost"); rErr == nil && resolved != "" {
 					ver = resolved
 				}
 			}
@@ -209,10 +230,129 @@ func BuildEngineDownloadURL(ctx context.Context, engine, targetVer, goarch strin
 	}
 }
 
-func resolveLatestGitHubTag(ctx context.Context, client *http.Client, repo string) (string, error) {
+type githubReleaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+func ResolveGitHubReleaseAsset(ctx context.Context, client *http.Client, apiBase, repo, targetVer, engine, mappedArch string) (string, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://api.github.com/repos/"+repo+"/releases/latest", nil)
+	endpoint := strings.TrimRight(apiBase, "/") + "/repos/" + repo + "/releases/latest"
+	if v := strings.TrimSpace(targetVer); v != "" && !strings.EqualFold(v, "latest") {
+		endpoint = strings.TrimRight(apiBase, "/") + "/repos/" + repo + "/releases/tags/" + ensureVPrefix(v)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "MixGate/"+version.Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("github api status %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || len(raw) == 0 {
+		return "", "", errors.New("empty github release response")
+	}
+	var payload struct {
+		TagName string               `json:"tag_name"`
+		Assets  []githubReleaseAsset `json:"assets"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", "", err
+	}
+	return MatchReleaseAsset(payload.Assets, engine, mappedArch)
+}
+
+func MatchReleaseAsset(assets []githubReleaseAsset, engine, mappedArch string) (string, string, error) {
+	var archTokens []string
+	switch mappedArch {
+	case "amd64":
+		archTokens = []string{"amd64", "x86_64"}
+	case "arm64":
+		archTokens = []string{"arm64", "aarch64"}
+	case "armv7":
+		archTokens = []string{"armv7", "arm32"}
+	default:
+		return "", "", fmt.Errorf("unsupported arch %s", mappedArch)
+	}
+
+	bestURL := ""
+	bestType := ""
+	bestScore := -1
+
+	for _, a := range assets {
+		name := strings.ToLower(strings.TrimSpace(a.Name))
+		dlURL := strings.TrimSpace(a.BrowserDownloadURL)
+		if name == "" || dlURL == "" {
+			continue
+		}
+		if !strings.Contains(name, "linux") {
+			continue
+		}
+		if strings.Contains(name, "windows") || strings.Contains(name, "darwin") || strings.Contains(name, "freebsd") ||
+			strings.HasSuffix(name, ".sha256") || strings.HasSuffix(name, ".sig") || strings.HasSuffix(name, ".asc") ||
+			strings.HasSuffix(name, ".deb") || strings.HasSuffix(name, ".rpm") || strings.Contains(name, "android") {
+			continue
+		}
+
+		archType := ""
+		if strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".tgz") {
+			archType = "tar.gz"
+		} else if strings.HasSuffix(name, ".zip") {
+			archType = "zip"
+		} else {
+			continue
+		}
+
+		matchedArch := false
+		for _, tok := range archTokens {
+			if strings.Contains(name, tok) {
+				matchedArch = true
+				break
+			}
+		}
+		if !matchedArch {
+			continue
+		}
+
+		score := 10
+		if strings.Contains(name, strings.ToLower(engine)) {
+			score += 5
+		}
+		if engine == "rathole" {
+			if mappedArch == "amd64" && strings.Contains(name, "gnu") {
+				score += 4
+			} else if strings.Contains(name, "musl") {
+				score += 3
+			}
+		} else {
+			if strings.Contains(name, "musl") {
+				score += 2
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			bestURL = dlURL
+			bestType = archType
+		}
+	}
+	if bestURL == "" {
+		return "", "", fmt.Errorf("no matching linux %s release asset found for %s", mappedArch, engine)
+	}
+	return bestURL, bestType, nil
+}
+
+func resolveLatestGitHubTag(ctx context.Context, client *http.Client, apiBase, repo string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(apiBase, "/")+"/repos/"+repo+"/releases/latest", nil)
 	if err != nil {
 		return "", err
 	}

@@ -32,6 +32,8 @@ export interface Admin {
 export interface PanelSettings {
   panel_domain: string;
   sub_domain: string;
+  strict_domain_lock?: boolean;
+  panel_path?: string;
   effective_sub_host: string;
   effective_sub_url: string;
   panel_port: number;
@@ -129,6 +131,8 @@ export interface TrafficPoint {
   rx_bytes: number;
   tx_bytes: number;
   online_clients: number;
+  tcp_connections?: number;
+  udp_connections?: number;
 }
 
 export interface DashboardInfo {
@@ -143,10 +147,31 @@ export interface DashboardInfo {
   total_traffic_bytes: number;
   online_nodes: number;
   total_nodes: number;
+  tcp_connections?: number;
+  udp_connections?: number;
   nodes: NodeServer[];
   node_panels?: NodePanel[];
   tunnels: TunnelItem[];
   traffic_timeline: TrafficPoint[];
+  live_metrics?: TrafficPoint[];
+}
+
+export interface NginxDNSCheck {
+  domain: string;
+  resolved_ips?: string[];
+  matches_host: boolean;
+  error?: string;
+}
+
+export interface NginxApplyResult {
+  applied: boolean;
+  dry_run: boolean;
+  nginx_installed: boolean;
+  config_path: string;
+  config_preview: string;
+  panel_dns?: NginxDNSCheck;
+  sub_dns?: NginxDNSCheck;
+  message: string;
 }
 
 export type InboundProtocol =

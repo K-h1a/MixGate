@@ -183,6 +183,11 @@ type managedTunnel struct {
 	stats  *tunnelRuntimeStats
 }
 
+type pendingReconcile struct {
+	items  []agenthub.SyncTunnelItem
+	onDone []func(error)
+}
+
 type Manager struct {
 	dataDir         string
 	enginesDir      string
@@ -190,23 +195,141 @@ type Manager struct {
 	masterBaseURL   string
 	masterTLSConfig *tls.Config
 
-	mu      sync.RWMutex
-	active  map[int64]*managedTunnel
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	started bool
+	reconcileMu     sync.Mutex
+	mu              sync.RWMutex
+	active          map[int64]*managedTunnel
+	failed          map[int64]*managedTunnel
+	reservedPorts   map[int]bool
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	started         bool
+	workerStarted   bool
+	pendingMu       sync.Mutex
+	pending         *pendingReconcile
+	reconcileSignal chan struct{}
 }
 
 func NewManager(dataDir string) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		dataDir:       dataDir,
-		enginesDir:    external.DefaultEnginesDir,
-		probeInterval: 10 * time.Second,
-		active:        make(map[int64]*managedTunnel),
-		ctx:           ctx,
-		cancel:        cancel,
+		dataDir:         dataDir,
+		enginesDir:      external.DefaultEnginesDir,
+		probeInterval:   10 * time.Second,
+		active:          make(map[int64]*managedTunnel),
+		failed:          make(map[int64]*managedTunnel),
+		reservedPorts:   make(map[int]bool),
+		ctx:             ctx,
+		cancel:          cancel,
+		reconcileSignal: make(chan struct{}, 1),
+	}
+}
+
+func (m *Manager) SetReservedPorts(ports ...int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, p := range ports {
+		if p > 0 {
+			m.reservedPorts[p] = true
+		}
+	}
+}
+
+func (m *Manager) isPortReserved(port int) bool {
+	if port <= 0 {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.reservedPorts[port]
+}
+
+func (m *Manager) EnqueueReconcile(items []agenthub.SyncTunnelItem, onDone func(error)) {
+	copied := make([]agenthub.SyncTunnelItem, len(items))
+	copy(copied, items)
+
+	m.ensureReconcileWorker()
+
+	m.pendingMu.Lock()
+	if m.pending == nil {
+		m.pending = &pendingReconcile{items: copied}
+	} else {
+		m.pending.items = copied
+	}
+	if onDone != nil {
+		m.pending.onDone = append(m.pending.onDone, onDone)
+	}
+	m.pendingMu.Unlock()
+
+	select {
+	case m.reconcileSignal <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) ensureReconcileWorker() {
+	m.mu.Lock()
+	if m.workerStarted {
+		m.mu.Unlock()
+		return
+	}
+	m.workerStarted = true
+	m.mu.Unlock()
+
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		for {
+			select {
+			case <-m.ctx.Done():
+				return
+			case <-m.reconcileSignal:
+				for {
+					m.pendingMu.Lock()
+					job := m.pending
+					m.pending = nil
+					m.pendingMu.Unlock()
+					if job == nil {
+						break
+					}
+					err := m.reconcileSafe(job.items)
+					for _, cb := range job.onDone {
+						func(fn func(error)) {
+							defer func() { _ = recover() }()
+							fn(err)
+						}(cb)
+					}
+					if m.ctx.Err() != nil {
+						return
+					}
+				}
+			}
+		}
+	}()
+}
+
+func (m *Manager) reconcileSafe(items []agenthub.SyncTunnelItem) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("tunnel reconcile panic recovered: %v", rec)
+		}
+	}()
+	return m.Reconcile(items)
+}
+
+func stopRunnerWithTimeout(r tunnelRunner, timeout time.Duration) {
+	if r == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		r.Stop()
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
 	}
 }
 
@@ -303,6 +426,7 @@ func (m *Manager) StartHealthLoop() {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		defer func() { _ = recover() }()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -354,6 +478,9 @@ func (m *Manager) PersistState(payload agenthub.SyncTunnelsPayload) error {
 }
 
 func (m *Manager) Reconcile(items []agenthub.SyncTunnelItem) error {
+	m.reconcileMu.Lock()
+	defer m.reconcileMu.Unlock()
+
 	desired := make(map[int64]agenthub.SyncTunnelItem, len(items))
 	for _, item := range items {
 		if !item.Enabled {
@@ -362,40 +489,102 @@ func (m *Manager) Reconcile(items []agenthub.SyncTunnelItem) error {
 		desired[item.TunnelID] = item
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var toStop []tunnelRunner
+	var toStart []agenthub.SyncTunnelItem
 
-	var errs []string
+	m.mu.Lock()
 	for id, cur := range m.active {
 		next, exists := desired[id]
 		if !exists || tunnelConfigKey(next) != cur.cfgKey {
-			cur.runner.Stop()
+			toStop = append(toStop, cur.runner)
 			delete(m.active, id)
 		}
 	}
-
-	for id, cfg := range desired {
-		if _, exists := m.active[id]; exists {
-			continue
+	for id := range m.failed {
+		if _, exists := desired[id]; !exists {
+			delete(m.failed, id)
 		}
-		stats := newTunnelRuntimeStats()
-		runner, err := m.startTunnelRunner(m.ctx, cfg, stats)
-		if err != nil {
+	}
+	for id, cfg := range desired {
+		if _, exists := m.active[id]; !exists {
+			toStart = append(toStart, cfg)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, r := range toStop {
+		stopRunnerWithTimeout(r, 5*time.Second)
+	}
+
+	var errs []string
+	for _, cfg := range toStart {
+		if m.ctx.Err() != nil {
+			break
+		}
+		id := cfg.TunnelID
+		if err := m.validateTunnelPorts(cfg); err != nil {
+			stats := newTunnelRuntimeStats()
+			stats.setHealth("down", 0, 0, 100, err.Error())
+			m.mu.Lock()
+			m.failed[id] = &managedTunnel{
+				cfg:    cfg,
+				cfgKey: tunnelConfigKey(cfg),
+				stats:  stats,
+			}
+			m.mu.Unlock()
 			errs = append(errs, fmt.Sprintf("tunnel %d (%s): %v", id, cfg.Name, err))
 			continue
 		}
+
+		stats := newTunnelRuntimeStats()
+		runner, err := m.startTunnelRunnerSafe(m.ctx, cfg, stats)
+		if err != nil {
+			stats.setHealth("down", 0, 0, 100, err.Error())
+			m.mu.Lock()
+			m.failed[id] = &managedTunnel{
+				cfg:    cfg,
+				cfgKey: tunnelConfigKey(cfg),
+				stats:  stats,
+			}
+			m.mu.Unlock()
+			errs = append(errs, fmt.Sprintf("tunnel %d (%s): %v", id, cfg.Name, err))
+			continue
+		}
+		m.mu.Lock()
+		delete(m.failed, id)
 		m.active[id] = &managedTunnel{
 			cfg:    cfg,
 			cfgKey: tunnelConfigKey(cfg),
 			runner: runner,
 			stats:  stats,
 		}
+		m.mu.Unlock()
 	}
 
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func (m *Manager) validateTunnelPorts(cfg agenthub.SyncTunnelItem) error {
+	if cfg.Role == "iran" && m.isPortReserved(cfg.ListenPort) {
+		return fmt.Errorf("listen port %d conflicts with reserved agent control port", cfg.ListenPort)
+	}
+	if cfg.TransportPort > 0 && m.isPortReserved(cfg.TransportPort) {
+		return fmt.Errorf("transport port %d conflicts with reserved agent control port", cfg.TransportPort)
+	}
+	return nil
+}
+
+func (m *Manager) startTunnelRunnerSafe(ctx context.Context, cfg agenthub.SyncTunnelItem, stats *tunnelRuntimeStats) (runner tunnelRunner, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			runner = nil
+			err = fmt.Errorf("tunnel start panic recovered: %v", rec)
+		}
+	}()
+	return m.startTunnelRunner(ctx, cfg, stats)
 }
 
 func (m *Manager) ProbeNow(ctx context.Context) {
@@ -413,6 +602,11 @@ func (m *Manager) ProbeNow(ctx context.Context) {
 		wg.Add(1)
 		go func(t *managedTunnel) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					t.stats.setHealth("down", 0, 0, 100, fmt.Sprintf("probe panic recovered: %v", rec))
+				}
+			}()
 			rtt, jitter, loss, err := t.runner.Probe(ctx, 4, 1500*time.Millisecond)
 			status := ClassifyHealth(loss, err == nil)
 			errMsg := ""
@@ -456,7 +650,7 @@ func ClassifyHealth(packetLoss float64, reachable bool) string {
 func (m *Manager) CollectTelemetry() []agenthub.TunnelTelemetryItem {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]agenthub.TunnelTelemetryItem, 0, len(m.active))
+	out := make([]agenthub.TunnelTelemetryItem, 0, len(m.active)+len(m.failed))
 	for _, mt := range m.active {
 		snap := mt.stats.snapshot(mt.cfg)
 		out = append(out, agenthub.TunnelTelemetryItem{
@@ -473,20 +667,44 @@ func (m *Manager) CollectTelemetry() []agenthub.TunnelTelemetryItem {
 			Diagnostic:  snap.Diagnostic,
 		})
 	}
+	for _, mt := range m.failed {
+		snap := mt.stats.snapshot(mt.cfg)
+		out = append(out, agenthub.TunnelTelemetryItem{
+			TunnelID:    snap.TunnelID,
+			Role:        mt.cfg.Role,
+			Status:      "down",
+			PacketLoss:  100,
+			LastError:   snap.LastError,
+			Diagnostic:  snap.Diagnostic,
+		})
+	}
 	return out
 }
 
 func (m *Manager) Snapshot() []TunnelStatus {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]TunnelStatus, 0, len(m.active))
+	out := make([]TunnelStatus, 0, len(m.active)+len(m.failed))
 	for _, mt := range m.active {
+		out = append(out, mt.stats.snapshot(mt.cfg))
+	}
+	for _, mt := range m.failed {
 		out = append(out, mt.stats.snapshot(mt.cfg))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].TunnelID < out[j].TunnelID
 	})
 	return out
+}
+
+func (m *Manager) TotalActiveConns() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var total int64
+	for _, mt := range m.active {
+		total += mt.stats.activeConns.Load()
+	}
+	return total
 }
 
 func (m *Manager) ActiveCount() int {
@@ -498,11 +716,16 @@ func (m *Manager) ActiveCount() int {
 func (m *Manager) StopAll() {
 	m.cancel()
 	m.mu.Lock()
+	toStop := make([]tunnelRunner, 0, len(m.active))
 	for id, mt := range m.active {
-		mt.runner.Stop()
+		toStop = append(toStop, mt.runner)
 		delete(m.active, id)
 	}
+	m.failed = make(map[int64]*managedTunnel)
 	m.mu.Unlock()
+	for _, r := range toStop {
+		stopRunnerWithTimeout(r, 5*time.Second)
+	}
 	m.wg.Wait()
 }
 

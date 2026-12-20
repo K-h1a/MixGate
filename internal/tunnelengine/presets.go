@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -312,6 +314,23 @@ func generateEphemeralTLSConfigWithALPN(alpn []string, sni string) (*tls.Config,
 }
 
 func loadOrGenerateTLSConfig(certPath, keyPath, sni string, alpn []string) (*tls.Config, error) {
+	return loadOrGenerateTLSConfigWithPEM("", "", certPath, keyPath, sni, alpn)
+}
+
+func loadOrGenerateTLSConfigWithPEM(certPEM, keyPEM, certPath, keyPath, sni string, alpn []string) (*tls.Config, error) {
+	if strings.TrimSpace(certPEM) != "" && strings.TrimSpace(keyPEM) != "" {
+		cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+		if err == nil {
+			cfg := &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{cert},
+			}
+			if len(alpn) > 0 {
+				cfg.NextProtos = alpn
+			}
+			return cfg, nil
+		}
+	}
 	if strings.TrimSpace(certPath) != "" && strings.TrimSpace(keyPath) != "" {
 		cert, err := tls.LoadX509KeyPair(strings.TrimSpace(certPath), strings.TrimSpace(keyPath))
 		if err == nil {
@@ -326,4 +345,50 @@ func loadOrGenerateTLSConfig(certPath, keyPath, sni string, alpn []string) (*tls
 		}
 	}
 	return generateEphemeralTLSConfigWithALPN(alpn, sni)
+}
+
+func BuildTunnelClientTLSConfig(cfg agenthub.SyncTunnelItem, alpn []string) (*tls.Config, error) {
+	sni := strings.TrimSpace(cfg.SNI)
+	fp := strings.ToLower(strings.TrimSpace(cfg.TLSCertFingerprint))
+	if fp == "" {
+		fp = strings.ToLower(strings.TrimSpace(cfg.PeerFingerprint))
+	}
+
+	if fp != "" {
+		expectedBytes, err := hex.DecodeString(fp)
+		if err != nil || len(expectedBytes) != sha256.Size {
+			return nil, errors.New("invalid tunnel tls_cert_fingerprint: must be 64 hex chars")
+		}
+		if sni == "" {
+			sni = "cdn-edge.cloudflare-dns.com"
+		}
+		tcfg := &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			ServerName:         sni,
+			NextProtos:         alpn,
+			InsecureSkipVerify: true,
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return errors.New("peer presented no TLS certificate")
+				}
+				sum := sha256.Sum256(rawCerts[0])
+				if subtle.ConstantTimeCompare(sum[:], expectedBytes) != 1 {
+					return errors.New("peer TLS certificate fingerprint mismatch")
+				}
+				return nil
+			},
+		}
+		return tcfg, nil
+	}
+
+	if strings.TrimSpace(cfg.TLSCertPath) != "" && sni != "" {
+		return &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: false,
+			ServerName:         sni,
+			NextProtos:         alpn,
+		}, nil
+	}
+
+	return nil, errors.New("tunnel TLS peer verification failed: tls_cert_fingerprint is required when CA-verified SNI is not configured")
 }

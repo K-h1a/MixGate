@@ -13,12 +13,14 @@ import (
 )
 
 type Snapshot struct {
-	CPUUsage  float64
-	RAMUsage  float64
-	DiskUsage float64
-	NetRxRate int64
-	NetTxRate int64
-	UptimeSec int64
+	CPUUsage       float64
+	RAMUsage       float64
+	DiskUsage      float64
+	NetRxRate      int64
+	NetTxRate      int64
+	UptimeSec      int64
+	TCPConnections int
+	UDPConnections int
 }
 
 type Collector struct {
@@ -40,10 +42,12 @@ func (c *Collector) Sample() Snapshot {
 
 	now := time.Now()
 	snap := Snapshot{
-		CPUUsage:  c.readCPU(),
-		RAMUsage:  readRAM(),
-		DiskUsage: readDisk("/"),
-		UptimeSec: readUptimeSec(),
+		CPUUsage:       c.readCPU(),
+		RAMUsage:       readRAM(),
+		DiskUsage:      readDisk("/"),
+		UptimeSec:      readUptimeSec(),
+		TCPConnections: readProcNetTCPCount("/proc/net/tcp") + readProcNetTCPCount("/proc/net/tcp6"),
+		UDPConnections: readProcNetUDPCount("/proc/net/udp") + readProcNetUDPCount("/proc/net/udp6"),
 	}
 
 	rx, tx := readNetBytes()
@@ -198,4 +202,52 @@ func readUptimeSec() int64 {
 		return 0
 	}
 	return int64(sec)
+}
+
+func readProcNetTCPCount(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	count := 0
+	scanner := bufio.NewScanner(f)
+	first := true
+	for scanner.Scan() {
+		if first {
+			first = false
+			continue
+		}
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 4 {
+			continue
+		}
+		if strings.EqualFold(fields[3], "01") {
+			count++
+		}
+	}
+	return count
+}
+
+func readProcNetUDPCount(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	count := 0
+	scanner := bufio.NewScanner(f)
+	first := true
+	for scanner.Scan() {
+		if first {
+			first = false
+			continue
+		}
+		fields := strings.Fields(scanner.Text())
+		if len(fields) < 4 {
+			continue
+		}
+		count++
+	}
+	return count
 }

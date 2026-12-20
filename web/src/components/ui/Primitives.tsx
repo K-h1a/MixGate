@@ -148,37 +148,37 @@ export function Modal({
     xl: 'max-w-4xl',
   };
   return (
-    <div className="backdrop-fade fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[10px]">
+    <div className="backdrop-fade fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-3 backdrop-blur-[10px] sm:p-4">
       <div
         className={cn(
-          'glass-modal flex w-full flex-col overflow-hidden rounded-[24px]',
-          fixedHeight ? 'h-[82vh] max-h-[760px]' : 'max-h-[88vh]',
+          'glass-modal flex w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[22px] sm:w-full sm:rounded-[24px]',
+          fixedHeight ? 'h-[min(86dvh,760px)]' : 'max-h-[90dvh]',
           widths[size],
         )}
       >
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-divider px-6 py-4">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <h3 className="truncate text-[16px] font-semibold tracking-[-0.02em] text-ink">{title}</h3>
+        <div className="flex shrink-0 items-center justify-between gap-2.5 border-b border-divider px-4 py-3.5 sm:gap-3 sm:px-6 sm:py-4">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+            <h3 className="truncate text-[15px] font-semibold tracking-[-0.02em] text-ink sm:text-[16px]">{title}</h3>
             {headerExtra}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="flex h-7 w-7 items-center justify-center rounded-full bg-subtle text-inkMuted transition-colors hover:bg-hairline hover:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-subtle text-inkMuted transition-colors hover:bg-hairline hover:text-ink"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
         {subHeader && (
-          <div className="shrink-0 border-b border-divider">
+          <div className="shrink-0 overflow-x-auto border-b border-divider">
             {subHeader}
           </div>
         )}
-        <div className={cn('min-h-0 flex-1 overflow-y-auto', !noBodyPadding && 'px-6 py-5')}>
+        <div className={cn('min-h-0 flex-1 overflow-y-auto overflow-x-hidden', !noBodyPadding && 'px-4 py-4 sm:px-6 sm:py-5')}>
           {children}
         </div>
         {footer && (
-          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-divider px-6 py-3.5">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-divider px-4 py-3 sm:gap-2.5 sm:px-6 sm:py-3.5">
             {footer}
           </div>
         )}

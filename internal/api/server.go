@@ -186,6 +186,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /api/settings", protected(s.handleGetSettings))
 	mux.Handle("PUT /api/settings", superOnly(s.handleUpdateSettings))
+	mux.Handle("POST /api/settings/nginx/apply", superOnly(s.handleApplyNginxSettings))
+	mux.Handle("PATCH /api/settings/panel-path", superOnly(s.handleUpdatePanelPath))
 	mux.Handle("GET /api/settings/sub-template", superOnly(s.handleGetSubTemplate))
 	mux.Handle("POST /api/settings/sub-template", superOnly(s.handleUploadSubTemplate))
 	mux.Handle("DELETE /api/settings/sub-template", superOnly(s.handleDeleteSubTemplate))
@@ -231,6 +233,7 @@ func (s *Server) Handler() http.Handler {
 	s.pubAPI.Register(mux)
 
 	mux.Handle("GET /api/dashboard/info", withPerm(func(p models.AdminPermissions) bool { return p.CanViewStats }, s.handleDashboardInfo))
+	mux.Handle("GET /api/dashboard/stats", withPerm(func(p models.AdminPermissions) bool { return p.CanViewStats }, s.handleDashboardInfo))
 
 	mux.Handle("GET /api/nodes", withPerm(func(p models.AdminPermissions) bool {
 		return p.CanManageNodes || p.CanViewStats || p.CanManageInbounds || p.CanManageOutbounds || p.CanManageRouting || p.CanCreateClient || len(p.AllowedNodes) > 0
@@ -311,14 +314,14 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/autoconfig/apply", withPerm(func(p models.AdminPermissions) bool { return p.CanManageInbounds }, s.handleAutoConfigApply))
 
 	mux.Handle("GET /api/node-panels", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanViewStats }, s.handleListNodePanels))
-	mux.Handle("POST /api/node-panels", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleCreateNodePanel))
-	mux.Handle("PATCH /api/node-panels/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateNodePanel))
-	mux.Handle("PUT /api/node-panels/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateNodePanel))
-	mux.Handle("DELETE /api/node-panels/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleDeleteNodePanel))
-	mux.Handle("POST /api/node-panels/test", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleTestNodePanelDraft))
-	mux.Handle("POST /api/node-panels/{id}/test", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleTestNodePanelByID))
+	mux.Handle("POST /api/node-panels", superOnly(s.handleCreateNodePanel))
+	mux.Handle("PATCH /api/node-panels/{id}", superOnly(s.handleUpdateNodePanel))
+	mux.Handle("PUT /api/node-panels/{id}", superOnly(s.handleUpdateNodePanel))
+	mux.Handle("DELETE /api/node-panels/{id}", superOnly(s.handleDeleteNodePanel))
+	mux.Handle("POST /api/node-panels/test", superOnly(s.handleTestNodePanelDraft))
+	mux.Handle("POST /api/node-panels/{id}/test", superOnly(s.handleTestNodePanelByID))
 	mux.Handle("GET /api/node-panels/{id}/inbounds", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanManageInbounds }, s.handleNodePanelListInbounds))
-	mux.Handle("POST /api/node-panels/{id}/inbounds", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleNodePanelCreateInbound))
+	mux.Handle("POST /api/node-panels/{id}/inbounds", superOnly(s.handleNodePanelCreateInbound))
 	mux.Handle("GET /api/node-panels/{id}/clients", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanCreateClient || p.CanViewStats }, s.handleNodePanelListClients))
 	mux.Handle("POST /api/node-panels/{id}/clients", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanCreateClient }, s.handleNodePanelCreateClient))
 	mux.Handle("POST /api/node-panels/{id}/clients/{clientKey}/toggle", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanEditClient }, s.handleNodePanelToggleClient))
@@ -353,7 +356,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", s.handleSPA)
 
 	return middleware.SecurityHeaders(
-		middleware.DynamicPathRouter(s.store, mux),
+		middleware.StrictDomainLock(s.store,
+			middleware.DynamicPathRouter(s.store, mux),
+		),
 	)
 }
 

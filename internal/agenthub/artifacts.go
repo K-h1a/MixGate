@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 const (
 	DefaultArtifactCacheDir = "/var/lib/mixgate/artifact-cache"
 	DefaultGOSTVersion      = "3.2.6"
+	DefaultRatholeVersion   = "0.5.0"
 )
 
 var artifactVersionRe = regexp.MustCompile(`^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?)$`)
@@ -59,7 +61,7 @@ func NewArtifactCache(cacheDir string) *ArtifactCache {
 		httpClient:       selfupdate.NewStreamingHTTPClient(nil),
 		upstreamBases:    make(map[string]string),
 		inFlight:         make(map[string]*sync.Mutex),
-		streamTimeout:    selfupdate.DefaultStreamTimeout,
+		streamTimeout:    10 * time.Minute,
 		stallTimeout:     selfupdate.DefaultStallTimeout,
 		retryBaseDelay:   selfupdate.DefaultRetryBaseDelay,
 		githubAPIBaseURL: "https://api.github.com",
@@ -96,6 +98,14 @@ func (c *ArtifactCache) SetHTTPClient(client *http.Client) {
 	defer c.mu.Unlock()
 	if client != nil {
 		c.httpClient = client
+	}
+}
+
+func (c *ArtifactCache) SetGitHubAPIBaseURL(baseURL string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if strings.TrimSpace(baseURL) != "" {
+		c.githubAPIBaseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	}
 }
 
@@ -237,10 +247,20 @@ func (c *ArtifactCache) resolveSpec(ctx context.Context, kind, ver, arch, hubRel
 		spec.cacheFileName = fmt.Sprintf("backhaul__%s__%s__%s", cleanVer, mappedArch, asset)
 		if customBase != "" {
 			spec.downloadURL = fmt.Sprintf("%s/%s/%s", customBase, cleanVer, asset)
-		} else if cleanVer == "latest" {
-			spec.downloadURL = "https://github.com/Musixal/Backhaul/releases/latest/download/" + asset
 		} else {
-			spec.downloadURL = fmt.Sprintf("https://github.com/Musixal/Backhaul/releases/download/%s/%s", cleanVer, asset)
+			if resolvedURL, resolvedName, rErr := fetchGitHubReleaseAsset(ctx, client, apiBase, "Musixal/Backhaul", cleanVer, "backhaul", mappedArch); rErr == nil && resolvedURL != "" {
+				spec.downloadURL = resolvedURL
+				if resolvedName != "" {
+					spec.assetName = resolvedName
+					spec.cacheFileName = fmt.Sprintf("backhaul__%s__%s__%s", cleanVer, mappedArch, resolvedName)
+				}
+				return spec, nil
+			}
+			if cleanVer == "latest" {
+				spec.downloadURL = "https://github.com/Musixal/Backhaul/releases/latest/download/" + asset
+			} else {
+				spec.downloadURL = fmt.Sprintf("https://github.com/Musixal/Backhaul/releases/download/%s/%s", cleanVer, asset)
+			}
 		}
 		return spec, nil
 
@@ -248,7 +268,7 @@ func (c *ArtifactCache) resolveSpec(ctx context.Context, kind, ver, arch, hubRel
 		var asset string
 		switch mappedArch {
 		case "amd64":
-			asset = "rathole-x86_64-unknown-linux-musl.zip"
+			asset = "rathole-x86_64-unknown-linux-gnu.zip"
 		case "arm64":
 			asset = "rathole-aarch64-unknown-linux-musl.zip"
 		case "armv7":
@@ -259,14 +279,33 @@ func (c *ArtifactCache) resolveSpec(ctx context.Context, kind, ver, arch, hubRel
 		spec.cacheFileName = fmt.Sprintf("rathole__%s__%s__%s", cleanVer, mappedArch, asset)
 		if customBase != "" {
 			spec.downloadURL = fmt.Sprintf("%s/%s/%s", customBase, cleanVer, asset)
-		} else if cleanVer == "latest" {
-			spec.downloadURL = "https://github.com/rathole-org/rathole/releases/latest/download/" + asset
 		} else {
-			spec.downloadURL = fmt.Sprintf("https://github.com/rathole-org/rathole/releases/download/%s/%s", cleanVer, asset)
+			if resolvedURL, resolvedName, rErr := fetchGitHubReleaseAsset(ctx, client, apiBase, "rathole-org/rathole", cleanVer, "rathole", mappedArch); rErr == nil && resolvedURL != "" {
+				spec.downloadURL = resolvedURL
+				if resolvedName != "" {
+					spec.assetName = resolvedName
+					spec.cacheFileName = fmt.Sprintf("rathole__%s__%s__%s", cleanVer, mappedArch, resolvedName)
+				}
+				return spec, nil
+			}
+			tag := cleanVer
+			if tag == "latest" {
+				tag = "v" + DefaultRatholeVersion
+			}
+			spec.downloadURL = fmt.Sprintf("https://github.com/rathole-org/rathole/releases/download/%s/%s", tag, asset)
 		}
 		return spec, nil
 
 	case "gost":
+		if customBase == "" {
+			if resolvedURL, resolvedName, rErr := fetchGitHubReleaseAsset(ctx, client, apiBase, "go-gost/gost", cleanVer, "gost", mappedArch); rErr == nil && resolvedURL != "" {
+				spec.assetName = resolvedName
+				spec.downloadURL = resolvedURL
+				spec.contentType = "application/gzip"
+				spec.cacheFileName = fmt.Sprintf("gost__%s__%s__%s", cleanVer, mappedArch, resolvedName)
+				return spec, nil
+			}
+		}
 		gostTag := cleanVer
 		if gostTag == "latest" {
 			if customBase == "" {
@@ -319,6 +358,104 @@ func (c *ArtifactCache) resolveSpec(ctx context.Context, kind, ver, arch, hubRel
 	default:
 		return nil, fmt.Errorf("unsupported artifact kind %q", kind)
 	}
+}
+
+func fetchGitHubReleaseAsset(ctx context.Context, client *http.Client, apiBase, repo, targetVer, engine, mappedArch string) (string, string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	endpoint := strings.TrimRight(apiBase, "/") + "/repos/" + repo + "/releases/latest"
+	if v := strings.TrimSpace(targetVer); v != "" && !strings.EqualFold(v, "latest") {
+		if !strings.HasPrefix(v, "v") {
+			v = "v" + v
+		}
+		endpoint = strings.TrimRight(apiBase, "/") + "/repos/" + repo + "/releases/tags/" + v
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "MixGate/"+version.Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("github api status %d for %s", resp.StatusCode, endpoint)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || len(raw) == 0 {
+		return "", "", errors.New("empty response")
+	}
+	var payload struct {
+		Assets []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", "", err
+	}
+	var archTokens []string
+	switch mappedArch {
+	case "amd64":
+		archTokens = []string{"amd64", "x86_64"}
+	case "arm64":
+		archTokens = []string{"arm64", "aarch64"}
+	case "armv7":
+		archTokens = []string{"armv7", "arm32"}
+	default:
+		return "", "", fmt.Errorf("unsupported arch %s", mappedArch)
+	}
+	bestURL, bestName, bestScore := "", "", -1
+	for _, a := range payload.Assets {
+		name := strings.ToLower(strings.TrimSpace(a.Name))
+		dl := strings.TrimSpace(a.BrowserDownloadURL)
+		if name == "" || dl == "" || !strings.Contains(name, "linux") {
+			continue
+		}
+		if strings.Contains(name, "windows") || strings.Contains(name, "darwin") || strings.Contains(name, "freebsd") ||
+			strings.HasSuffix(name, ".sha256") || strings.HasSuffix(name, ".sig") || strings.HasSuffix(name, ".asc") ||
+			strings.HasSuffix(name, ".deb") || strings.HasSuffix(name, ".rpm") || strings.Contains(name, "android") {
+			continue
+		}
+		if !strings.HasSuffix(name, ".tar.gz") && !strings.HasSuffix(name, ".tgz") && !strings.HasSuffix(name, ".zip") {
+			continue
+		}
+		matched := false
+		for _, tok := range archTokens {
+			if strings.Contains(name, tok) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		score := 10
+		if strings.Contains(name, strings.ToLower(engine)) {
+			score += 5
+		}
+		if engine == "rathole" {
+			if mappedArch == "amd64" && strings.Contains(name, "gnu") {
+				score += 4
+			} else if strings.Contains(name, "musl") {
+				score += 3
+			}
+		} else if strings.Contains(name, "musl") {
+			score += 2
+		}
+		if score > bestScore {
+			bestScore = score
+			bestURL = dl
+			bestName = a.Name
+		}
+	}
+	if bestURL == "" {
+		return "", "", fmt.Errorf("no matching release asset for %s/%s", engine, mappedArch)
+	}
+	return bestURL, bestName, nil
 }
 
 func fetchLatestGitHubTag(ctx context.Context, client *http.Client, apiBase, repo string) (string, error) {
@@ -448,7 +585,7 @@ func (c *ArtifactCache) EnsureCached(ctx context.Context, kind, ver, arch, hubRe
 		if sum, ok := readCachedFileSHA(targetPath); ok {
 			return targetPath, sum, true, spec.contentType, nil
 		}
-		return "", "", false, "", err
+		return "", "", false, "", fmt.Errorf("upstream %s failed: %w", spec.downloadURL, err)
 	}
 
 	if err := os.Chmod(dlRes.TempPath, 0o644); err != nil {
@@ -580,6 +717,7 @@ func (h *Hub) handleAgentArtifact(w http.ResponseWriter, r *http.Request) {
 
 	filePath, shaHex, hit, contentType, err := h.artifactCache.EnsureCached(r.Context(), kind, rawVer, rawArch, relBase)
 	if err != nil {
+		log.Printf("artifact relay 502 kind=%s version=%s arch=%s node=%s err=%v", kind, rawVer, rawArch, nodeUUID, err)
 		http.Error(w, "artifact fetch failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
