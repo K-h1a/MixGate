@@ -44,11 +44,14 @@ Updating an inbound (`PUT /api/inbounds/:id`) performs a single transaction that
 - **On-hold activation:** Enable `on_hold` with a day count so the expiry timer starts on first connection rather than at creation time.
 - **Groups:** Assign clients to named groups for filtering and organization.
 - **Search and bulk actions:** Filter clients by name, UUID, note, group, inbound, or status (`online`, `active`, `on_hold`, `expired`, `depleted`, `disabled`), then apply bulk enable/disable, traffic reset, expiry extension, or group changes.
+- **Operational views:** Quickly filter enabled clients expiring within seven days, clients at 90% traffic usage, or currently online clients. Sort by name, expiry, or consumed traffic.
+- **Saved views and CSV:** Save reusable node/inbound/group/status and operational filters in this browser (search text is deliberately not saved because it may contain a pasted subscription token). Export the currently filtered client list as CSV; exported traffic values are in GiB and subscription tokens are excluded.
 
 ## Managed Hosts & Subscription Server
 
 The subscription server listens on its own port (`sub_port`), separate from the admin panel.
 
 - Browser requests receive an HTML status page with traffic usage, expiry countdown, QR codes, and app links (v2rayNG, Streisand, Hiddify, Nekobox, WireGuard, AmneziaWG, Telegram).
+- The responsive subscription page supports English, Persian, Russian, and Simplified Chinese, automatically detects the browser locale, and provides a mobile action bar for copying the link or jumping to app downloads.
 - VPN client app requests receive Base64/plain configuration text with standard `Subscription-Userinfo: upload=...; download=...; total=...; expire=...` headers.
 - **Managed Hosts** override the client-facing address, port, SNI, Host header, path, ALPN, or ECH settings per inbound (for example, pointing clients to an Iran relay IP or a CDN domain without changing the origin inbound).

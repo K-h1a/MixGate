@@ -72,7 +72,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-inkSecondary transition-colors hover:bg-elevated hover:text-ink"
           >
             <Languages className="h-3.5 w-3.5 text-accent" />
-            <span>{lang === 'en' ? 'فارسی' : 'EN'}</span>
+            <span>{({ en: 'فارسی', fa: 'Русский', ru: '中文', zh: 'EN' })[lang]}</span>
           </button>
         </div>
       </div>

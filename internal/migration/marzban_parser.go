@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mixgate/internal/database"
+	"mixgate/internal/integrations/mixgatefed"
 	"mixgate/internal/nodeagent/xray"
 
 	_ "modernc.org/sqlite"
@@ -264,7 +265,7 @@ func ParseMarzbanJSON(raw []byte, sourceLabel string) (*ParseResult, error) {
 	}
 
 	var envelope struct {
-		Users    []marzbanUserJSON          `json:"users"`
+		Users    []marzbanUserJSON           `json:"users"`
 		Inbounds map[string][]map[string]any `json:"inbounds"`
 	}
 	var users []marzbanUserJSON
@@ -309,21 +310,52 @@ func FetchMarzbanLiveAPI(ctx context.Context, baseURL, username, password string
 	if sourceLabel == "" {
 		sourceLabel = SourceMarzban
 	}
-	cleanBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if cleanBase == "" || username == "" || password == "" {
+	cleanBase, err := ValidateLiveMigrationBaseURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if username == "" || password == "" {
 		return nil, errors.New("base_url, username, and password are required")
+	}
+	if insecureTLS {
+		return nil, errors.New("insecure TLS is not permitted for live migration")
 	}
 
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: insecureTLS,
+				MinVersion: tls.VersionTLS12,
 			},
+			DialContext: mixgatefed.NewSSRFSafeDialer(10 * time.Second).DialContext,
+		},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 
+	return fetchMarzbanLiveAPIWithClient(ctx, cleanBase, username, password, sourceLabel, client)
+}
+
+func ValidateLiveMigrationBaseURL(rawBaseURL string) (string, error) {
+	cleanBase := strings.TrimRight(strings.TrimSpace(rawBaseURL), "/")
+	if cleanBase == "" {
+		return "", errors.New("base_url is required")
+	}
+	parsedBase, err := url.Parse(cleanBase)
+	if err != nil || parsedBase.User != nil || parsedBase.Fragment != "" || parsedBase.RawQuery != "" {
+		return "", errors.New("invalid live migration base_url")
+	}
+	if strings.ToLower(parsedBase.Scheme) != "https" {
+		return "", errors.New("live migration requires an HTTPS base_url")
+	}
+	if err := mixgatefed.ValidateRemotePanelURL(cleanBase); err != nil {
+		return "", err
+	}
+	return cleanBase, nil
+}
+
+func fetchMarzbanLiveAPIWithClient(ctx context.Context, cleanBase, username, password, sourceLabel string, client *http.Client) (*ParseResult, error) {
 	form := url.Values{}
 	form.Set("username", username)
 	form.Set("password", password)
