@@ -1,10 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -103,95 +104,108 @@ func TestPhase5MixGateFederationRBACAndNodeScoping(t *testing.T) {
 	remoteSrv := httptest.NewServer(remoteHandler)
 	defer remoteSrv.Close()
 
-	roClient, err := mixgatefed.NewClient(mixgatefed.Config{
-		BaseURL:       remoteSrv.URL,
-		FederationKey: roToken,
-		TLSMode:       "skip",
-	})
-	if err != nil {
-		t.Fatalf("new ro client: %v", err)
+	status, body := doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, roToken, http.MethodGet, "/api/federation/status", nil)
+	if status != http.StatusOK {
+		t.Fatalf("read-only status: %d %s", status, body)
 	}
-	st, err := roClient.GetStatus(ctx)
-	if err != nil {
-		t.Fatalf("ro GetStatus failed: %v", err)
+	var st mixgatefed.StatusResponse
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatalf("decode federation status: %v", err)
 	}
 	if len(st.Nodes) != 1 || st.Nodes[0].ID != nodeAID {
 		t.Fatalf("expected scoped node A only, got %+v", st.Nodes)
 	}
-	roInbs, err := roClient.ListInbounds(ctx)
-	if err != nil || len(roInbs) != 1 || roInbs[0].ID != inbAResp.Inbound.ID {
-		t.Fatalf("expected only inbound A visible to scoped key, got %+v, err=%v", roInbs, err)
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, roToken, http.MethodGet, "/api/federation/inbounds", nil)
+	if status != http.StatusOK {
+		t.Fatalf("read-only inbounds: %d %s", status, body)
 	}
-	_, err = roClient.CreateClient(ctx, mixgatefed.CreateClientRequest{
+	var roInbs struct {
+		Inbounds []mixgatefed.RemoteInbound `json:"inbounds"`
+	}
+	if err := json.Unmarshal(body, &roInbs); err != nil {
+		t.Fatalf("decode federation inbounds: %v", err)
+	}
+	if len(roInbs.Inbounds) != 1 || roInbs.Inbounds[0].ID != inbAResp.Inbound.ID {
+		t.Fatalf("expected only inbound A visible to scoped key, got %+v", roInbs.Inbounds)
+	}
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, roToken, http.MethodPost, "/api/federation/clients", mixgatefed.CreateClientRequest{
 		InboundID:   inbAResp.Inbound.ID,
 		EmailOrName: "should-fail-ro",
 	})
-	var apiErr *mixgatefed.APIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for read_only client creation, got %v", err)
+	if status != http.StatusForbidden {
+		t.Fatalf("expected 403 for read_only client creation, got %d %s", status, body)
 	}
 
-	cmClient, _ := mixgatefed.NewClient(mixgatefed.Config{
-		BaseURL:       remoteSrv.URL,
-		FederationKey: cmToken,
-		TLSMode:       "skip",
-	})
-	_, err = cmClient.CreateClient(ctx, mixgatefed.CreateClientRequest{
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, cmToken, http.MethodPost, "/api/federation/clients", mixgatefed.CreateClientRequest{
 		InboundID:   inbBResp.Inbound.ID,
 		EmailOrName: "unauth-node-b",
 	})
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for client creation on unauthorized node B, got %v", err)
+	if status != http.StatusForbidden {
+		t.Fatalf("expected 403 for client creation on unauthorized node B, got %d %s", status, body)
 	}
 
-	createdClient, err := cmClient.CreateClient(ctx, mixgatefed.CreateClientRequest{
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, cmToken, http.MethodPost, "/api/federation/clients", mixgatefed.CreateClientRequest{
 		InboundID:   inbAResp.Inbound.ID,
 		EmailOrName: "fed-user-a",
 	})
-	if err != nil || createdClient.ID == 0 {
-		t.Fatalf("client_management CreateClient on node A failed: %v", err)
+	if status != http.StatusCreated {
+		t.Fatalf("client_management CreateClient on node A: %d %s", status, body)
 	}
-	enabled, err := cmClient.ToggleClient(ctx, createdClient.ID)
-	if err != nil || enabled {
-		t.Fatalf("expected toggle to false, got enabled=%v err=%v", enabled, err)
+	var created struct {
+		Client mixgatefed.RemoteClient `json:"client"`
 	}
-	if err := cmClient.DeleteClient(ctx, createdClient.ID); err != nil {
-		t.Fatalf("client_management DeleteClient failed: %v", err)
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode created client: %v", err)
 	}
-	_, err = cmClient.CreateInbound(ctx, mixgatefed.CreateInboundRequest{
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, cmToken, http.MethodPost, fmt.Sprintf("/api/federation/clients/%d/toggle", created.Client.ID), nil)
+	if status != http.StatusOK {
+		t.Fatalf("toggle client: %d %s", status, body)
+	}
+	var toggled struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.Unmarshal(body, &toggled); err != nil || toggled.Enabled {
+		t.Fatalf("expected toggle to false, got enabled=%v err=%v", toggled.Enabled, err)
+	}
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, cmToken, http.MethodDelete, fmt.Sprintf("/api/federation/clients/%d", created.Client.ID), nil)
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		t.Fatalf("delete client: %d %s", status, body)
+	}
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, cmToken, http.MethodPost, "/api/federation/inbounds", mixgatefed.CreateInboundRequest{
 		NodeID:     nodeAID,
 		Tag:        "forbidden-inb",
 		Protocol:   "wireguard",
 		ListenPort: 51830,
 	})
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for client_management inbound creation, got %v", err)
+	if status != http.StatusForbidden {
+		t.Fatalf("expected 403 for client_management inbound creation, got %d %s", status, body)
 	}
 
-	fcClient, _ := mixgatefed.NewClient(mixgatefed.Config{
-		BaseURL:       remoteSrv.URL,
-		FederationKey: fcToken,
-		TLSMode:       "skip",
-	})
-	newInb, err := fcClient.CreateInbound(ctx, mixgatefed.CreateInboundRequest{
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, fcToken, http.MethodPost, "/api/federation/inbounds", mixgatefed.CreateInboundRequest{
 		NodeID:     nodeBID,
 		Tag:        "fc-vless-b",
 		Protocol:   "vless",
 		ListenPort: 4430,
 	})
-	if err != nil || newInb.ID == 0 {
-		t.Fatalf("full_control CreateInbound failed: %v", err)
+	if status != http.StatusCreated {
+		t.Fatalf("full_control CreateInbound: %d %s", status, body)
 	}
-	fcUser, err := fcClient.CreateClient(ctx, mixgatefed.CreateClientRequest{
-		InboundID:   newInb.ID,
+	var newInbound struct {
+		Inbound mixgatefed.RemoteInbound `json:"inbound"`
+	}
+	if err := json.Unmarshal(body, &newInbound); err != nil {
+		t.Fatalf("decode full_control inbound: %v", err)
+	}
+	status, body = doFederationRequest(t, remoteSrv.Client(), remoteSrv.URL, fcToken, http.MethodPost, "/api/federation/clients", mixgatefed.CreateClientRequest{
+		InboundID:   newInbound.Inbound.ID,
 		EmailOrName: "fc-user-b",
 	})
-	if err != nil || fcUser.ID == 0 {
-		t.Fatalf("full_control CreateClient failed: %v", err)
+	if status != http.StatusCreated {
+		t.Fatalf("full_control CreateClient: %d %s", status, body)
 	}
 }
 
-func TestPhase5UnifiedClientExportLocalWireGuardAndRemote3xUI(t *testing.T) {
+func TestPhase5UnifiedLocalClientExportBlocksLoopbackPanel(t *testing.T) {
 	_, masterStore, masterHandler, superPath, _ := setupPhase2Server(t)
 	cookies, csrf := loginSession(t, masterHandler, superPath, "super", "SuperPass123!")
 
@@ -277,29 +291,8 @@ func TestPhase5UnifiedClientExportLocalWireGuardAndRemote3xUI(t *testing.T) {
 		"api_generation":   "v3_modern",
 		"enabled":          true,
 	})
-	if panelRec.Code != http.StatusCreated {
-		t.Fatalf("create 3xui panel: %d %s", panelRec.Code, panelRec.Body.String())
-	}
-	var panelResp struct {
-		Panel models.NodePanel `json:"panel"`
-	}
-	_ = json.Unmarshal(panelRec.Body.Bytes(), &panelResp)
-
-	remoteClientRec := doAuthedJSON(
-		masterHandler,
-		http.MethodPost,
-		fmt.Sprintf("%s/api/node-panels/%d/clients", superPath, panelResp.Panel.ID),
-		cookies,
-		csrf,
-		map[string]any{
-			"inbound_id":              "1",
-			"email":                   "hybrid-user-01-de",
-			"traffic_limit_bytes":     10737418240,
-			"link_to_local_client_id": clientResp.Client.ID,
-		},
-	)
-	if remoteClientRec.Code != http.StatusCreated {
-		t.Fatalf("create linked remote 3xui client: %d %s", remoteClientRec.Code, remoteClientRec.Body.String())
+	if panelRec.Code != http.StatusBadRequest {
+		t.Fatalf("loopback 3xui panel should be rejected: %d %s", panelRec.Code, panelRec.Body.String())
 	}
 
 	expRec := doAuthedJSON(
@@ -321,23 +314,46 @@ func TestPhase5UnifiedClientExportLocalWireGuardAndRemote3xUI(t *testing.T) {
 	if err := json.Unmarshal(expRec.Body.Bytes(), &expResp); err != nil {
 		t.Fatalf("decode export resp: %v", err)
 	}
-	if len(expResp.Configs) < 2 {
-		t.Fatalf("expected at least 2 exported configs (local WG + remote 3x-ui), got %d", len(expResp.Configs))
+	if len(expResp.Configs) != 1 {
+		t.Fatalf("expected local WireGuard config only, got %d", len(expResp.Configs))
 	}
 	hasWG := false
-	hasRemoteVLESS := false
 	for _, cfg := range expResp.Configs {
 		if strings.Contains(cfg.Content, "[Interface]") && strings.HasSuffix(cfg.Filename, ".conf") {
 			hasWG = true
 		}
-		if cfg.IsRemote && strings.HasPrefix(cfg.ShareURI, "vless://") && strings.Contains(cfg.ShareURI, "@de-reality.example.com:443") {
-			hasRemoteVLESS = true
+	}
+	if !hasWG || len(expResp.RemoteBindings) != 0 {
+		t.Fatalf("expected only a local WG .conf and no remote bindings, got %+v", expResp)
+	}
+}
+
+func doFederationRequest(t *testing.T, client *http.Client, baseURL, token, method, path string, body any) (int, []byte) {
+	t.Helper()
+	var requestBody io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal federation request: %v", err)
 		}
+		requestBody = bytes.NewReader(raw)
 	}
-	if !hasWG || !hasRemoteVLESS {
-		t.Fatalf("expected both local WG .conf and rewritten remote vless:// URI, got %+v", expResp.Configs)
+	req, err := http.NewRequest(method, baseURL+path, requestBody)
+	if err != nil {
+		t.Fatalf("build federation request: %v", err)
 	}
-	if len(expResp.RemoteBindings) != 1 || expResp.RemoteBindings[0].NodePanelName != "3x-ui Germany" {
-		t.Fatalf("expected 1 remote binding for 3x-ui Germany, got %+v", expResp.RemoteBindings)
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("send federation request: %v", err)
+	}
+	defer resp.Body.Close()
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read federation response: %v", err)
+	}
+	return resp.StatusCode, responseBody
 }

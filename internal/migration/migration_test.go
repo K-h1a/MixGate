@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -283,7 +284,7 @@ func TestMarzbanPasarGuardSQLiteAndLiveAPIMigration(t *testing.T) {
 	}))
 	defer apiSrv.Close()
 
-	parsedAPI, err := FetchMarzbanLiveAPI(ctx, apiSrv.URL, "admin", "pass", true, SourceMarzban)
+	parsedAPI, err := fetchMarzbanLiveAPIWithClient(ctx, apiSrv.URL, "admin", "pass", SourceMarzban, apiSrv.Client())
 	if err != nil {
 		t.Fatalf("FetchMarzbanLiveAPI: %v", err)
 	}
@@ -306,6 +307,52 @@ func TestMarzbanPasarGuardSQLiteAndLiveAPIMigration(t *testing.T) {
 	reza, err := store.GetClientByName(ctx, "reza", 0)
 	if err != nil || len(reza.AttachedInbounds) != 2 {
 		t.Fatalf("expected reza with 2 attached inbounds, got %+v err=%v", reza, err)
+	}
+}
+
+func TestFetchMarzbanLiveAPIRequiresVerifiedHTTPSAndPublicHost(t *testing.T) {
+	tests := []struct {
+		name       string
+		baseURL    string
+		insecure   bool
+		wantErrSub string
+	}{
+		{name: "cleartext HTTP", baseURL: "http://panel.example.com", wantErrSub: "HTTPS"},
+		{name: "loopback", baseURL: "https://127.0.0.1:8443", wantErrSub: "SSRF"},
+		{name: "private address", baseURL: "https://10.0.0.2", wantErrSub: "SSRF"},
+		{name: "insecure TLS requested", baseURL: "https://panel.example.com", insecure: true, wantErrSub: "insecure TLS"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := FetchMarzbanLiveAPI(context.Background(), tt.baseURL, "admin", "secret", tt.insecure, SourceMarzban)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErrSub) {
+				t.Fatalf("FetchMarzbanLiveAPI error = %v, want substring %q", err, tt.wantErrSub)
+			}
+		})
+	}
+}
+
+func TestValidateLiveMigrationBaseURL(t *testing.T) {
+	tests := []struct {
+		baseURL string
+		wantErr bool
+	}{
+		{baseURL: "https://panel.example.com/base/", wantErr: false},
+		{baseURL: "http://panel.example.com", wantErr: true},
+		{baseURL: "https://user:pass@panel.example.com", wantErr: true},
+		{baseURL: "https://panel.example.com/?token=secret", wantErr: true},
+		{baseURL: "https://192.168.1.10", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		got, err := ValidateLiveMigrationBaseURL(tt.baseURL)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("ValidateLiveMigrationBaseURL(%q) error = %v, wantErr %v", tt.baseURL, err, tt.wantErr)
+		}
+		if err == nil && got != strings.TrimRight(tt.baseURL, "/") {
+			t.Errorf("ValidateLiveMigrationBaseURL(%q) = %q", tt.baseURL, got)
+		}
 	}
 }
 

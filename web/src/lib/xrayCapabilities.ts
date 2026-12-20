@@ -1,5 +1,6 @@
 import type { InboundProtocol } from '../types';
 import type { SelectOption } from '../components/ui/Select';
+import type { Lang } from '../i18n/translations';
 
 export type SecurityMode = 'none' | 'tls' | 'reality';
 export type AmneziaMode = 'recommended' | 'stealth' | 'custom';
@@ -156,50 +157,58 @@ export function generateAmneziaPreset(mode: 'recommended' | 'stealth' | 'random'
   return { jc, jmin, jmax, s1, s2, h1, h2, h3, h4 };
 }
 
-export function validateAmneziaParams(p: AmneziaParams, lang: 'en' | 'fa'): string[] {
+export function validateAmneziaParams(p: AmneziaParams, lang: Lang): string[] {
   const errs: string[] = [];
+  const message = (fa: string, en: string, ru: string, zh: string) =>
+    lang === 'fa' ? fa : lang === 'ru' ? ru : lang === 'zh' ? zh : en;
   if (!Number.isInteger(p.jc) || p.jc < 1 || p.jc > 128) {
-    errs.push(
-      lang === 'fa'
-        ? 'تعداد پکت‌های فیک (Jc) باید عددی بین ۱ تا ۱۲۸ باشد.'
-        : 'Jc (Junk Packet Count) must be between 1 and 128.',
-    );
+    errs.push(message(
+      'تعداد پکت‌های فیک (Jc) باید عددی بین ۱ تا ۱۲۸ باشد.',
+      'Jc (Junk Packet Count) must be between 1 and 128.',
+      'Количество фиктивных пакетов (Jc) должно быть от 1 до 128.',
+      'Jc（填充数据包数量）必须介于 1 到 128 之间。',
+    ));
   }
   if (!Number.isInteger(p.jmin) || !Number.isInteger(p.jmax) || p.jmin < 0 || p.jmin >= p.jmax || p.jmax > 1280) {
-    errs.push(
-      lang === 'fa'
-        ? 'حداقل سایز (Jmin) باید کمتر از حداکثر سایز (Jmax) و حداکثر ۱۲۸۰ بایت باشد.'
-        : 'Jmin must be strictly less than Jmax, and Jmax must be ≤ 1280 B.',
-    );
+    errs.push(message(
+      'حداقل سایز (Jmin) باید کمتر از حداکثر سایز (Jmax) و حداکثر ۱۲۸۰ بایت باشد.',
+      'Jmin must be strictly less than Jmax, and Jmax must be ≤ 1280 B.',
+      'Минимальный размер (Jmin) должен быть меньше максимального (Jmax), не более 1280 байт.',
+      '最小大小 (Jmin) 必须小于最大大小 (Jmax)，且最大值不得超过 1280 字节。',
+    ));
   }
   if (!Number.isInteger(p.s1) || !Number.isInteger(p.s2) || p.s1 < 0 || p.s2 < 0 || p.s1 > 1132 || p.s2 > 1188) {
-    errs.push(
-      lang === 'fa'
-        ? 'مقادیر پدینگ S1 و S2 خارج از محدوده مجاز هستند.'
-        : 'S1 and S2 padding sizes are out of valid range.',
-    );
+    errs.push(message(
+      'مقادیر پدینگ S1 و S2 خارج از محدوده مجاز هستند.',
+      'S1 and S2 padding sizes are out of valid range.',
+      'Размеры заполнения S1 и S2 выходят за допустимые пределы.',
+      'S1 和 S2 填充大小超出有效范围。',
+    ));
   }
   if (p.s1 + 56 === p.s2) {
-    errs.push(
-      lang === 'fa'
-        ? 'قانون اجباری: مقدار S1 + 56 نباید برابر با S2 باشد.'
-        : 'Constraint violated: S1 + 56 must not equal S2.',
-    );
+    errs.push(message(
+      'قانون اجباری: مقدار S1 + 56 نباید برابر با S2 باشد.',
+      'Constraint violated: S1 + 56 must not equal S2.',
+      'Нарушено ограничение: S1 + 56 не должно равняться S2.',
+      '不符合约束：S1 + 56 不得等于 S2。',
+    ));
   }
   const headers = [p.h1, p.h2, p.h3, p.h4];
   const validRange = headers.every((h) => Number.isInteger(h) && h >= 5 && h <= 2147483647);
   if (!validRange) {
-    errs.push(
-      lang === 'fa'
-        ? 'هدرهای H1 تا H4 باید عددی بین ۵ تا ۲۱۴۷۴۸۳۶۴۷ باشند.'
-        : 'Header IDs H1–H4 must be integers between 5 and 2147483647.',
-    );
+    errs.push(message(
+      'هدرهای H1 تا H4 باید عددی بین ۵ تا ۲۱۴۷۴۸۳۶۴۷ باشند.',
+      'Header IDs H1–H4 must be integers between 5 and 2147483647.',
+      'Идентификаторы заголовков H1–H4 должны быть целыми числами от 5 до 2147483647.',
+      'H1–H4 标头 ID 必须是 5 到 2147483647 之间的整数。',
+    ));
   } else if (new Set(headers).size !== 4) {
-    errs.push(
-      lang === 'fa'
-        ? 'هدرهای H1، H2، H3 و H4 باید کاملاً غیرتکراری و یکتا باشند.'
-        : 'Header IDs H1, H2, H3, and H4 must all be strictly distinct.',
-    );
+    errs.push(message(
+      'هدرهای H1، H2، H3 و H4 باید کاملاً غیرتکراری و یکتا باشند.',
+      'Header IDs H1, H2, H3, and H4 must all be strictly distinct.',
+      'Идентификаторы H1, H2, H3 и H4 должны быть уникальными.',
+      'H1、H2、H3 和 H4 标头 ID 必须互不相同。',
+    ));
   }
   return errs;
 }

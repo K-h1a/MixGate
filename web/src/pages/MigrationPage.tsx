@@ -25,7 +25,6 @@ import type {
 } from '../types';
 import { Badge, Button, Card, Input } from '../components/ui/Primitives';
 import { Select } from '../components/ui/Select';
-import { Switch } from '../components/ui/Controls';
 
 export function MigrationPage() {
   const { t } = useI18n();
@@ -42,7 +41,6 @@ export function MigrationPage() {
   const [apiToken, setApiToken] = useState('');
   const [apiUsername, setApiUsername] = useState('');
   const [apiPassword, setApiPassword] = useState('');
-  const [insecureTls, setInsecureTls] = useState(false);
 
   const [targetNodeIds, setTargetNodeIds] = useState<number[]>([]);
   const [importMode, setImportMode] = useState<MigrationImportMode>('inbounds_and_clients');
@@ -105,7 +103,6 @@ export function MigrationPage() {
           token: apiToken.trim() || undefined,
           username: apiUsername.trim() || undefined,
           password: apiPassword || undefined,
-          insecure_tls: insecureTls,
         });
       }
       setPreview(res);
@@ -322,6 +319,7 @@ export function MigrationPage() {
                           onChange={(e) => setApiUrl(e.target.value)}
                           placeholder="https://panel.example.com:8000"
                         />
+                        <p className="mt-1 text-[10px] text-inkMuted">{t.migration.httpsRequired}</p>
                       </div>
                       {sourcePanel === '3xui' && (
                         <div>
@@ -377,11 +375,6 @@ export function MigrationPage() {
                       </div>
                     </div>
 
-                    <Switch
-                      checked={insecureTls}
-                      onChange={setInsecureTls}
-                      label={t.migration.insecureTls}
-                    />
                   </div>
                 )}
               </div>

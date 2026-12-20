@@ -7,12 +7,53 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"mixgate/internal/integrations/mixgatefed"
 )
+
+func newTestClient(cfg Config) (*Client, error) {
+	baseURL, baseHost, err := SanitizeBaseURL(cfg.BaseURL, cfg.BasePath)
+	if err != nil {
+		return nil, err
+	}
+	tlsCfg, err := mixgatefed.BuildTLSConfig(cfg.TLSMode, cfg.PinnedSHA256)
+	if err != nil {
+		return nil, err
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 12 * time.Second
+	}
+	if cfg.APIGeneration == "" {
+		cfg.APIGeneration = GenAuto
+	}
+	if cfg.RetryBaseWait <= 0 {
+		cfg.RetryBaseWait = 150 * time.Millisecond
+	}
+	client := &Client{
+		cfg:      cfg,
+		baseURL:  baseURL,
+		baseHost: baseHost,
+		httpClient: &http.Client{
+			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+			Jar:       jar,
+			Timeout:   cfg.Timeout,
+		},
+	}
+	if cfg.APIGeneration == GenV3Modern || cfg.APIGeneration == GenV2Legacy {
+		client.detectedGen = cfg.APIGeneration
+	}
+	return client, nil
+}
 
 func TestSanitizeBaseURL(t *testing.T) {
 	u, host, err := SanitizeBaseURL("https://panel.example.com:2053/secret/panel/", "/secret/panel")
@@ -166,7 +207,7 @@ func TestThreeXUIV3ModernBearerCSRFAndTLSPin(t *testing.T) {
 	validPin := hex.EncodeToString(leafSum[:])
 	badPin := strings.Repeat("0", 64)
 
-	badPinClient, err := NewClient(Config{
+	badPinClient, err := newTestClient(Config{
 		BaseURL:      srv.URL,
 		BasePath:     "/secret/panel",
 		AuthMode:     "bearer_token",
@@ -181,7 +222,7 @@ func TestThreeXUIV3ModernBearerCSRFAndTLSPin(t *testing.T) {
 		t.Fatalf("expected TLS pin mismatch error, got nil")
 	}
 
-	bearerClient, err := NewClient(Config{
+	bearerClient, err := newTestClient(Config{
 		BaseURL:       srv.URL,
 		BasePath:      "/secret/panel/",
 		PublicHost:    "vpn.germany.example",
@@ -254,7 +295,7 @@ func TestThreeXUIV3ModernBearerCSRFAndTLSPin(t *testing.T) {
 		t.Fatalf("expected vmess host rewritten to vpn.germany.example, got %s", string(vmDecoded))
 	}
 
-	cookieClient, err := NewClient(Config{
+	cookieClient, err := newTestClient(Config{
 		BaseURL:      srv.URL,
 		BasePath:     "/secret",
 		AuthMode:     "cookie_login",
@@ -380,7 +421,7 @@ func TestThreeXUIV2LegacyFallbackAndEmptyResponseReadAfterWrite(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	client, err := NewClient(Config{
+	client, err := newTestClient(Config{
 		BaseURL:       srv.URL,
 		AuthMode:      "cookie_login",
 		Username:      "admin",
@@ -434,5 +475,40 @@ func TestThreeXUIV2LegacyFallbackAndEmptyResponseReadAfterWrite(t *testing.T) {
 	mu.Unlock()
 	if rc != 1 || dc != 1 {
 		t.Fatalf("expected 1 reset and 1 delete call on legacy routes, got reset=%d del=%d", rc, dc)
+	}
+}
+
+func TestNewClientDoesNotFollowRedirects(t *testing.T) {
+	targetReached := make(chan struct{}, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		targetReached <- struct{}{}
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer source.Close()
+
+	client, err := NewClient(Config{
+		BaseURL: "https://panel.example.com",
+		TLSMode: "skip",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.httpClient.Transport = http.DefaultTransport
+
+	resp, err := client.httpClient.Get(source.URL)
+	if err != nil {
+		t.Fatalf("GET redirected endpoint: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusFound)
+	}
+	select {
+	case <-targetReached:
+		t.Fatal("redirect target should not be requested")
+	default:
 	}
 }

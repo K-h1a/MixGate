@@ -54,7 +54,7 @@ func BuildCustomTemplateData(client *models.Client, items []models.ExportedConfi
 	if title == "" {
 		title = "MixGate"
 	}
-	if lang != "fa" {
+	if lang != "fa" && lang != "ru" && lang != "zh" {
 		lang = "en"
 	}
 	dir := "ltr"
@@ -78,10 +78,20 @@ func BuildCustomTemplateData(client *models.Client, items []models.ExportedConfi
 		pct = math.Round(pct*10) / 10
 	}
 
-	expiryDate := "No expiry"
+	expiryDate := map[string]string{
+		"en": "No expiry",
+		"fa": "بدون انقضا",
+		"ru": "Без срока действия",
+		"zh": "永不过期",
+	}[lang]
 	var expiryUnix int64
 	if client.OnHold && client.FirstConnectedAt == nil {
-		expiryDate = "Starts on first connect"
+		expiryDate = map[string]string{
+			"en": "Starts on first connect",
+			"fa": "شروع از اولین اتصال",
+			"ru": "Начнется при первом подключении",
+			"zh": "首次连接后开始",
+		}[lang]
 	} else if client.ExpiryTime != nil {
 		expiryDate = client.ExpiryTime.UTC().Format("2006-01-02 15:04 UTC")
 		expiryUnix = client.ExpiryTime.UTC().Unix()
@@ -242,6 +252,9 @@ func RenderPreviewHTML(themeOrMode string, view ViewSettings, subBaseURL string,
 		view.Theme = NormalizeTheme(mode)
 	}
 	pv := buildPageViewFromData(subURL, client, items, view)
+	if lang == "en" || lang == "fa" || lang == "ru" || lang == "zh" {
+		pv.Language = lang
+	}
 	return renderBuiltinHTML(pv)
 }
 

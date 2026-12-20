@@ -359,7 +359,7 @@ func (s *Server) handlePreviewSubTemplate(w http.ResponseWriter, r *http.Request
 	view := subserver.LoadViewSettings(ctx, s.store)
 	themeParam := strings.TrimSpace(r.URL.Query().Get("theme"))
 	lang := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lang")))
-	if lang != "fa" {
+	if lang != "fa" && lang != "ru" && lang != "zh" {
 		lang = "en"
 	}
 
@@ -382,8 +382,9 @@ func (s *Server) handlePreviewSubTemplate(w http.ResponseWriter, r *http.Request
 				view.CustomTemplateHTML = req.HTML
 				themeParam = "custom"
 			}
-			if strings.EqualFold(req.Lang, "fa") {
-				lang = "fa"
+			switch strings.ToLower(strings.TrimSpace(req.Lang)) {
+			case "fa", "ru", "zh", "en":
+				lang = strings.ToLower(strings.TrimSpace(req.Lang))
 			}
 		}
 	}

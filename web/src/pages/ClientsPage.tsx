@@ -49,6 +49,39 @@ interface ClientsPageProps {
 const GROUP_COLORS = ['#10b981', '#0ea5e9', '#f59e0b', '#ec4899', '#8b5cf6', '#ef4444', '#14b8a6', '#71717a'];
 
 type BulkModalKind = '' | 'attach_inbounds' | 'detach_inbounds' | 'adjust_expiry' | 'adjust_traffic' | 'set_group';
+type ClientQuickFilter = '' | 'expiring' | 'low_traffic' | 'online';
+type ClientSort = 'name' | 'expiry' | 'traffic';
+interface SavedClientView {
+  id: string;
+  name: string;
+  nodeFilter: string;
+  inboundFilter: string;
+  statusFilter: string;
+  groupFilter: string;
+  quickFilter: ClientQuickFilter;
+}
+
+function loadSavedClientViews(): SavedClientView[] {
+  try {
+    const raw = window.localStorage.getItem('mixgate_client_views');
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter(
+          (item): item is SavedClientView =>
+            item &&
+            typeof item.id === 'string' &&
+            typeof item.name === 'string' &&
+            typeof item.nodeFilter === 'string' &&
+            typeof item.inboundFilter === 'string' &&
+            typeof item.statusFilter === 'string' &&
+            typeof item.groupFilter === 'string' &&
+            ['', 'expiring', 'low_traffic', 'online'].includes(item.quickFilter),
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 function InboundMultiPicker({
   inbounds,
@@ -167,6 +200,11 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const [inboundFilter, setInboundFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [groupFilter, setGroupFilter] = useState<string>('');
+  const [quickFilter, setQuickFilter] = useState<ClientQuickFilter>('');
+  const [clientSort, setClientSort] = useState<ClientSort>('name');
+  const [savedViews, setSavedViews] = useState<SavedClientView[]>(loadSavedClientViews);
+  const [savedViewName, setSavedViewName] = useState('');
+  const [activeSavedView, setActiveSavedView] = useState('');
 
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [bulkModal, setBulkModal] = useState<BulkModalKind>('');
@@ -365,6 +403,127 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const inbounds = inboundsQuery.data?.inbounds ?? [];
   const groups = groupsQuery.data?.groups ?? [];
   const clients = clientsQuery.data?.clients ?? [];
+  const quickFilterCounts = useMemo(() => {
+    const now = Date.now();
+    return {
+      expiring: clients.filter((client) => {
+        if (!client.enabled || client.on_hold || !client.expiry_time) return false;
+        const remaining = new Date(client.expiry_time).getTime() - now;
+        return remaining >= 0 && remaining <= 7 * 24 * 60 * 60 * 1000;
+      }).length,
+      low_traffic: clients.filter(
+        (client) =>
+          client.enabled &&
+          client.traffic_limit_bytes > 0 &&
+          client.traffic_used_bytes < client.traffic_limit_bytes &&
+          client.traffic_used_bytes / client.traffic_limit_bytes >= 0.9,
+      ).length,
+      online: clients.filter((client) => client.online).length,
+    };
+  }, [clients]);
+  const visibleClients = useMemo(() => {
+    const now = Date.now();
+    const filtered = clients.filter((client) => {
+      if (quickFilter === 'online') return client.online;
+      if (quickFilter === 'expiring') {
+        if (!client.enabled || client.on_hold || !client.expiry_time) return false;
+        const remaining = new Date(client.expiry_time).getTime() - now;
+        return remaining >= 0 && remaining <= 7 * 24 * 60 * 60 * 1000;
+      }
+      if (quickFilter === 'low_traffic') {
+        return (
+          client.enabled &&
+          client.traffic_limit_bytes > 0 &&
+          client.traffic_used_bytes < client.traffic_limit_bytes &&
+          client.traffic_used_bytes / client.traffic_limit_bytes >= 0.9
+        );
+      }
+      return true;
+    });
+    return filtered.sort((a, b) => {
+      if (clientSort === 'traffic') return b.traffic_used_bytes - a.traffic_used_bytes;
+      if (clientSort === 'expiry') {
+        const aExpiry = a.expiry_time ? new Date(a.expiry_time).getTime() : Number.POSITIVE_INFINITY;
+        const bExpiry = b.expiry_time ? new Date(b.expiry_time).getTime() : Number.POSITIVE_INFINITY;
+        return aExpiry - bExpiry;
+      }
+      return a.email_or_name.localeCompare(b.email_or_name, lang);
+    });
+  }, [clients, clientSort, lang, quickFilter]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('mixgate_client_views', JSON.stringify(savedViews));
+    } catch {
+    }
+  }, [savedViews]);
+
+  const saveCurrentView = () => {
+    const name = savedViewName.trim();
+    if (!name) return;
+    const view: SavedClientView = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name,
+      nodeFilter,
+      inboundFilter,
+      statusFilter,
+      groupFilter,
+      quickFilter,
+    };
+    setSavedViews((current) => [...current.filter((item) => item.name !== name), view]);
+    setActiveSavedView(view.id);
+    setSavedViewName('');
+  };
+
+  const applySavedView = (id: string) => {
+    setActiveSavedView(id);
+    const view = savedViews.find((item) => item.id === id);
+    if (!view) return;
+    setNodeFilter(view.nodeFilter);
+    setInboundFilter(view.inboundFilter);
+    setStatusFilter(view.statusFilter);
+    setGroupFilter(view.groupFilter);
+    setQuickFilter(view.quickFilter);
+    setSearch('');
+  };
+
+  const exportClientsCSV = () => {
+    const csvCell = (value: string | number) => {
+      const text = String(value);
+      const safeText = typeof value === 'string' && /^[\u0000-\u0020]*[=+\-@]/.test(text)
+        ? `'${text}`
+        : text;
+      return `"${safeText.replace(/"/g, '""')}"`;
+    };
+    const header = [
+      t.clients.emailOrName,
+      t.clients.groupName,
+      t.clients.attachedInboundsLabel,
+      t.clients.csvTrafficUsed,
+      t.clients.trafficLimitGB,
+      t.clients.expiry,
+      t.online,
+      t.enabled,
+    ];
+    const rows = visibleClients.map((client) => [
+      client.email_or_name,
+      client.group_name || '',
+      (client.attached_inbounds ?? []).map((inbound) => inbound.inbound_tag).join('; '),
+      bytesToGB(client.traffic_used_bytes),
+      client.traffic_limit_bytes > 0 ? bytesToGB(client.traffic_limit_bytes) : t.unlimited,
+      client.expiry_time || '',
+      client.online ? t.online : t.offline,
+      client.enabled ? t.enabled : t.disabled,
+    ]);
+    const csv = `\uFEFF${[header, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n')}`;
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `mixgate-clients-${new Date().toISOString().slice(0, 10)}.csv`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
 
   const openCreate = () => {
     setEditing(null);
@@ -484,12 +643,12 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const allVisibleSelected = clients.length > 0 && clients.every((c) => selectedIds.includes(c.id));
+  const allVisibleSelected = visibleClients.length > 0 && visibleClients.every((c) => selectedIds.includes(c.id));
   const toggleSelectAllVisible = () => {
     if (allVisibleSelected) {
-      setSelectedIds([]);
+      setSelectedIds((ids) => ids.filter((id) => !visibleClients.some((client) => client.id === id)));
     } else {
-      setSelectedIds(clients.map((c) => c.id));
+      setSelectedIds((ids) => Array.from(new Set([...ids, ...visibleClients.map((c) => c.id)])));
     }
   };
 
@@ -509,10 +668,14 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
         <div className="flex items-center gap-2.5">
           <h1 className="text-xl font-semibold tracking-tight text-ink">{t.clients.title}</h1>
           <Badge tone="neutral" className="font-mono">
-            {clients.length}
+            {visibleClients.length}
           </Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" onClick={exportClientsCSV} disabled={visibleClients.length === 0}>
+            <Download className="h-3.5 w-3.5" />
+            {t.clients.exportCsv}
+          </Button>
           <div className="inline-flex rounded-md border border-hairline bg-subtle p-0.5">
             <button
               type="button"
@@ -644,7 +807,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
             />
           </div>
           <div className="flex items-center justify-end md:col-span-1">
-            {(canEdit || canDelete) && clients.length > 0 && (
+            {(canEdit || canDelete) && visibleClients.length > 0 && (
               <Button
                 type="button"
                 size="sm"
@@ -658,6 +821,80 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               </Button>
             )}
           </div>
+        </div>
+      </Card>
+
+      <Card className="space-y-3 p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {([
+              ['', t.clients.allClients, clients.length],
+              ['expiring', t.clients.expiringSoon, quickFilterCounts.expiring],
+              ['low_traffic', t.clients.lowTraffic, quickFilterCounts.low_traffic],
+              ['online', t.clients.onlineNow, quickFilterCounts.online],
+            ] as const).map(([value, label, count]) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setQuickFilter(value)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+                  quickFilter === value
+                    ? 'border-sky-500/40 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                    : 'border-hairline bg-surface text-inkSecondary hover:border-hairlineHover hover:text-ink',
+                )}
+              >
+                {label}
+                <span className="font-mono text-[10px] opacity-70">{count}</span>
+              </button>
+            ))}
+          </div>
+          <div className="w-full sm:w-48">
+            <Select
+              value={clientSort}
+              onChange={(value) => setClientSort(value as ClientSort)}
+              options={[
+                { value: 'name', label: t.clients.sortName },
+                { value: 'expiry', label: t.clients.sortExpiry },
+                { value: 'traffic', label: t.clients.sortTraffic },
+              ]}
+            />
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 border-t border-hairline pt-3">
+          <div className="min-w-[180px] flex-1 sm:max-w-xs">
+            <Select
+              value={activeSavedView}
+              onChange={applySavedView}
+              options={[
+                { value: '', label: t.clients.savedViews },
+                ...savedViews.map((view) => ({ value: view.id, label: view.name })),
+              ]}
+            />
+          </div>
+          <Input
+            value={savedViewName}
+            onChange={(event) => setSavedViewName(event.target.value)}
+            placeholder={t.clients.viewName}
+            className="w-full sm:max-w-48"
+            maxLength={40}
+          />
+          <Button size="sm" variant="secondary" onClick={saveCurrentView} disabled={!savedViewName.trim()}>
+            {t.clients.saveView}
+          </Button>
+          {activeSavedView && (
+            <Button
+              size="sm"
+              variant="ghost"
+              title={t.clients.deleteView}
+              onClick={() => {
+                setSavedViews((current) => current.filter((view) => view.id !== activeSavedView));
+                setActiveSavedView('');
+              }}
+            >
+              <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+            </Button>
+          )}
         </div>
       </Card>
 
@@ -779,7 +1016,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                     </th>
                   )}
                   <th className="px-3 py-2.5 text-start">{t.clients.emailOrName}</th>
-                  <th className="px-3 py-2.5 text-start">{isFa ? 'وضعیت' : 'Status'}</th>
+                  <th className="px-3 py-2.5 text-start">{t.status}</th>
                   <th className="px-3 py-2.5 text-start">{t.info.activeInbounds}</th>
                   <th className="min-w-[170px] px-3 py-2.5 text-start">{t.clients.traffic}</th>
                   <th className="px-3 py-2.5 text-start">{t.clients.expiry}</th>
@@ -787,7 +1024,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-hairline">
-                {clients.map((cl) => {
+                {visibleClients.map((cl) => {
                   const trafficPct =
                     cl.traffic_limit_bytes > 0
                       ? Math.min(100, Math.round((cl.traffic_used_bytes / cl.traffic_limit_bytes) * 100))
@@ -844,9 +1081,9 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                           {!cl.enabled ? (
                             <Badge tone="rose">{t.disabled}</Badge>
                           ) : depleted ? (
-                            <Badge tone="rose">{isFa ? 'اتمام حجم' : 'Depleted'}</Badge>
+                            <Badge tone="rose">{t.clients.depleted}</Badge>
                           ) : expired ? (
-                            <Badge tone="rose">{isFa ? 'منقضی' : 'Expired'}</Badge>
+                            <Badge tone="rose">{t.clients.expired}</Badge>
                           ) : isWaitingHold ? (
                             <Badge tone="amber">{t.clients.onHold}</Badge>
                           ) : cl.online ? (
@@ -982,7 +1219,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                     </tr>
                   );
                 })}
-                {clients.length === 0 && (
+                {visibleClients.length === 0 && (
                   <tr>
                     <td colSpan={7} className="px-4 py-10 text-center text-xs text-inkMuted">
                       {t.clients.noClients}
@@ -995,7 +1232,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
         </Card>
       ) : (
       <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
-        {clients.map((cl) => {
+        {visibleClients.map((cl) => {
           const trafficPct =
             cl.traffic_limit_bytes > 0
               ? Math.min(100, Math.round((cl.traffic_used_bytes / cl.traffic_limit_bytes) * 100))
@@ -1224,7 +1461,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
             </Card>
           );
         })}
-        {clients.length === 0 && (
+        {visibleClients.length === 0 && (
           <Card className="col-span-full p-8 text-center text-xs text-inkMuted">
             {t.clients.noClients}
           </Card>

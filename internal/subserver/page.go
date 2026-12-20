@@ -8,6 +8,8 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +36,7 @@ type cardView struct {
 
 type pageView struct {
 	Nonce        string
+	Language     string
 	Theme        string
 	ThemeCSS     template.CSS
 	BaseCSS      template.CSS
@@ -359,6 +362,7 @@ func (s *Server) renderPage(w http.ResponseWriter, r *http.Request, client *mode
 	}
 
 	pv := buildPageViewFromData(subURL, client, items, view)
+	pv.Language = detectRequestLang(r)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", fmt.Sprintf(
@@ -369,11 +373,46 @@ func (s *Server) renderPage(w http.ResponseWriter, r *http.Request, client *mode
 }
 
 func detectRequestLang(r *http.Request) string {
-	if q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lang"))); q == "fa" || q == "en" {
+	if q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lang"))); q == "fa" || q == "en" || q == "ru" || q == "zh" {
 		return q
 	}
-	if strings.Contains(strings.ToLower(r.Header.Get("Accept-Language")), "fa") {
-		return "fa"
+	type preference struct {
+		lang    string
+		quality float64
+	}
+	var preferences []preference
+	for _, item := range strings.Split(r.Header.Get("Accept-Language"), ",") {
+		parts := strings.Split(item, ";")
+		tag := strings.TrimSpace(parts[0])
+		if tag == "" {
+			continue
+		}
+		quality := 1.0
+		for _, parameter := range parts[1:] {
+			name, value, ok := strings.Cut(strings.TrimSpace(parameter), "=")
+			if !ok || !strings.EqualFold(name, "q") {
+				continue
+			}
+			parsed, err := strconv.ParseFloat(value, 64)
+			if err != nil || parsed <= 0 || parsed > 1 {
+				quality = 0
+			} else {
+				quality = parsed
+			}
+			break
+		}
+		if quality > 0 {
+			preferences = append(preferences, preference{lang: strings.ToLower(tag), quality: quality})
+		}
+	}
+	sort.SliceStable(preferences, func(i, j int) bool {
+		return preferences[i].quality > preferences[j].quality
+	})
+	for _, preferred := range preferences {
+		lang, _, _ := strings.Cut(preferred.lang, "-")
+		if lang == "fa" || lang == "en" || lang == "ru" || lang == "zh" {
+			return lang
+		}
 	}
 	return "en"
 }
@@ -381,7 +420,7 @@ func detectRequestLang(r *http.Request) string {
 var pageTemplate = template.Must(template.New("page").Parse(pageHTML))
 
 const pageHTML = `<!doctype html>
-<html lang="en" dir="ltr">
+<html lang="{{if .Language}}{{.Language}}{{else}}en{{end}}" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -392,7 +431,7 @@ const pageHTML = `<!doctype html>
 .meter-bar{--pct:{{.UsedPercent}}%}
 </style>
 </head>
-<body data-theme="{{.Theme}}">
+<body data-theme="{{.Theme}}" data-lang="{{.Language}}">
 {{.BackdropHTML}}
 <div class="wrap">
 <div class="top">
@@ -477,6 +516,10 @@ const pageHTML = `<!doctype html>
 {{end}}
 </div>
 <div class="foot">{{.Brand}} · <a href="https://github.com/Mrzinex/MixGate" target="_blank" rel="noopener noreferrer">Powered by MixGate</a></div>
+{{if .Serveable}}<div class="mobile-dock" role="toolbar" aria-label="Subscription actions">
+<button class="btn primary" type="button" data-copy="sub-url"><span data-i18n="copy_sub">Copy subscription</span></button>
+<button class="btn" type="button" id="mobile-apps"><span data-i18n="apps.title">Download Apps</span></button>
+</div>{{end}}
 </div>
 <div class="qr-modal" id="mg-qr-modal" role="dialog" aria-modal="true">
 <div class="qr-dialog">

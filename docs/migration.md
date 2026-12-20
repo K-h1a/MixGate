@@ -2,6 +2,8 @@
 
 The **Migration** page (`/migration`) imports inbounds, users, credentials, traffic counters, and expiry timestamps from existing VPN panels. Every import supports a dry-run preview before writing to the database.
 
+Live 3x-ui, Marzban, and PasarGuard API imports require HTTPS with a trusted certificate. TLS verification cannot be disabled, redirects are rejected for Marzban and PasarGuard, and remote hosts resolving to loopback, private, link-local, or multicast addresses are blocked to prevent credential disclosure and SSRF.
+
 ## Supported Sources
 
 | Source Panel | Input File | Imported Data |

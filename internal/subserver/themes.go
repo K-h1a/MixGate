@@ -21,6 +21,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 .btn .ic-check{display:none}
 .btn.copied .ic-copy{display:none}
 .btn.copied .ic-check{display:inline-block}
+.btn:focus-visible,.tab:focus-visible,.import-chip:focus-visible{outline:3px solid color-mix(in srgb,var(--accent) 70%,white);outline-offset:3px}
 .card{position:relative;background:var(--card);border:1px solid var(--border);border-radius:20px;padding:20px;margin-bottom:16px;backdrop-filter:var(--blur,none);-webkit-backdrop-filter:var(--blur,none);box-shadow:var(--card-shadow,0 10px 30px rgba(0,0,0,.18));overflow:hidden;animation:cardIn .45s cubic-bezier(.2,.8,.2,1) both}
 .card::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;background:var(--specular,none);-webkit-mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
 .card h2{margin:0 0 14px;font-size:.82rem;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.07em;display:flex;align-items:center;gap:8px}
@@ -83,6 +84,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 .foot a{color:inherit;text-decoration:underline;opacity:.85}
 .toast{position:fixed;bottom:22px;inset-inline-end:22px;z-index:120;display:inline-flex;align-items:center;gap:8px;padding:10px 16px;border-radius:12px;border:1px solid var(--ok);background:var(--card);color:var(--ok);font-size:.84rem;font-weight:600;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);box-shadow:0 12px 30px rgba(0,0,0,.35);opacity:0;transform:translateY(10px);pointer-events:none;transition:opacity .18s ease,transform .18s ease}
 .toast.show{opacity:1;transform:translateY(0)}
+.mobile-dock{display:none}
 .qr-modal{position:fixed;inset:0;z-index:110;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(2,6,23,.72);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);opacity:0;pointer-events:none;transition:opacity .18s ease}
 .qr-modal.open{opacity:1;pointer-events:auto}
 .qr-dialog{background:var(--card);border:1px solid var(--border);border-radius:22px;padding:22px;max-width:340px;width:100%;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.45);transform:scale(.95);transition:transform .2s cubic-bezier(.2,.8,.2,1)}
@@ -95,7 +97,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 @keyframes pulseDot{0%,100%{box-shadow:0 0 0 0 currentColor}50%{box-shadow:0 0 0 6px transparent}}
 @keyframes shimmerBar{0%{transform:translateX(-100%)}60%,100%{transform:translateX(200%)}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}}
-@media (max-width:600px){.hero-grid{grid-template-columns:1fr}.ring-box{margin:4px auto 0}.qr{width:114px;height:114px}.wrap{padding:16px 12px 54px}}
+@media (max-width:600px){.hero-grid{grid-template-columns:1fr}.ring-box{margin:4px auto 0}.qr{width:114px;height:114px}.wrap{padding:16px 12px calc(88px + env(safe-area-inset-bottom))}.mobile-dock{position:fixed;z-index:25;inset-inline:12px;bottom:calc(10px + env(safe-area-inset-bottom));display:flex;gap:8px;padding:8px;border:1px solid var(--border);border-radius:16px;background:var(--card);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:0 12px 32px rgba(0,0,0,.28)}.mobile-dock .btn{flex:1;min-height:42px;padding-inline:10px}.foot{margin-bottom:8px}}
 `
 
 func themeCSS(theme string) string {
@@ -180,12 +182,26 @@ var FA={
 "status.active":"فعال","status.on_hold":"در انتظار (از اولین اتصال شروع می‌شود)","status.expired":"منقضی شده","status.depleted":"ترافیک تمام شده","status.disabled":"غیرفعال",
 "kpi.total":"ترافیک کل","kpi.used":"مصرف شده","kpi.remaining":"باقی‌مانده","kpi.days":"زمان باقی‌مانده","kpi.devices":"محدودیت دستگاه",
 "sub.title":"لینک اشتراک","sub.hint":"این لینک را در برنامه‌ی VPN خود وارد کنید یا کد QR را اسکن کنید.","copy":"کپی","copied":"کپی شد","download":"دانلود","qr":"کد QR","open":"باز کردن","close":"بستن",
-"configs.title":"همه‌ی کانفیگ‌ها","apps.title":"دانلود برنامه‌ها","import.title":"ورود سریع با یک کلیک","support":"پشتیبانی","unlimited":"نامحدود","inactive":"این اشتراک فعال نیست و کانفیگ‌ها نمایش داده نمی‌شوند.","onhold.note":"زمان اشتراک با اولین اتصال شروع می‌شود.","days":"روز","lang":"English","used_label":"مصرف شده","expires_in":"باقی‌مانده:","expired_now":"منقضی شده","sub_qr":"کد QR اشتراک"
+"configs.title":"همه‌ی کانفیگ‌ها","apps.title":"دانلود برنامه‌ها","import.title":"ورود سریع با یک کلیک","support":"پشتیبانی","unlimited":"نامحدود","inactive":"این اشتراک فعال نیست و کانفیگ‌ها نمایش داده نمی‌شوند.","onhold.note":"زمان اشتراک با اولین اتصال شروع می‌شود.","days":"روز","lang":"English","used_label":"مصرف شده","expires_in":"باقی‌مانده:","expired_now":"منقضی شده","sub_qr":"کد QR اشتراک","copy_sub":"کپی لینک اشتراک"
+};
+var RU={
+"status.active":"Активна","status.on_hold":"Ожидание (начнется при первом подключении)","status.expired":"Истекла","status.depleted":"Лимит трафика исчерпан","status.disabled":"Отключена",
+"kpi.total":"Всего трафика","kpi.used":"Использовано","kpi.remaining":"Осталось трафика","kpi.days":"Осталось дней","kpi.devices":"Лимит устройств",
+"sub.title":"Ссылка подписки","sub.hint":"Добавьте эту ссылку в VPN-приложение или отсканируйте QR-код.","copy":"Копировать","copied":"Скопировано","download":"Скачать","qr":"QR-код","open":"Открыть","close":"Закрыть",
+"configs.title":"Все конфигурации","apps.title":"Скачать приложения","import.title":"Импорт в один клик","support":"Поддержка","unlimited":"Без ограничений","inactive":"Подписка неактивна, конфигурации скрыты.","onhold.note":"Срок подписки начнется при первом подключении.","days":"дн.","lang":"中文","used_label":"Использовано","expires_in":"Осталось:","expired_now":"Истекла","sub_qr":"QR-код подписки","copy_sub":"Копировать ссылку"
+};
+var ZH={
+"status.active":"正常","status.on_hold":"待启用（首次连接后开始）","status.expired":"已过期","status.depleted":"流量已用完","status.disabled":"已禁用",
+"kpi.total":"总流量","kpi.used":"已用流量","kpi.remaining":"剩余流量","kpi.days":"剩余天数","kpi.devices":"设备限制",
+"sub.title":"订阅链接","sub.hint":"将此链接导入 VPN 应用，或扫描二维码。","copy":"复制","copied":"已复制","download":"下载","qr":"二维码","open":"打开","close":"关闭",
+"configs.title":"所有配置","apps.title":"下载应用","import.title":"一键导入","support":"支持","unlimited":"无限制","inactive":"此订阅未激活，配置已隐藏。","onhold.note":"订阅时长将在首次连接后开始。","days":"天","lang":"EN","used_label":"已使用","expires_in":"剩余：","expired_now":"已过期","sub_qr":"订阅二维码","copy_sub":"复制订阅链接"
 };
 var savedLang=null;
 try{savedLang=localStorage.getItem("mg_sub_lang");}catch(e){}
-var lang=savedLang||((navigator.language||"").toLowerCase().indexOf("fa")===0?"fa":"en");
-function tr(k,fallback){return (lang==="fa"&&FA[k])?FA[k]:fallback;}
+var browserLang=(navigator.language||"").toLowerCase();
+var forcedLang=document.body.getAttribute("data-lang");
+var lang=(forcedLang==="fa"||forcedLang==="ru"||forcedLang==="zh"||forcedLang==="en")?forcedLang:(savedLang==="fa"||savedLang==="ru"||savedLang==="zh"||savedLang==="en")?savedLang:(browserLang.indexOf("fa")===0?"fa":browserLang.indexOf("ru")===0?"ru":browserLang.indexOf("zh")===0?"zh":"en");
+function tr(k,fallback){var dict=lang==="fa"?FA:lang==="ru"?RU:lang==="zh"?ZH:null;return (dict&&dict[k])?dict[k]:fallback;}
 function applyLang(){
 var rtl=lang==="fa";
 document.documentElement.lang=lang;
@@ -193,14 +209,16 @@ document.documentElement.dir=rtl?"rtl":"ltr";
 document.querySelectorAll("[data-i18n]").forEach(function(el){
 if(!el.hasAttribute("data-en")){el.setAttribute("data-en",el.textContent);}
 var k=el.getAttribute("data-i18n");
-el.textContent=(rtl&&FA[k])?FA[k]:el.getAttribute("data-en");
+el.textContent=tr(k,el.getAttribute("data-en"));
 });
 updateCountdown();
 }
 var langBtn=document.getElementById("lang-toggle");
 if(langBtn){
-langBtn.addEventListener("click",function(){lang=lang==="fa"?"en":"fa";try{localStorage.setItem("mg_sub_lang",lang);}catch(e){}applyLang();});
+langBtn.addEventListener("click",function(){var langs=["en","fa","ru","zh"];lang=langs[(langs.indexOf(lang)+1)%langs.length];try{localStorage.setItem("mg_sub_lang",lang);}catch(e){}applyLang();});
 }
+var mobileApps=document.getElementById("mobile-apps");
+if(mobileApps){mobileApps.addEventListener("click",function(){var target=document.getElementById("download-apps");if(target){target.scrollIntoView({behavior:"smooth",block:"start"});}});}
 var toastEl=document.getElementById("mg-toast");
 var toastTimer=null;
 function showToast(msg){

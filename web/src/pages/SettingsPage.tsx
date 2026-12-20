@@ -32,6 +32,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
+import type { Lang } from '../i18n/translations';
 import { cn } from '../lib/utils';
 import type { Admin, SSLMode, SubTheme, TelegramSettings } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
@@ -122,7 +123,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [subTemplateBusy, setSubTemplateBusy] = useState(false);
   const [subPreviewOpen, setSubPreviewOpen] = useState(false);
   const [subPreviewTheme, setSubPreviewTheme] = useState<string>('liquid-glass');
-  const [subPreviewLang, setSubPreviewLang] = useState<'en' | 'fa'>('en');
+  const [subPreviewLang, setSubPreviewLang] = useState<Lang>('en');
   const [subPreviewViewport, setSubPreviewViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [subPreviewSrcDoc, setSubPreviewSrcDoc] = useState<string | null>(null);
   const [subPreviewNonce, setSubPreviewNonce] = useState(0);
@@ -516,7 +517,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
 
   const openSubPreview = async (modeOrTheme: string, useDraft = false) => {
     setFeedback(null);
-    const preferredLang: 'en' | 'fa' = isFa ? 'fa' : 'en';
+    const preferredLang: Lang = lang;
     setSubPreviewLang(preferredLang);
     setSubPreviewTheme(modeOrTheme);
     setSubPreviewSrcDoc(null);
@@ -2706,12 +2707,18 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 size="sm"
                 variant="secondary"
                 onClick={() => {
-                  const next = subPreviewLang === 'en' ? 'fa' : 'en';
+                  const langs: Lang[] = ['en', 'fa', 'ru', 'zh'];
+                  const next = langs[(langs.indexOf(subPreviewLang) + 1) % langs.length];
                   setSubPreviewLang(next);
+                  if (subPreviewSrcDoc && customHtmlDraft.trim()) {
+                    api.renderDraftSubTemplatePreview(customHtmlDraft, next)
+                      .then(setSubPreviewSrcDoc)
+                      .catch((err) => showError(err, 'Failed to render custom HTML preview'));
+                  }
                   setSubPreviewNonce((n) => n + 1);
                 }}
               >
-                {subPreviewLang === 'en' ? 'FA' : 'EN'}
+                {({ en: 'FA', fa: 'RU', ru: '中文', zh: 'EN' })[subPreviewLang]}
               </Button>
             </div>
           </div>

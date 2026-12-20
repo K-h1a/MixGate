@@ -69,8 +69,8 @@ type apiEnvelope struct {
 }
 
 type ServerStatus struct {
-	CPU     float64 `json:"cpu"`
-	Mem     struct {
+	CPU float64 `json:"cpu"`
+	Mem struct {
 		Current uint64 `json:"current"`
 		Total   uint64 `json:"total"`
 	} `json:"mem"`
@@ -268,6 +268,9 @@ func NewClient(cfg Config) (*Client, error) {
 			Transport: transport,
 			Jar:       jar,
 			Timeout:   timeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 	if gen == GenV3Modern || gen == GenV2Legacy {

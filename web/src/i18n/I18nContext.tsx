@@ -19,7 +19,7 @@ const I18nContext = createContext<I18nContextValue | null>(null);
 function loadInitialLang(): Lang {
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
-    if (saved === 'fa' || saved === 'en') {
+    if (saved === 'fa' || saved === 'en' || saved === 'ru' || saved === 'zh') {
       return saved;
     }
   } catch {
@@ -45,7 +45,11 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       lang,
       dir: lang === 'fa' ? 'rtl' : 'ltr',
       setLang: (next: Lang) => setLangState(next),
-      toggleLang: () => setLangState((prev) => (prev === 'en' ? 'fa' : 'en')),
+      toggleLang: () =>
+        setLangState((prev) => {
+          const order: Lang[] = ['en', 'fa', 'ru', 'zh'];
+          return order[(order.indexOf(prev) + 1) % order.length];
+        }),
       t: translations[lang],
     };
   }, [lang]);

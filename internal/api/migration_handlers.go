@@ -84,7 +84,7 @@ type migrationLivePreviewReq struct {
 	Username    string `json:"username"`
 	Password    string `json:"password"`
 	TOTPSecret  string `json:"totp_secret"`
-	InsecureTLS bool   `json:"insecure_tls"`
+	InsecureTLS bool   `json:"insecure_tls"` // Deprecated; live imports always verify TLS certificates.
 	RawContent  string `json:"raw_content"`
 }
 
@@ -229,14 +229,25 @@ func (s *Server) fetchLiveMigration(ctx context.Context, sourcePanel string, req
 			if panel.PanelType != models.PanelType3xUI {
 				return nil, errors.New("selected remote panel is not a 3x-ui panel")
 			}
+			validatedBaseURL, urlErr := migration.ValidateLiveMigrationBaseURL(panel.BaseURL)
+			if urlErr != nil {
+				return nil, urlErr
+			}
 			creds, cErr := s.store.DecryptPanelCredentials(panel.CredentialsEnc)
 			if cErr != nil {
 				return nil, errors.New("failed to decrypt remote 3x-ui credentials")
 			}
+			panel.BaseURL = validatedBaseURL
+			panel.TLSMode = models.TLSModeVerify
+			panel.PinnedSHA256 = ""
 			client, err = new3xUIClient(panel, creds)
 		} else {
 			if strings.TrimSpace(req.BaseURL) == "" {
 				return nil, errors.New("base_url or node_panel_id is required for live 3x-ui import")
+			}
+			validatedBaseURL, urlErr := migration.ValidateLiveMigrationBaseURL(req.BaseURL)
+			if urlErr != nil {
+				return nil, urlErr
 			}
 			authMode := strings.TrimSpace(req.AuthMode)
 			if authMode == "" {
@@ -247,11 +258,8 @@ func (s *Server) fetchLiveMigration(ctx context.Context, sourcePanel string, req
 				}
 			}
 			tlsMode := models.TLSModeVerify
-			if req.InsecureTLS {
-				tlsMode = models.TLSModeSkip
-			}
 			panel := &models.NodePanel{
-				BaseURL:       strings.TrimSpace(req.BaseURL),
+				BaseURL:       validatedBaseURL,
 				BasePath:      strings.TrimSpace(req.BasePath),
 				AuthMode:      authMode,
 				TLSMode:       tlsMode,
