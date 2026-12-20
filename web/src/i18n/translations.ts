@@ -68,7 +68,7 @@ const baseTranslations = {
       verifying: 'Verifying...',
       verifySignIn: 'Verify & Sign In',
       signIn: 'Sign In',
-      serverUnreachable: 'Unable to reach server',
+      serverUnreachable: 'Unable to reach the server',
     },
     placeholder: {
       capabilities: 'Scheduled Module Capabilities',
