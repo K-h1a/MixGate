@@ -61,7 +61,7 @@ func (s *Store) ListOutbounds(ctx context.Context, nodeID int64, protocol string
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY o.id ASC"
+	q += " ORDER BY o.created_at ASC, o.id ASC"
 
 	rows, err := s.query(ctx, q, args...)
 	if err != nil {

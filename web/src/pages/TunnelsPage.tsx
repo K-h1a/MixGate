@@ -37,7 +37,7 @@ import type {
 } from '../types';
 import { Badge, Button, Card, Input, Modal, UnitInput } from '../components/ui/Primitives';
 import { Select, type SelectOption } from '../components/ui/Select';
-import { Accordion, SegmentedControl, Switch } from '../components/ui/Controls';
+import { Accordion, SegmentedControl, Switch, Tabs } from '../components/ui/Controls';
 
 type TunnelsTab = 'tunnels' | 'relays' | 'engines';
 
@@ -168,6 +168,9 @@ export function TunnelsPage() {
   const [tunNoDelay, setTunNoDelay] = useState(true);
   const [tunWsPath, setTunWsPath] = useState('');
   const [tunAutoHost, setTunAutoHost] = useState(true);
+  const [tunSendProxyProto, setTunSendProxyProto] = useState(false);
+  const [tunProxyProtoVersion, setTunProxyProtoVersion] = useState('2');
+  const [tunSyncInboundProxy, setTunSyncInboundProxy] = useState(true);
   const [tunError, setTunError] = useState('');
 
   const [testingId, setTestingId] = useState<number | null>(null);
@@ -269,6 +272,9 @@ export function TunnelsPage() {
         traffic_limit_bytes: limitBytes,
         fallback_mode: tunEngine === 'native' ? tunFallback : '',
         sni: tunSni.trim(),
+        send_proxy_protocol: tunSendProxyProto,
+        proxy_protocol_version: Number(tunProxyProtoVersion) === 1 ? 1 : 2,
+        sync_inbound_proxy_protocol: tunSendProxyProto && tunSyncInboundProxy,
         auto_create_host: tunAutoHost,
       };
       if (editingTunnel) {
@@ -355,6 +361,9 @@ export function TunnelsPage() {
     setTunNoDelay(true);
     setTunWsPath('');
     setTunAutoHost(true);
+    setTunSendProxyProto(false);
+    setTunProxyProtoVersion('2');
+    setTunSyncInboundProxy(true);
     setTunError('');
     setTunnelModalOpen(true);
   };
@@ -389,6 +398,9 @@ export function TunnelsPage() {
     setTunNoDelay(tun.config?.nodelay ?? true);
     setTunWsPath(tun.config?.ws_path || '');
     setTunAutoHost(Boolean(tun.config?.auto_host_id));
+    setTunSendProxyProto(Boolean(tun.send_proxy_protocol));
+    setTunProxyProtoVersion(tun.proxy_protocol_version === 1 ? '1' : '2');
+    setTunSyncInboundProxy(true);
     setTunError('');
     setTunnelModalOpen(true);
   };
@@ -491,15 +503,11 @@ export function TunnelsPage() {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <SegmentedControl
-          value={tab}
-          onChange={(v) => setTab(v as TunnelsTab)}
-          options={[
-            { value: 'tunnels', label: `${isFa ? 'تانل‌ها' : 'Tunnels'} (${upTunnelsCount}/${tunnels.length})` },
-            { value: 'relays', label: `${isFa ? 'سرورهای ایران (mixel)' : 'Iran Relays (mixel)'} (${onlineRelaysCount}/${mixelRelays.length})` },
-            { value: 'engines', label: isFa ? 'موتورهای تانل' : 'Tunnel Engines' },
-          ]}
-        />
+        <Tabs value={tab} onChange={setTab} tabs={[
+            { id: 'tunnels', label: `${isFa ? 'تانل‌ها' : 'Tunnels'} (${upTunnelsCount}/${tunnels.length})` },
+            { id: 'relays', label: `${isFa ? 'سرورهای ایران (mixel)' : 'Iran Relays (mixel)'} (${onlineRelaysCount}/${mixelRelays.length})` },
+            { id: 'engines', label: isFa ? 'موتورهای تانل' : 'Tunnel Engines' },
+          ]} />
 
         <div className="flex flex-wrap items-center gap-2">
           {tab === 'tunnels' && (
@@ -527,7 +535,7 @@ export function TunnelsPage() {
       {feedback && (
         <div
           className={cn(
-            'flex items-center justify-between rounded-[16px] border px-4 py-2.5 text-xs font-medium',
+            'flex items-center justify-between rounded-xl border px-4 py-2.5 text-xs font-medium',
             feedback.type === 'ok'
               ? 'border-[#30d158]/30 bg-[#30d158]/10 text-[#1e8e3e] dark:text-[#30d158]'
               : 'border-[#ff453a]/30 bg-[#ff453a]/10 text-[#ff453a]',
@@ -549,9 +557,9 @@ export function TunnelsPage() {
                 type="button"
                 onClick={() => setEngineFilter(eng)}
                 className={cn(
-                  'rounded-full border px-3 py-1 text-xs font-medium transition-all duration-200 ease-apple',
+                  'rounded-md border px-3 py-1 text-xs font-medium transition-all duration-200 ease-apple',
                   engineFilter === eng
-                    ? 'border-accent bg-accent text-white shadow-[0_4px_12px_rgba(10,132,255,0.28)]'
+                    ? 'border-accent bg-accent text-accentFg'
                     : 'border-hairline bg-subtle text-inkSecondary hover:text-ink',
                 )}
               >
@@ -562,7 +570,7 @@ export function TunnelsPage() {
 
           {filteredTunnels.length === 0 ? (
             <Card className="p-10 text-center">
-              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-[18px] bg-accent/12 text-accent">
+              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-accent/12 text-accent">
                 <Network className="h-5 w-5" />
               </div>
               <div className="text-sm font-semibold text-ink">
@@ -581,7 +589,7 @@ export function TunnelsPage() {
               </div>
             </Card>
           ) : (
-            <div className="grid gap-4 lg:grid-cols-2">
+            <div className="space-y-3">
               {filteredTunnels.map((tun) => {
                 const eng = tun.engine || 'native';
                 const statusTone =
@@ -597,57 +605,116 @@ export function TunnelsPage() {
                 const totalBytes = (tun.rx_bytes || 0) + (tun.tx_bytes || 0);
                 const limitBytes = tun.traffic_limit_bytes || 0;
                 const limitPct = limitBytes > 0 ? Math.min(100, Math.round((totalBytes / limitBytes) * 100)) : 0;
+                const hasProxyProto = Boolean(
+                  tun.send_proxy_protocol || (tun.config as { send_proxy_protocol?: boolean } | undefined)?.send_proxy_protocol,
+                );
+                const hasActualFailure =
+                  tun.enabled &&
+                  (tun.status === 'down' || tun.status === 'degraded') &&
+                  Boolean(tun.iran_error || tun.foreign_error || tun.last_error);
 
                 return (
-                  <Card key={tun.id} className="p-5 space-y-4">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate text-[15px] font-semibold tracking-tight text-ink">
-                            {tun.name}
+                  <Card key={tun.id} className="p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="truncate text-sm font-semibold text-ink">{tun.name}</span>
+                        <Badge tone={statusTone} dot>
+                          {tun.status.toUpperCase()}
+                        </Badge>
+                        {reqPorts.map((p) => (
+                          <span
+                            key={p}
+                            dir="ltr"
+                            title={isFa ? 'پورت فایروال ایران' : 'Iran firewall port'}
+                            className="rounded-md border border-hairline bg-subtle px-1.5 py-0.5 font-mono text-[10px] text-inkMuted"
+                          >
+                            {p}
                           </span>
-                          <Badge tone={statusTone}>{tun.status.toUpperCase()}</Badge>
-                          <Badge tone={engineBadgeTone(eng)}>{engineDisplayName(eng)}</Badge>
-                          <Badge tone="neutral">{tun.mode.toUpperCase()}</Badge>
-                        </div>
-                        <div dir="ltr" className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-xs text-inkMuted">
-                          <span>{tun.iran_node_name} ({tun.iran_node_host}:{tun.listen_port})</span>
-                          <ArrowRight className="h-3 w-3 text-accent" />
-                          <span>{tun.foreign_node_name} (:{tun.target_port})</span>
-                        </div>
+                        ))}
                       </div>
 
                       <div className="flex items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={testingId === tun.id}
+                          onClick={() => handleTestTunnel(tun.id)}
+                        >
+                          {testingId === tun.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Zap className="h-3.5 w-3.5" />
+                          )}
+                          {isFa ? 'تست لینک' : 'Test Link'}
+                        </Button>
                         <Switch
                           checked={tun.enabled}
                           onChange={() => toggleTunnelMutation.mutate(tun.id)}
                         />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-8 w-8 p-0"
+                          title={t.edit}
+                          onClick={() => openEditTunnel(tun)}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-8 w-8 p-0 hover:bg-bad/10 hover:text-bad"
+                          title={t.delete}
+                          onClick={() => {
+                            if (window.confirm(t.confirmDelete)) {
+                              deleteTunnelMutation.mutate(tun.id);
+                            }
+                          }}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                      <div className="rounded-[14px] border border-hairline bg-subtle/70 px-3 py-2">
-                        <div className="text-[10px] text-inkMuted">RTT</div>
-                        <div dir="ltr" className="font-mono text-xs font-semibold text-ink">
-                          {tun.latency_ms > 0 ? `${tun.latency_ms.toFixed(1)} ms` : '—'}
+                    <div
+                      dir="ltr"
+                      className="grid gap-2 rounded-lg border border-hairline bg-inset p-3 text-xs lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:items-center"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-medium uppercase tracking-wider text-inkMuted">
+                          Iran Entry · {tun.iran_node_name || 'mixel'}
+                        </div>
+                        <div className="mt-0.5 truncate font-mono font-semibold text-ink">
+                          {tun.iran_node_host || tun.iran_node_name}:{tun.listen_port}
                         </div>
                       </div>
-                      <div className="rounded-[14px] border border-hairline bg-subtle/70 px-3 py-2">
-                        <div className="text-[10px] text-inkMuted">{isFa ? 'پکت لاس' : 'Loss'}</div>
-                        <div dir="ltr" className="font-mono text-xs font-semibold text-ink">
-                          {tun.packet_loss.toFixed(0)}%
-                        </div>
-                      </div>
-                      <div className="rounded-[14px] border border-hairline bg-subtle/70 px-3 py-2">
-                        <div className="text-[10px] text-inkMuted">{isFa ? 'ترافیک' : 'Traffic'}</div>
-                        <div dir="ltr" className="font-mono text-xs font-semibold text-ink">
+
+                      <div className="flex flex-wrap items-center gap-1.5 border-y border-hairline py-2 lg:border-y-0 lg:px-3 lg:py-0">
+                        <ArrowRight className="hidden h-3.5 w-3.5 text-inkMuted lg:inline" />
+                        <Badge tone={engineBadgeTone(eng)}>{engineDisplayName(eng)}</Badge>
+                        <Badge tone="neutral" className="font-mono">
+                          {tun.mode.toUpperCase()}
+                        </Badge>
+                        {hasProxyProto && (
+                          <Badge tone="emerald" className="font-mono">
+                            PROXY v{tun.proxy_protocol_version || 2}
+                          </Badge>
+                        )}
+                        <Badge tone="neutral" className="font-mono">
+                          {tun.latency_ms > 0 ? `${tun.latency_ms.toFixed(1)} ms` : '— ms'}
+                        </Badge>
+                        <Badge tone="neutral" className="font-mono">
                           {formatBytes(totalBytes)}
-                        </div>
+                        </Badge>
+                        <ArrowRight className="hidden h-3.5 w-3.5 text-inkMuted lg:inline" />
                       </div>
-                      <div className="rounded-[14px] border border-hairline bg-subtle/70 px-3 py-2">
-                        <div className="text-[10px] text-inkMuted">{isFa ? 'اتصال فعال' : 'Pool Conns'}</div>
-                        <div dir="ltr" className="font-mono text-xs font-semibold text-ink">
-                          {tun.active_conns ?? 0}
+
+                      <div className="min-w-0 lg:text-end">
+                        <div className="text-[10px] font-medium uppercase tracking-wider text-inkMuted">
+                          Kharej Exit · {tun.foreign_node_name || 'node_mix'}
+                        </div>
+                        <div className="mt-0.5 truncate font-mono font-semibold text-ink">
+                          {tun.foreign_node_host || tun.foreign_node_name}:{tun.target_port}
                         </div>
                       </div>
                     </div>
@@ -660,11 +727,11 @@ export function TunnelsPage() {
                             {formatBytes(totalBytes)} / {formatBytes(limitBytes)} ({limitPct}%)
                           </span>
                         </div>
-                        <div className="h-1.5 overflow-hidden rounded-full bg-hairline">
+                        <div className="h-1 overflow-hidden rounded-full bg-hairline">
                           <div
                             className={cn(
                               'h-full rounded-full transition-all',
-                              limitPct >= 90 ? 'bg-[#ff453a]' : 'bg-accent',
+                              limitPct >= 90 ? 'bg-bad' : 'bg-accent',
                             )}
                             style={{ width: `${limitPct}%` }}
                           />
@@ -672,21 +739,8 @@ export function TunnelsPage() {
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                      <span className="text-inkMuted">{isFa ? 'پورت‌های باز لازم در ایران:' : 'Open on Iran Firewall:'}</span>
-                      {reqPorts.map((p) => (
-                        <span
-                          key={p}
-                          dir="ltr"
-                          className="rounded-full border border-hairline bg-subtle px-2 py-0.5 font-mono text-[10px] text-inkSecondary"
-                        >
-                          {p}
-                        </span>
-                      ))}
-                    </div>
-
-                    {(tun.iran_error || tun.foreign_error || tun.last_error) && tun.status !== 'up' && (
-                      <div className="space-y-1 rounded-[14px] border border-[#ff9f0a]/30 bg-[#ff9f0a]/10 px-3.5 py-2.5 text-[11px] text-[#b25e00] dark:text-[#ff9f0a]">
+                    {hasActualFailure && (
+                      <div className="space-y-1 rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-[11px] text-bad">
                         {tun.iran_error && (
                           <div dir="ltr" className="font-mono">
                             Iran (mixel): {tun.iran_error}
@@ -708,49 +762,15 @@ export function TunnelsPage() {
                     {liveTest && (
                       <div
                         className={cn(
-                          'rounded-[14px] border px-3.5 py-2 text-xs',
+                          'rounded-lg border px-3 py-2 text-xs',
                           liveTest.reachable && liveTest.target_port_open
-                            ? 'border-[#30d158]/30 bg-[#30d158]/10 text-[#1e8e3e] dark:text-[#30d158]'
-                            : 'border-[#ff453a]/30 bg-[#ff453a]/10 text-[#ff453a]',
+                            ? 'border-ok/30 bg-ok/10 text-[#15803d] dark:text-[#4ade80]'
+                            : 'border-bad/30 bg-bad/10 text-bad',
                         )}
                       >
                         {liveTest.detail || liveTest.error}
                       </div>
                     )}
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={testingId === tun.id}
-                        onClick={() => handleTestTunnel(tun.id)}
-                      >
-                        {testingId === tun.id ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Zap className="h-3.5 w-3.5 text-accent" />
-                        )}
-                        {isFa ? 'تست لینک' : 'Test Link'}
-                      </Button>
-
-                      <div className="flex items-center gap-1.5">
-                        <Button size="sm" variant="ghost" onClick={() => openEditTunnel(tun)}>
-                          <Pencil className="h-3.5 w-3.5" />
-                          {t.edit}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => {
-                            if (window.confirm(t.confirmDelete)) {
-                              deleteTunnelMutation.mutate(tun.id);
-                            }
-                          }}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-[#ff453a]" />
-                        </Button>
-                      </div>
-                    </div>
                   </Card>
                 );
               })}
@@ -763,7 +783,7 @@ export function TunnelsPage() {
         <div className="space-y-4">
           {mixelRelays.length === 0 ? (
             <Card className="p-10 text-center">
-              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-[18px] bg-accent/12 text-accent">
+              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-accent/12 text-accent">
                 <Radio className="h-5 w-5" />
               </div>
               <div className="text-sm font-semibold text-ink">
@@ -851,19 +871,19 @@ export function TunnelsPage() {
                     </div>
 
                     <div className="grid grid-cols-3 gap-2.5">
-                      <div className="rounded-[14px] border border-hairline bg-subtle/70 px-3 py-2">
+                      <div className="rounded-lg border border-hairline bg-subtle/70 px-3 py-2">
                         <div className="text-[10px] text-inkMuted">CPU</div>
                         <div dir="ltr" className="font-mono text-xs font-semibold text-ink">
                           {Math.round(relay.cpu_usage)}%
                         </div>
                       </div>
-                      <div className="rounded-[14px] border border-hairline bg-subtle/70 px-3 py-2">
+                      <div className="rounded-lg border border-hairline bg-subtle/70 px-3 py-2">
                         <div className="text-[10px] text-inkMuted">RAM</div>
                         <div dir="ltr" className="font-mono text-xs font-semibold text-ink">
                           {Math.round(relay.ram_usage)}%
                         </div>
                       </div>
-                      <div className="rounded-[14px] border border-hairline bg-subtle/70 px-3 py-2">
+                      <div className="rounded-lg border border-hairline bg-subtle/70 px-3 py-2">
                         <div className="text-[10px] text-inkMuted">{isFa ? 'تانل فعال' : 'Tunnels'}</div>
                         <div dir="ltr" className="font-mono text-xs font-semibold text-ink">
                           {relay.active_tunnels}
@@ -885,7 +905,7 @@ export function TunnelsPage() {
                           {showErrs ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                         </button>
                         {showErrs && (
-                          <div dir="ltr" className="mt-2 max-h-36 overflow-y-auto rounded-[12px] border border-hairline bg-panel p-2.5 font-mono text-[11px] text-inkSecondary">
+                          <div dir="ltr" className="mt-2 max-h-36 overflow-y-auto rounded-lg border border-hairline bg-panel p-2.5 font-mono text-[11px] text-inkSecondary">
                             {relay.error_logs.map((line, i) => (
                               <div key={i}>{line}</div>
                             ))}
@@ -1079,9 +1099,9 @@ export function TunnelsPage() {
                   type="button"
                   onClick={() => handleEngineChange(eng)}
                   className={cn(
-                    'rounded-[16px] border px-3 py-2.5 text-start transition-all duration-200 ease-apple',
+                    'rounded-xl border px-3 py-2.5 text-start transition-all duration-200 ease-apple',
                     tunEngine === eng
-                      ? 'border-accent bg-accent/14 text-accent shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
+                      ? 'border-accent bg-accent/14 text-accent'
                       : 'border-hairline bg-subtle text-inkSecondary hover:border-hairlineHover hover:text-ink',
                   )}
                 >
@@ -1216,7 +1236,7 @@ export function TunnelsPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-5 rounded-[16px] border border-hairline bg-subtle/60 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-5 rounded-xl border border-hairline bg-subtle/60 px-4 py-3">
             <Switch
               checked={tunCarryTcp}
               onChange={setTunCarryTcp}
@@ -1232,6 +1252,48 @@ export function TunnelsPage() {
               onChange={setTunAutoHost}
               label={isFa ? 'ساخت خودکار Managed Host' : 'Auto-Create Managed Host'}
             />
+          </div>
+
+          <div className="space-y-2.5 rounded-lg border border-hairline bg-subtle/60 p-3">
+            <Switch
+              checked={tunSendProxyProto}
+              onChange={setTunSendProxyProto}
+              label={
+                isFa
+                  ? 'ارسال IP واقعی کاربر (PROXY Protocol)'
+                  : 'Forward Real Client IP (PROXY Protocol)'
+              }
+            />
+            {tunSendProxyProto && (
+              <div className="grid gap-3 pt-1 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-inkMuted">
+                    {isFa ? 'نسخه PROXY Protocol' : 'PROXY Protocol Version'}
+                  </label>
+                  <Select
+                    value={tunProxyProtoVersion}
+                    onChange={setTunProxyProtoVersion}
+                    options={[
+                      { value: '2', label: 'v2 (Binary - Recommended)' },
+                      { value: '1', label: 'v1 (Text)' },
+                    ]}
+                  />
+                </div>
+                {tunInboundId && (
+                  <div className="flex items-end pb-1">
+                    <Switch
+                      checked={tunSyncInboundProxy}
+                      onChange={setTunSyncInboundProxy}
+                      label={
+                        isFa
+                          ? 'فعال‌سازی همزمان Proxy Protocol روی اینباند متصل'
+                          : 'Also enable Proxy Protocol Mode on linked Inbound'
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -1309,7 +1371,7 @@ export function TunnelsPage() {
           </Accordion>
 
           {tunError && (
-            <div className="rounded-[14px] border border-[#ff453a]/30 bg-[#ff453a]/10 px-3.5 py-2.5 text-xs text-[#ff453a]">
+            <div className="rounded-lg border border-[#ff453a]/30 bg-[#ff453a]/10 px-3.5 py-2.5 text-xs text-[#ff453a]">
               {tunError}
             </div>
           )}
@@ -1340,7 +1402,7 @@ export function TunnelsPage() {
                 />
               </div>
               {enrollErr && (
-                <div className="rounded-[14px] border border-[#ff453a]/30 bg-[#ff453a]/10 px-3 py-2 text-xs text-[#ff453a]">
+                <div className="rounded-lg border border-[#ff453a]/30 bg-[#ff453a]/10 px-3 py-2 text-xs text-[#ff453a]">
                   {enrollErr}
                 </div>
               )}
@@ -1376,7 +1438,7 @@ export function TunnelsPage() {
               </div>
               <pre
                 dir="ltr"
-                className="overflow-x-auto rounded-[16px] border border-hairline bg-panel p-3.5 font-mono text-xs text-accent"
+                className="overflow-x-auto rounded-xl border border-hairline bg-panel p-3.5 font-mono text-xs text-accent"
               >
                 {enrollData.command}
               </pre>

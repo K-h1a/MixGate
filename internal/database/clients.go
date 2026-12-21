@@ -69,6 +69,7 @@ type ClientFilter struct {
 	GroupID   int64
 	Status    string
 	Search    string
+	Sort      string
 }
 
 func (s *Store) ListClients(ctx context.Context, f ClientFilter) ([]models.Client, error) {
@@ -119,7 +120,19 @@ func (s *Store) ListClients(ctx context.Context, f ClientFilter) ([]models.Clien
 		}
 	}
 
-	q := clientSelectQuery + " WHERE " + strings.Join(conds, " AND ") + " ORDER BY c.id DESC"
+	orderClause := " ORDER BY c.created_at ASC, c.id ASC"
+	switch strings.ToLower(strings.TrimSpace(f.Sort)) {
+	case "newest", "created_desc", "id_desc":
+		orderClause = " ORDER BY c.created_at DESC, c.id DESC"
+	case "name_asc":
+		orderClause = " ORDER BY LOWER(c.email_or_name) ASC, c.id ASC"
+	case "name_desc":
+		orderClause = " ORDER BY LOWER(c.email_or_name) DESC, c.id DESC"
+	case "traffic_desc":
+		orderClause = " ORDER BY c.traffic_used_bytes DESC, c.id ASC"
+	}
+
+	q := clientSelectQuery + " WHERE " + strings.Join(conds, " AND ") + orderClause
 	rows, err := s.query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list clients: %w", err)
@@ -251,6 +264,11 @@ func (s *Store) SetClientEnabled(ctx context.Context, id int64, enabled bool) er
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) SetClientThrottled(ctx context.Context, id int64, throttled bool) error {
+	_, err := s.exec(ctx, "UPDATE clients SET throttled = ? WHERE id = ? AND deleted_at IS NULL", boolToInt(throttled), id)
+	return err
 }
 
 func (s *Store) SoftDeleteClient(ctx context.Context, id int64) error {
@@ -471,6 +489,7 @@ func (s *Store) scanClient(scanner rowScanner) (*models.Client, error) {
 	c.Enabled = enabledInt == 1
 	c.CreatedAt = parseSQLiteTime(createdRaw)
 	c.OnlineIPs = unmarshalStringList(onlineIPsRaw)
+	c.OnlineDeviceCount = len(c.OnlineIPs)
 	if expiryRaw.Valid && expiryRaw.String != "" {
 		t := parseSQLiteTime(expiryRaw.String)
 		if !t.IsZero() {

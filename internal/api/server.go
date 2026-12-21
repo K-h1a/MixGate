@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"mixgate/internal/events"
 	"mixgate/internal/middleware"
 	"mixgate/internal/models"
+	"mixgate/internal/netsec"
 	"mixgate/internal/pki"
 	"mixgate/internal/publicapi"
 	"mixgate/internal/telegrambot"
@@ -38,10 +40,11 @@ type Server struct {
 	tgBot     *telegrambot.Service
 	tlsMgr    *tlsmgr.Manager
 	pubAPI    *publicapi.Handler
-	startedAt time.Time
-	restartFn func()
-	migCache  *migrationPreviewCache
-	relCache  *releaseCacheState
+	startedAt            time.Time
+	restartFn            func()
+	migCache             *migrationPreviewCache
+	relCache             *releaseCacheState
+	allowLoopbackForTest bool
 }
 
 func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager, limiter *auth.RateLimiter, webFS fs.FS) *Server {
@@ -119,8 +122,19 @@ func (s *Server) TLSManager() *tlsmgr.Manager {
 	return s.tlsMgr
 }
 
+func (s *Server) SetAllowLoopbackForTest(allow bool) {
+	s.allowLoopbackForTest = allow
+}
+
+func (s *Server) netsecOptions() netsec.Options {
+	return netsec.Options{
+		AllowLoopbackForTest:       s.allowLoopbackForTest,
+		DisallowCrossHostRedirects: true,
+	}
+}
+
 func (s *Server) EnableWebhooks(workers int) *publicapi.WebhookDispatcher {
-	disp := publicapi.NewWebhookDispatcher(s.store, workers)
+	disp := publicapi.NewWebhookDispatcherWithOptions(s.store, workers, s.netsecOptions())
 	disp.Attach(s.events)
 	s.hooks = disp
 	return disp
@@ -195,7 +209,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/settings/sub-template/preview", superOnly(s.handlePreviewSubTemplate))
 	mux.Handle("POST /api/settings/sub-template/preview", superOnly(s.handlePreviewSubTemplate))
 	mux.Handle("GET /api/settings/ssl", superOnly(s.handleGetSSLSettings))
+	mux.Handle("GET /api/settings/ssl-status", superOnly(s.handleGetSSLSettings))
 	mux.Handle("PUT /api/settings/ssl", superOnly(s.handleUpdateSSLSettings))
+	mux.Handle("POST /api/settings/ssl/issue", superOnly(s.handleIssueACMESSL))
 	mux.Handle("POST /api/settings/ssl/upload", superOnly(s.handleUploadSSLCert))
 	mux.Handle("GET /api/settings/telegram", superOnly(s.handleGetTelegramSettings))
 	mux.Handle("PUT /api/settings/telegram", superOnly(s.handleUpdateTelegramSettings))
@@ -276,6 +292,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/clients", withPerm(func(p models.AdminPermissions) bool {
 		return p.CanCreateClient || p.CanEditClient || p.CanDeleteClient || p.CanViewStats
 	}, s.handleListClients))
+	mux.Handle("GET /api/clients/{id}", withPerm(func(p models.AdminPermissions) bool {
+		return p.CanCreateClient || p.CanEditClient || p.CanDeleteClient || p.CanViewStats
+	}, s.handleGetClient))
 	mux.Handle("POST /api/clients", withPerm(func(p models.AdminPermissions) bool { return p.CanCreateClient }, s.handleCreateClient))
 	mux.Handle("POST /api/clients/bulk", withPerm(func(p models.AdminPermissions) bool { return p.CanEditClient || p.CanDeleteClient }, s.handleBulkClientAction))
 	mux.Handle("PATCH /api/clients/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanEditClient }, s.handleUpdateClient))
@@ -357,9 +376,24 @@ func (s *Server) Handler() http.Handler {
 
 	return middleware.SecurityHeaders(
 		middleware.StrictDomainLock(s.store,
-			middleware.DynamicPathRouter(s.store, mux),
+			middleware.DynamicPathRouter(s.store, maxBodyLimitMiddleware(mux)),
 		),
 	)
+}
+
+func maxBodyLimitMiddleware(next http.Handler) http.Handler {
+	const defaultMaxBodyBytes = 2 << 20
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/settings/sub-template", "/api/settings/backup/restore", "/api/migration/preview":
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, defaultMaxBodyBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -437,8 +471,21 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
 }
 
+func isMaxBytesError(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+func writeDecodeError(w http.ResponseWriter, err error, fallbackMsg string) {
+	if isMaxBytesError(err) {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+		return
+	}
+	writeError(w, http.StatusBadRequest, fallbackMsg)
+}
+
 func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 2<<20))
 	dec.DisallowUnknownFields()
 	return dec.Decode(dst)
 }

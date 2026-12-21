@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -13,19 +14,21 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
-	"syscall"
 	"time"
+
+	"mixgate/internal/netsec"
 )
 
 type Config struct {
-	BaseURL       string
-	BasePath      string
-	FederationKey string
-	TLSMode       string
-	PinnedSHA256  string
-	Timeout       time.Duration
+	BaseURL              string
+	BasePath             string
+	FederationKey        string
+	TLSMode              string
+	PinnedSHA256         string
+	TLSCertFingerprint   string
+	Timeout              time.Duration
+	AllowLoopbackForTest bool
 }
 
 type APIError struct {
@@ -188,19 +191,16 @@ func BuildTLSConfig(tlsMode string, pinnedSHA256 string) (*tls.Config, error) {
 	switch mode {
 	case "verify":
 		return &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		}, nil
-	case "skip":
-		return &tls.Config{
 			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true,
+			InsecureSkipVerify: false,
 		}, nil
 	case "pin":
-		expected := NormalizeSHA256(pinnedSHA256)
-		if len(expected) != 64 {
+		expectedHex := NormalizeSHA256(pinnedSHA256)
+		if len(expectedHex) != 64 {
 			return nil, errors.New("tls_mode pin requires a 64-character SHA-256 hex fingerprint")
 		}
-		if _, err := hex.DecodeString(expected); err != nil {
+		expectedBytes, err := hex.DecodeString(expectedHex)
+		if err != nil || len(expectedBytes) != sha256.Size {
 			return nil, errors.New("invalid pinned_sha256 hex digest")
 		}
 		return &tls.Config{
@@ -211,83 +211,49 @@ func BuildTLSConfig(tlsMode string, pinnedSHA256 string) (*tls.Config, error) {
 					return errors.New("peer presented no TLS certificates")
 				}
 				sum := sha256.Sum256(rawCerts[0])
-				actual := hex.EncodeToString(sum[:])
-				if actual != expected {
-					return fmt.Errorf("TLS certificate SHA-256 mismatch: expected %s, got %s", expected, actual)
+				if subtle.ConstantTimeCompare(sum[:], expectedBytes) != 1 {
+					return errors.New("TLS certificate SHA-256 fingerprint mismatch")
 				}
 				return nil
 			},
 		}, nil
+	case "skip":
+		return nil, errors.New("tls_mode skip is disallowed; use verify or pin with a SHA-256 certificate fingerprint")
 	default:
 		return nil, fmt.Errorf("unsupported tls_mode: %s", tlsMode)
 	}
 }
 
 func IsBlockedSSRFIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		if ip4[0] == 169 && ip4[1] == 254 {
-			return true
-		}
-		if ip4[0] == 0 {
-			return true
-		}
-	}
-	return false
+	return netsec.IsBlockedIP(ip, netsec.Options{})
+}
+
+func ValidateFederationURL(rawURL string) error {
+	_, err := netsec.ValidateURL(rawURL, netsec.Options{})
+	return err
 }
 
 func ValidateRemotePanelURL(rawURL string) error {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return errors.New("base_url is required")
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return fmt.Errorf("invalid base_url: %w", err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("unsupported base_url scheme %q (only http and https are allowed)", u.Scheme)
-	}
-	host := strings.TrimSpace(u.Hostname())
-	if host == "" {
-		return errors.New("base_url must contain a valid host")
-	}
-	if ip := net.ParseIP(host); ip != nil && IsBlockedSSRFIP(ip) {
-		return fmt.Errorf("base_url host %q is blocked by SSRF policy", host)
-	}
-	return nil
+	_, err := netsec.ValidateURL(rawURL, netsec.Options{})
+	return err
+}
+
+func ValidateRemotePanelURLWithOptions(rawURL string, opts netsec.Options) error {
+	_, err := netsec.ValidateURL(rawURL, opts)
+	return err
 }
 
 func NewSSRFSafeDialer(timeout time.Duration) *net.Dialer {
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-	return &net.Dialer{
-		Timeout:   timeout,
-		KeepAlive: 30 * time.Second,
-		Control: func(_ string, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return fmt.Errorf("invalid dial address: %w", err)
-			}
-			ip := net.ParseIP(host)
-			if ip == nil || IsBlockedSSRFIP(ip) {
-				return fmt.Errorf("connection to %q blocked by SSRF policy", host)
-			}
-			return nil
-		},
-	}
+	return netsec.NewSafeDialer(netsec.Options{Timeout: timeout})
 }
 
 func NewClient(cfg Config) (*Client, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if err := ValidateRemotePanelURL(base); err != nil {
+	opts := netsec.Options{
+		AllowLoopbackForTest:       cfg.AllowLoopbackForTest,
+		DisallowCrossHostRedirects: true,
+	}
+	if _, err := netsec.ValidateURL(base, opts); err != nil {
 		return nil, err
 	}
 	bp := strings.Trim(strings.TrimSpace(cfg.BasePath), "/")
@@ -295,7 +261,15 @@ func NewClient(cfg Config) (*Client, error) {
 		base = base + "/" + bp
 	}
 
-	tlsCfg, err := BuildTLSConfig(cfg.TLSMode, cfg.PinnedSHA256)
+	pin := strings.TrimSpace(cfg.PinnedSHA256)
+	if pin == "" {
+		pin = strings.TrimSpace(cfg.TLSCertFingerprint)
+	}
+	tlsMode := cfg.TLSMode
+	if strings.TrimSpace(tlsMode) == "" && pin != "" {
+		tlsMode = "pin"
+	}
+	tlsCfg, err := BuildTLSConfig(tlsMode, pin)
 	if err != nil {
 		return nil, err
 	}
@@ -303,23 +277,13 @@ func NewClient(cfg Config) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
-
-	safeDialer := NewSSRFSafeDialer(timeout)
-	transport := &http.Transport{
-		DialContext:         safeDialer.DialContext,
-		TLSClientConfig:     tlsCfg,
-		MaxIdleConns:        10,
-		IdleConnTimeout:     60 * time.Second,
-		TLSHandshakeTimeout: 8 * time.Second,
-	}
+	opts.Timeout = timeout
+	opts.TLSConfig = tlsCfg
 
 	return &Client{
 		baseURL:       base,
 		federationKey: strings.TrimSpace(cfg.FederationKey),
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   timeout,
-		},
+		httpClient:    netsec.NewSafeHTTPClient(opts),
 	}, nil
 }
 

@@ -118,6 +118,8 @@ func run() error {
 	defer tgBot.Stop()
 
 	tlsMgr := apiServer.TLSManager()
+	tlsMgr.StartRenewalLoop(ctx, nil)
+	defer tlsMgr.StopRenewalLoop()
 	var activeTLS *tls.Config
 	if tlsMgr.Enabled(ctx) {
 		activeTLS = tlsMgr.TLSConfig()

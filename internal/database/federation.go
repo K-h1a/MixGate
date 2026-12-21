@@ -104,7 +104,7 @@ func (s *Store) GetNodePanelByID(ctx context.Context, id int64) (*models.NodePan
 }
 
 func (s *Store) ListNodePanels(ctx context.Context) ([]models.NodePanel, error) {
-	rows, err := s.query(ctx, "SELECT "+nodePanelSelectCols+" FROM node_panels ORDER BY id ASC")
+	rows, err := s.query(ctx, "SELECT "+nodePanelSelectCols+" FROM node_panels ORDER BY created_at ASC, id ASC")
 	if err != nil {
 		return nil, fmt.Errorf("list node panels: %w", err)
 	}

@@ -13,6 +13,7 @@ import (
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
 	"mixgate/internal/models"
+	"mixgate/internal/netsec"
 
 	_ "modernc.org/sqlite"
 )
@@ -283,7 +284,9 @@ func TestMarzbanPasarGuardSQLiteAndLiveAPIMigration(t *testing.T) {
 	}))
 	defer apiSrv.Close()
 
-	parsedAPI, err := FetchMarzbanLiveAPI(ctx, apiSrv.URL, "admin", "pass", true, SourceMarzban)
+	parsedAPI, err := FetchMarzbanLiveAPIWithOptions(ctx, apiSrv.URL, "admin", "pass", SourceMarzban, netsec.Options{
+		AllowLoopbackForTest: true,
+	})
 	if err != nil {
 		t.Fatalf("FetchMarzbanLiveAPI: %v", err)
 	}

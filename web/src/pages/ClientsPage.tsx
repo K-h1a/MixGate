@@ -513,14 +513,14 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
           </Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-md border border-hairline bg-subtle p-0.5">
+          <div className="hidden rounded-lg border border-hairline bg-inset p-0.5 md:inline-flex">
             <button
               type="button"
               onClick={() => setViewMode('table')}
               title={isFa ? 'نمای جدول' : 'Table View'}
               className={cn(
-                'rounded px-2 py-1 text-xs transition-colors',
-                viewMode === 'table' ? 'bg-surface text-ink shadow-sm' : 'text-inkMuted hover:text-ink',
+                'rounded-md px-2 py-1 text-xs transition-colors',
+                viewMode === 'table' ? 'bg-elevated text-ink ring-1 ring-hairlineHover' : 'text-inkMuted hover:text-ink',
               )}
             >
               <Table2 className="h-3.5 w-3.5" />
@@ -530,8 +530,8 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               onClick={() => setViewMode('cards')}
               title={isFa ? 'نمای کارت' : 'Card View'}
               className={cn(
-                'rounded px-2 py-1 text-xs transition-colors',
-                viewMode === 'cards' ? 'bg-surface text-ink shadow-sm' : 'text-inkMuted hover:text-ink',
+                'rounded-md px-2 py-1 text-xs transition-colors',
+                viewMode === 'cards' ? 'bg-elevated text-ink ring-1 ring-hairlineHover' : 'text-inkMuted hover:text-ink',
               )}
             >
               <LayoutGrid className="h-3.5 w-3.5" />
@@ -551,7 +551,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                 setGroupModalOpen(true);
               }}
             >
-              <FolderPlus className="h-3.5 w-3.5 text-emerald-500" />
+              <FolderPlus className="h-3.5 w-3.5" />
               {t.clients.manageGroups}
             </Button>
           )}
@@ -569,9 +569,9 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
           type="button"
           onClick={() => setGroupFilter('')}
           className={cn(
-            'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+            'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors',
             groupFilter === ''
-              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              ? 'border-accent/40 bg-accent/10 text-ink'
               : 'border-hairline bg-surface text-inkSecondary hover:border-hairlineHover hover:text-ink',
           )}
         >
@@ -584,15 +584,15 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
             type="button"
             onClick={() => setGroupFilter(String(g.id))}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+              'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors',
               groupFilter === String(g.id)
-                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                ? 'border-accent/40 bg-accent/10 text-ink'
                 : 'border-hairline bg-surface text-inkSecondary hover:border-hairlineHover hover:text-ink',
             )}
           >
             <span className="h-2 w-2 rounded-full" style={{ backgroundColor: g.color || '#10b981' }} />
             <span>{g.name}</span>
-            <span className="rounded-full bg-subtle px-1.5 py-0.2 font-mono text-[10px] text-inkMuted">
+            <span className="rounded bg-subtle px-1.5 font-mono text-[10px] text-inkMuted">
               {g.client_count}
             </span>
           </button>
@@ -677,7 +677,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       )}
 
       {selectedIds.length > 0 && (canEdit || canDelete) && (
-        <Card className="sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2 border-emerald-500/40 bg-panel/95 p-3 shadow-lg backdrop-blur-sm">
+        <Card className="sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2 border-emerald-500/40 bg-panel/95 p-3">
           <div className="flex items-center gap-2">
             <Badge tone="emerald">
               {selectedIds.length} {t.clients.selectedCount}
@@ -767,234 +767,251 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
         </Card>
       )}
 
-      {viewMode === 'table' ? (
-        <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-start text-xs">
-              <thead>
-                <tr className="border-b border-hairline bg-subtle/60 text-[11px] font-medium uppercase tracking-wider text-inkMuted">
-                  {(canEdit || canDelete) && (
-                    <th className="w-9 px-3 py-2.5">
-                      <Checkbox checked={allVisibleSelected} onChange={() => toggleSelectAllVisible()} />
-                    </th>
-                  )}
-                  <th className="px-3 py-2.5 text-start">{t.clients.emailOrName}</th>
-                  <th className="px-3 py-2.5 text-start">{isFa ? 'وضعیت' : 'Status'}</th>
-                  <th className="px-3 py-2.5 text-start">{t.info.activeInbounds}</th>
-                  <th className="min-w-[170px] px-3 py-2.5 text-start">{t.clients.traffic}</th>
-                  <th className="px-3 py-2.5 text-start">{t.clients.expiry}</th>
-                  <th className="px-3 py-2.5 text-end">{t.actions}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-hairline">
-                {clients.map((cl) => {
-                  const trafficPct =
-                    cl.traffic_limit_bytes > 0
-                      ? Math.min(100, Math.round((cl.traffic_used_bytes / cl.traffic_limit_bytes) * 100))
-                      : 0;
-                  const isWaitingHold = cl.on_hold && !cl.first_connected_at;
-                  const isSelected = selectedIds.includes(cl.id);
-                  const attached = cl.attached_inbounds ?? [];
-                  const expired = cl.expiry_time ? new Date(cl.expiry_time).getTime() < Date.now() : false;
-                  const depleted = cl.traffic_limit_bytes > 0 && cl.traffic_used_bytes >= cl.traffic_limit_bytes;
+      <Card className={cn('overflow-hidden', viewMode === 'table' ? 'hidden md:block' : 'hidden')}>
+        <div className="overflow-x-auto">
+          <table className="w-full text-start text-xs">
+            <thead>
+              <tr className="h-9 border-b border-hairline bg-inset text-[11px] font-medium uppercase tracking-wider text-inkMuted">
+                {(canEdit || canDelete) && (
+                  <th className="w-9 px-3">
+                    <Checkbox checked={allVisibleSelected} onChange={() => toggleSelectAllVisible()} />
+                  </th>
+                )}
+                <th className="px-3 text-start">{t.clients.emailOrName}</th>
+                <th className="px-3 text-start">{isFa ? 'وضعیت و دستگاه' : 'Status & Devices'}</th>
+                <th className="px-3 text-start">{t.info.activeInbounds}</th>
+                <th className="min-w-[170px] px-3 text-start">{t.clients.traffic}</th>
+                <th className="px-3 text-start">{t.clients.expiry}</th>
+                <th className="px-3 text-end">{t.actions}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-hairline">
+              {clients.map((cl) => {
+                const trafficPct =
+                  cl.traffic_limit_bytes > 0
+                    ? Math.min(100, Math.round((cl.traffic_used_bytes / cl.traffic_limit_bytes) * 100))
+                    : 0;
+                const isWaitingHold = cl.on_hold && !cl.first_connected_at;
+                const isSelected = selectedIds.includes(cl.id);
+                const attached = cl.attached_inbounds ?? [];
+                const expired = cl.expiry_time ? new Date(cl.expiry_time).getTime() < Date.now() : false;
+                const depleted = cl.traffic_limit_bytes > 0 && cl.traffic_used_bytes >= cl.traffic_limit_bytes;
+                const devCount = cl.online_device_count ?? (cl.online_ips?.length ?? 0);
+                const devLimit = cl.max_devices ?? 0;
+                const devTone =
+                  devLimit > 0 && devCount > devLimit
+                    ? 'rose'
+                    : devLimit > 0 && devCount === devLimit
+                      ? 'amber'
+                      : devCount > 0
+                        ? 'emerald'
+                        : 'neutral';
 
-                  return (
-                    <tr
-                      key={cl.id}
-                      className={cn(
-                        'transition-colors hover:bg-subtle/40',
-                        isSelected && 'bg-emerald-500/5',
-                      )}
-                    >
-                      {(canEdit || canDelete) && (
-                        <td className="px-3 py-2.5">
-                          <Checkbox checked={isSelected} onChange={() => toggleSelectClient(cl.id)} />
-                        </td>
-                      )}
-                      <td className="px-3 py-2.5">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${cl.online ? 'bg-emerald-500' : 'bg-zinc-500/50'}`}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setInfoClientId(cl.id)}
-                            className="truncate text-start font-semibold text-ink hover:text-emerald-600 dark:hover:text-emerald-400"
-                          >
-                            {cl.email_or_name}
-                          </button>
-                          {cl.group_name && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-inkSecondary">
-                              <span
-                                className="h-1.5 w-1.5 rounded-full"
-                                style={{ backgroundColor: cl.group_color || '#10b981' }}
-                              />
-                              {cl.group_name}
-                            </span>
-                          )}
-                        </div>
-                        {cl.note && (
-                          <div className="mt-0.5 max-w-[240px] truncate text-[10px] text-inkMuted">
-                            {cl.note}
-                          </div>
-                        )}
+                return (
+                  <tr
+                    key={cl.id}
+                    className={cn(
+                      'h-12 transition-colors hover:bg-subtle/50',
+                      isSelected && 'bg-accent/5',
+                    )}
+                  >
+                    {(canEdit || canDelete) && (
+                      <td className="px-3">
+                        <Checkbox checked={isSelected} onChange={() => toggleSelectClient(cl.id)} />
                       </td>
-                      <td className="px-3 py-2.5">
-                        <div className="flex flex-wrap items-center gap-1">
-                          {!cl.enabled ? (
-                            <Badge tone="rose">{t.disabled}</Badge>
-                          ) : depleted ? (
-                            <Badge tone="rose">{isFa ? 'اتمام حجم' : 'Depleted'}</Badge>
-                          ) : expired ? (
-                            <Badge tone="rose">{isFa ? 'منقضی' : 'Expired'}</Badge>
-                          ) : isWaitingHold ? (
-                            <Badge tone="amber">{t.clients.onHold}</Badge>
-                          ) : cl.online ? (
-                            <Badge tone="emerald">{t.online}</Badge>
-                          ) : (
-                            <Badge tone="emerald">{t.active}</Badge>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="flex flex-wrap items-center gap-1">
-                          {attached.slice(0, 2).map((ai) => (
-                            <Badge key={ai.inbound_id} tone="neutral" className="font-mono text-[10px]">
-                              {ai.inbound_tag}
-                            </Badge>
-                          ))}
-                          {attached.length > 2 && (
-                            <Badge tone="neutral" className="font-mono text-[10px]">
-                              +{attached.length - 2}
-                            </Badge>
-                          )}
-                          {attached.length === 0 && (
-                            <span className="text-inkMuted">{cl.inbound_tag || '-'}</span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="space-y-1">
-                          <div dir="ltr" className="font-mono text-[11px] text-ink">
-                            {formatBytes(cl.traffic_used_bytes)}{' '}
-                            <span className="text-inkMuted">
-                              / {cl.traffic_limit_bytes === 0 ? t.unlimited : formatBytes(cl.traffic_limit_bytes)}
-                            </span>
-                          </div>
-                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-hairline">
-                            <div
-                              className={`h-full rounded-full ${trafficPct >= 90 ? 'bg-rose-500' : 'bg-emerald-500'}`}
-                              style={{ width: `${cl.traffic_limit_bytes === 0 ? 8 : trafficPct}%` }}
+                    )}
+                    <td className="px-3">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`status-dot ${cl.online ? 'bg-ok' : !cl.enabled || expired || depleted ? 'bg-bad' : isWaitingHold ? 'bg-warn' : 'bg-inkMuted'}`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setInfoClientId(cl.id)}
+                          className="truncate text-start font-medium text-ink hover:text-accent"
+                        >
+                          {cl.email_or_name}
+                        </button>
+                        {cl.group_name && (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-hairline bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-inkSecondary">
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: cl.group_color || '#10b981' }}
                             />
-                          </div>
+                            {cl.group_name}
+                          </span>
+                        )}
+                      </div>
+                      {cl.note && (
+                        <div className="max-w-[220px] truncate text-[10px] text-inkMuted">
+                          {cl.note}
                         </div>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <span dir="ltr" className="font-mono text-[11px] text-inkSecondary">
-                          {isWaitingHold
-                            ? `${Math.round(cl.on_hold_duration_sec / 86400)}d (${t.clients.onHold})`
-                            : cl.expiry_time
-                              ? cl.expiry_time.slice(0, 10)
-                              : t.unlimited}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <div className="flex items-center justify-end gap-0.5">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 w-7 p-0 text-sky-500 hover:bg-sky-500/10"
-                            title={isFa ? 'جزئیات کاربر' : 'Client Info'}
-                            onClick={() => setInfoClientId(cl.id)}
-                          >
-                            <Info className="h-3.5 w-3.5" />
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 w-7 p-0"
-                            title={t.clients.exportConfig}
-                            onClick={() => openExport(cl)}
-                          >
-                            <QrCode className="h-3.5 w-3.5 text-emerald-500" />
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 w-7 p-0"
-                            title={t.clients.copySubLink}
-                            onClick={() => handleCopy(`row-sub-${cl.id}`, buildClientSubUrl(cl.sub_token))}
-                          >
-                            {copiedKey === `row-sub-${cl.id}` ? (
-                              <Check className="h-3.5 w-3.5 text-emerald-500" />
-                            ) : (
-                              <Link2 className="h-3.5 w-3.5" />
-                            )}
-                          </Button>
-                          {canEdit && (
-                            <>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-7 w-7 p-0"
-                                title={t.clients.toggleEnable}
-                                onClick={() => toggleMutation.mutate(cl.id)}
-                              >
-                                <Power className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-7 w-7 p-0"
-                                title={t.clients.resetTraffic}
-                                onClick={() => resetMutation.mutate(cl.id)}
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-7 w-7 p-0"
-                                title={t.edit}
-                                onClick={() => openEdit(cl)}
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                              </Button>
-                            </>
+                      )}
+                    </td>
+                    <td className="px-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {!cl.enabled ? (
+                          <Badge tone="neutral" dot>{t.disabled}</Badge>
+                        ) : depleted ? (
+                          <Badge tone="rose" dot>{isFa ? 'اتمام حجم' : 'Depleted'}</Badge>
+                        ) : expired ? (
+                          <Badge tone="rose" dot>{isFa ? 'منقضی' : 'Expired'}</Badge>
+                        ) : isWaitingHold ? (
+                          <Badge tone="amber" dot>{t.clients.onHold}</Badge>
+                        ) : cl.online ? (
+                          <Badge tone="emerald" dot>{t.online}</Badge>
+                        ) : (
+                          <Badge tone="emerald" dot>{t.active}</Badge>
+                        )}
+                        <Badge tone={devTone} className="font-mono text-[10px]">
+                          <span>
+                            {isFa ? 'متصل:' : 'Connected:'}{' '}
+                            <span dir="ltr">
+                              {devCount}/{devLimit > 0 ? devLimit : '∞'}
+                            </span>
+                          </span>
+                        </Badge>
+                      </div>
+                    </td>
+                    <td className="px-3">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {attached.slice(0, 2).map((ai) => (
+                          <Badge key={ai.inbound_id} tone="neutral" className="font-mono text-[10px]">
+                            {ai.inbound_tag}
+                          </Badge>
+                        ))}
+                        {attached.length > 2 && (
+                          <Badge tone="neutral" className="font-mono text-[10px]">
+                            +{attached.length - 2}
+                          </Badge>
+                        )}
+                        {attached.length === 0 && (
+                          <span className="text-inkMuted">{cl.inbound_tag || '-'}</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-3">
+                      <div className="space-y-1">
+                        <div dir="ltr" className="font-mono text-[11px] text-ink">
+                          {formatBytes(cl.traffic_used_bytes)}{' '}
+                          <span className="text-inkMuted">
+                            / {cl.traffic_limit_bytes === 0 ? '∞' : formatBytes(cl.traffic_limit_bytes)}
+                          </span>
+                        </div>
+                        <div className="h-[3px] w-full overflow-hidden rounded-full bg-hairline">
+                          <div
+                            className={`h-full rounded-full ${trafficPct >= 90 ? 'bg-bad' : trafficPct >= 75 ? 'bg-warn' : 'bg-accent'}`}
+                            style={{ width: `${cl.traffic_limit_bytes === 0 ? (cl.traffic_used_bytes > 0 ? 12 : 0) : trafficPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-3">
+                      <span dir="ltr" className="font-mono text-[11px] text-inkSecondary">
+                        {isWaitingHold
+                          ? `${Math.round(cl.on_hold_duration_sec / 86400)}d (${t.clients.onHold})`
+                          : cl.expiry_time
+                            ? cl.expiry_time.slice(0, 10)
+                            : t.unlimited}
+                      </span>
+                    </td>
+                    <td className="px-3">
+                      <div className="flex items-center justify-end gap-0.5">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 w-7 p-0"
+                          title={isFa ? 'جزئیات کاربر' : 'Client Info'}
+                          onClick={() => setInfoClientId(cl.id)}
+                        >
+                          <Info className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 w-7 p-0"
+                          title={t.clients.exportConfig}
+                          onClick={() => openExport(cl)}
+                        >
+                          <QrCode className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 w-7 p-0"
+                          title={t.clients.copySubLink}
+                          onClick={() => handleCopy(`row-sub-${cl.id}`, buildClientSubUrl(cl.sub_token))}
+                        >
+                          {copiedKey === `row-sub-${cl.id}` ? (
+                            <Check className="h-3.5 w-3.5 text-accent" />
+                          ) : (
+                            <Link2 className="h-3.5 w-3.5" />
                           )}
-                          {canDelete && (
+                        </Button>
+                        {canEdit && (
+                          <>
                             <Button
                               size="sm"
                               variant="ghost"
-                              className="h-7 w-7 p-0 text-rose-500 hover:bg-rose-500/10 hover:text-rose-600"
-                              title={t.delete}
-                              onClick={() => {
-                                if (window.confirm(`${t.confirmDelete} (${cl.email_or_name})`)) {
-                                  deleteMutation.mutate(cl.id);
-                                }
-                              }}
+                              className="h-7 w-7 p-0"
+                              title={t.clients.toggleEnable}
+                              onClick={() => toggleMutation.mutate(cl.id)}
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <Power className="h-3.5 w-3.5" />
                             </Button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-                {clients.length === 0 && (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-10 text-center text-xs text-inkMuted">
-                      {t.clients.noClients}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 w-7 p-0"
+                              title={t.clients.resetTraffic}
+                              onClick={() => resetMutation.mutate(cl.id)}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 w-7 p-0"
+                              title={t.edit}
+                              onClick={() => openEdit(cl)}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </Button>
+                          </>
+                        )}
+                        {canDelete && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 w-7 p-0 hover:bg-bad/10 hover:text-bad"
+                            title={t.delete}
+                            onClick={() => {
+                              if (window.confirm(`${t.confirmDelete} (${cl.email_or_name})`)) {
+                                deleteMutation.mutate(cl.id);
+                              }
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
+                      </div>
                     </td>
                   </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      ) : (
-      <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+                );
+              })}
+              {clients.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center text-xs text-inkMuted">
+                    {t.clients.noClients}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      <div className={cn('grid gap-3 md:grid-cols-2 xl:grid-cols-3', viewMode === 'table' && 'md:hidden')}>
         {clients.map((cl) => {
           const trafficPct =
             cl.traffic_limit_bytes > 0
@@ -1058,7 +1075,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
 
                 <div className="flex flex-wrap gap-1.5">
                   {cl.group_name && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-hairline bg-subtle px-2 py-0.5 text-[10px] font-semibold text-ink">
+                    <span className="inline-flex items-center gap-1 rounded-md border border-hairline bg-subtle px-2 py-0.5 text-[10px] font-semibold text-ink">
                       <span
                         className="h-1.5 w-1.5 rounded-full"
                         style={{ backgroundColor: cl.group_color || '#10b981' }}
@@ -1073,7 +1090,13 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                   ))}
                   {attached.length > 4 && <Badge tone="neutral">+{attached.length - 4}</Badge>}
                   <Badge tone="neutral">
-                    <Smartphone className="h-3 w-3" /> {cl.max_devices} {t.clients.devicesBadge}
+                    <Smartphone className="h-3 w-3" />{' '}
+                    <span>
+                      {isFa ? 'متصل:' : 'Connected:'}{' '}
+                      <span dir="ltr" className="font-mono">
+                        {cl.online_device_count ?? (cl.online_ips?.length ?? 0)}/{cl.max_devices || '∞'}
+                      </span>
+                    </span>
                   </Badge>
                   {isWaitingHold && (
                     <Badge tone="amber">
@@ -1103,9 +1126,9 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                         {cl.traffic_limit_bytes === 0 ? t.unlimited : formatBytes(cl.traffic_limit_bytes)}
                       </span>
                     </div>
-                    <div className="h-1.5 overflow-hidden rounded-full bg-hairline">
+                    <div className="h-[3px] overflow-hidden rounded-full bg-hairline">
                       <div
-                        className={`h-full rounded-full transition-all ${trafficPct >= 90 ? 'bg-rose-500' : 'bg-emerald-500'}`}
+                        className={`h-full rounded-full transition-all ${trafficPct >= 90 ? 'bg-bad' : trafficPct >= 75 ? 'bg-warn' : 'bg-accent'}`}
                         style={{ width: `${cl.traffic_limit_bytes === 0 ? 10 : trafficPct}%` }}
                       />
                     </div>
@@ -1230,7 +1253,6 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
           </Card>
         )}
       </div>
-      )}
 
       <Modal
         open={modalOpen}
@@ -1633,7 +1655,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                     className={cn(
                       'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
                       exportIndex === idx
-                        ? 'border-accent bg-accent text-white'
+                        ? 'border-accent bg-accent text-accentFg'
                         : 'border-hairline bg-subtle text-inkSecondary hover:border-hairlineHover hover:text-ink',
                     )}
                   >

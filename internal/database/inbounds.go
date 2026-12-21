@@ -39,9 +39,9 @@ func (s *Store) CreateInbound(ctx context.Context, inb *models.Inbound) (int64, 
 		return 0, fmt.Errorf("encrypt inbound settings: %w", err)
 	}
 	id, err := s.insertID(ctx, `
-		INSERT INTO inbounds (node_id, tag, protocol, engine, listen_port, settings_enc, enabled)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, inb.NodeID, inb.Tag, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.Enabled))
+		INSERT INTO inbounds (node_id, tag, protocol, engine, listen_port, settings_enc, accept_proxy_protocol, enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, inb.NodeID, inb.Tag, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.AcceptProxyProtocol), boolToInt(inb.Enabled))
 	if err != nil {
 		return 0, fmt.Errorf("insert inbound: %w", err)
 	}
@@ -60,7 +60,7 @@ func (s *Store) ListInbounds(ctx context.Context, nodeID int64) ([]models.Inboun
 		q += " WHERE i.node_id = ?"
 		args = append(args, nodeID)
 	}
-	q += " ORDER BY i.id ASC"
+	q += " ORDER BY i.created_at ASC, i.id ASC"
 
 	rows, err := s.query(ctx, q, args...)
 	if err != nil {
@@ -86,9 +86,9 @@ func (s *Store) UpdateInbound(ctx context.Context, inb *models.Inbound) error {
 	}
 	res, err := s.exec(ctx, `
 		UPDATE inbounds
-		SET tag = ?, protocol = ?, engine = ?, listen_port = ?, settings_enc = ?, enabled = ?
+		SET tag = ?, protocol = ?, engine = ?, listen_port = ?, settings_enc = ?, accept_proxy_protocol = ?, enabled = ?
 		WHERE id = ?
-	`, inb.Tag, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.Enabled), inb.ID)
+	`, inb.Tag, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.AcceptProxyProtocol), boolToInt(inb.Enabled), inb.ID)
 	if err != nil {
 		return fmt.Errorf("update inbound: %w", err)
 	}
@@ -120,7 +120,7 @@ func (s *Store) DeleteInbound(ctx context.Context, id int64) error {
 const inboundSelectQuery = `
 	SELECT
 		i.id, i.node_id, n.name, n.host, i.tag, i.protocol, i.engine,
-		i.listen_port, i.settings_enc, i.enabled, i.created_at,
+		i.listen_port, i.settings_enc, i.accept_proxy_protocol, i.enabled, i.created_at,
 		(SELECT COUNT(DISTINCT c.id) FROM clients c LEFT JOIN client_inbounds ci ON ci.client_id = c.id WHERE (c.inbound_id = i.id OR ci.inbound_id = i.id) AND c.deleted_at IS NULL) AS client_count
 	FROM inbounds i
 	JOIN nodes n ON n.id = i.node_id
@@ -128,12 +128,13 @@ const inboundSelectQuery = `
 
 func (s *Store) scanInbound(scanner rowScanner) (*models.Inbound, error) {
 	var inb models.Inbound
+	var acceptProxyInt int
 	var enabledInt int
 	var createdRaw string
 	err := scanner.Scan(
 		&inb.ID, &inb.NodeID, &inb.NodeName, &inb.NodeHost,
 		&inb.Tag, &inb.Protocol, &inb.Engine,
-		&inb.ListenPort, &inb.SettingsEnc, &enabledInt, &createdRaw, &inb.ClientCount,
+		&inb.ListenPort, &inb.SettingsEnc, &acceptProxyInt, &enabledInt, &createdRaw, &inb.ClientCount,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -141,6 +142,7 @@ func (s *Store) scanInbound(scanner rowScanner) (*models.Inbound, error) {
 		}
 		return nil, fmt.Errorf("scan inbound: %w", err)
 	}
+	inb.AcceptProxyProtocol = acceptProxyInt == 1
 	inb.Enabled = enabledInt == 1
 	inb.CreatedAt = parseSQLiteTime(createdRaw)
 	if inb.SettingsEnc != "" {

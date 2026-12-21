@@ -104,9 +104,10 @@ func TestPhase5MixGateFederationRBACAndNodeScoping(t *testing.T) {
 	defer remoteSrv.Close()
 
 	roClient, err := mixgatefed.NewClient(mixgatefed.Config{
-		BaseURL:       remoteSrv.URL,
-		FederationKey: roToken,
-		TLSMode:       "skip",
+		BaseURL:              remoteSrv.URL,
+		FederationKey:        roToken,
+		TLSMode:              "verify",
+		AllowLoopbackForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("new ro client: %v", err)
@@ -132,9 +133,10 @@ func TestPhase5MixGateFederationRBACAndNodeScoping(t *testing.T) {
 	}
 
 	cmClient, _ := mixgatefed.NewClient(mixgatefed.Config{
-		BaseURL:       remoteSrv.URL,
-		FederationKey: cmToken,
-		TLSMode:       "skip",
+		BaseURL:              remoteSrv.URL,
+		FederationKey:        cmToken,
+		TLSMode:              "verify",
+		AllowLoopbackForTest: true,
 	})
 	_, err = cmClient.CreateClient(ctx, mixgatefed.CreateClientRequest{
 		InboundID:   inbBResp.Inbound.ID,
@@ -169,9 +171,10 @@ func TestPhase5MixGateFederationRBACAndNodeScoping(t *testing.T) {
 	}
 
 	fcClient, _ := mixgatefed.NewClient(mixgatefed.Config{
-		BaseURL:       remoteSrv.URL,
-		FederationKey: fcToken,
-		TLSMode:       "skip",
+		BaseURL:              remoteSrv.URL,
+		FederationKey:        fcToken,
+		TLSMode:              "verify",
+		AllowLoopbackForTest: true,
 	})
 	newInb, err := fcClient.CreateInbound(ctx, mixgatefed.CreateInboundRequest{
 		NodeID:     nodeBID,
@@ -192,7 +195,8 @@ func TestPhase5MixGateFederationRBACAndNodeScoping(t *testing.T) {
 }
 
 func TestPhase5UnifiedClientExportLocalWireGuardAndRemote3xUI(t *testing.T) {
-	_, masterStore, masterHandler, superPath, _ := setupPhase2Server(t)
+	masterSrv, masterStore, masterHandler, superPath, _ := setupPhase2Server(t)
+	masterSrv.SetAllowLoopbackForTest(true)
 	cookies, csrf := loginSession(t, masterHandler, superPath, "super", "SuperPass123!")
 
 	mock3xui := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -272,7 +276,7 @@ func TestPhase5UnifiedClientExportLocalWireGuardAndRemote3xUI(t *testing.T) {
 		"public_host":      "de-reality.example.com",
 		"auth_mode":        "bearer_token",
 		"token":            "secret-bearer",
-		"tls_mode":         "skip",
+		"tls_mode":         "verify",
 		"permission_level": "client_management",
 		"api_generation":   "v3_modern",
 		"enabled":          true,

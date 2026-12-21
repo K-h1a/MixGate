@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,9 +101,18 @@ func (s *Server) handleMigrationPreview(w http.ResponseWriter, r *http.Request) 
 
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if parseErr := r.ParseMultipartForm(32 << 20); parseErr != nil {
+			if isMaxBytesError(parseErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "migration upload exceeds maximum size of 128 MB")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "invalid multipart migration upload")
 			return
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		sourcePanel := strings.ToLower(strings.TrimSpace(r.FormValue("source_panel")))
 		file, header, fErr := r.FormFile("file")
 		if fErr != nil {
@@ -110,16 +120,29 @@ func (s *Server) handleMigrationPreview(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		defer file.Close()
-		data, rErr := io.ReadAll(io.LimitReader(file, maxUpload))
-		if rErr != nil || len(data) == 0 {
+		data, rErr := io.ReadAll(io.LimitReader(file, maxUpload+1))
+		if rErr != nil {
+			if isMaxBytesError(rErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "migration upload exceeds maximum size of 128 MB")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "failed to read uploaded migration file")
 			return
 		}
-		parsed, err = parseUploadedMigrationBytes(ctx, sourcePanel, header.Filename, data)
+		if len(data) == 0 {
+			writeError(w, http.StatusBadRequest, "uploaded migration file is empty")
+			return
+		}
+		if len(data) > maxUpload {
+			writeError(w, http.StatusRequestEntityTooLarge, "migration upload exceeds maximum size of 128 MB")
+			return
+		}
+		safeFilename := filepath.Base(strings.TrimSpace(header.Filename))
+		parsed, err = parseUploadedMigrationBytes(ctx, sourcePanel, safeFilename, data)
 	} else {
 		var req migrationLivePreviewReq
 		if decErr := decodeJSON(r, &req); decErr != nil {
-			writeError(w, http.StatusBadRequest, "invalid migration preview payload")
+			writeDecodeError(w, decErr, "invalid migration preview payload")
 			return
 		}
 		sourcePanel := strings.ToLower(strings.TrimSpace(req.SourcePanel))
@@ -233,7 +256,7 @@ func (s *Server) fetchLiveMigration(ctx context.Context, sourcePanel string, req
 			if cErr != nil {
 				return nil, errors.New("failed to decrypt remote 3x-ui credentials")
 			}
-			client, err = new3xUIClient(panel, creds)
+			client, err = s.new3xUIClient(panel, creds)
 		} else {
 			if strings.TrimSpace(req.BaseURL) == "" {
 				return nil, errors.New("base_url or node_panel_id is required for live 3x-ui import")
@@ -247,9 +270,6 @@ func (s *Server) fetchLiveMigration(ctx context.Context, sourcePanel string, req
 				}
 			}
 			tlsMode := models.TLSModeVerify
-			if req.InsecureTLS {
-				tlsMode = models.TLSModeSkip
-			}
 			panel := &models.NodePanel{
 				BaseURL:       strings.TrimSpace(req.BaseURL),
 				BasePath:      strings.TrimSpace(req.BasePath),
@@ -263,7 +283,7 @@ func (s *Server) fetchLiveMigration(ctx context.Context, sourcePanel string, req
 				Password:   req.Password,
 				TOTPSecret: strings.TrimSpace(req.TOTPSecret),
 			}
-			client, err = new3xUIClient(panel, creds)
+			client, err = s.new3xUIClient(panel, creds)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("init 3x-ui client: %w", err)

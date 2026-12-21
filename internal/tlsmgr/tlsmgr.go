@@ -7,9 +7,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +21,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"mixgate/internal/database"
+	"mixgate/internal/nginxmgr"
 )
 
 const (
@@ -56,6 +61,7 @@ type CertStatus struct {
 	Role      string    `json:"role"`
 	Domain    string    `json:"domain"`
 	Source    string    `json:"source"`
+	Active    bool      `json:"active"`
 	Subject   string    `json:"subject"`
 	Issuer    string    `json:"issuer"`
 	SANs      []string  `json:"sans"`
@@ -65,6 +71,13 @@ type CertStatus struct {
 	Error     string    `json:"error,omitempty"`
 }
 
+type IssueACMEResult struct {
+	InstalledNginx bool         `json:"installed_nginx"`
+	NginxApplied   bool         `json:"nginx_applied"`
+	Certificates   []CertStatus `json:"certificates"`
+	Message        string       `json:"message"`
+}
+
 type cachedCert struct {
 	cert    *tls.Certificate
 	loaded  time.Time
@@ -72,19 +85,33 @@ type cachedCert struct {
 }
 
 type Manager struct {
-	store   *database.Store
-	dataDir string
-	acme    *autocert.Manager
+	store      *database.Store
+	dataDir    string
+	certsDir   string
+	webrootDir string
+	issuer     *ACMEIssuer
+	acme       *autocert.Manager
 
 	mu    sync.Mutex
 	cache map[string]*cachedCert
+
+	renewCancel context.CancelFunc
 }
 
 func New(store *database.Store, dataDir string) *Manager {
+	certsDir := DefaultCertsDir
+	webrootDir := DefaultWebrootDir
+	if cleanData := strings.TrimSpace(dataDir); cleanData != "" && cleanData != "/var/lib/mixgate" {
+		certsDir = filepath.Join(cleanData, "certs")
+		webrootDir = filepath.Join(cleanData, "acme-webroot")
+	}
 	m := &Manager{
-		store:   store,
-		dataDir: dataDir,
-		cache:   make(map[string]*cachedCert),
+		store:      store,
+		dataDir:    dataDir,
+		certsDir:   certsDir,
+		webrootDir: webrootDir,
+		issuer:     NewACMEIssuer(certsDir, webrootDir),
+		cache:      make(map[string]*cachedCert),
 	}
 	m.acme = &autocert.Manager{
 		Prompt:     autocert.AcceptTOS,
@@ -93,6 +120,18 @@ func New(store *database.Store, dataDir string) *Manager {
 		Email:      "",
 	}
 	return m
+}
+
+func (m *Manager) CertsDir() string {
+	return m.certsDir
+}
+
+func (m *Manager) WebrootDir() string {
+	return m.webrootDir
+}
+
+func (m *Manager) Issuer() *ACMEIssuer {
+	return m.issuer
 }
 
 func (m *Manager) LoadConfig(ctx context.Context) Config {
@@ -253,63 +292,225 @@ func (m *Manager) TLSConfig() *tls.Config {
 }
 
 func (m *Manager) HTTPChallengeHandler(fallback http.Handler) http.Handler {
-	return m.acme.HTTPHandler(fallback)
+	fs := http.FileServer(http.Dir(m.webrootDir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		if fallback != nil {
+			fallback.ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
 }
 
 func (m *Manager) IssueACME(ctx context.Context, domain, email, subDomain string) error {
+	_, err := m.IssueACMEWithResult(ctx, domain, email, subDomain, 2053, 2096, true, "")
+	return err
+}
+
+func (m *Manager) IssueACMEWithResult(
+	ctx context.Context,
+	domain, email, subDomain string,
+	panelPort, subPort int,
+	strictDomainLock bool,
+	expectedIP string,
+) (IssueACMEResult, error) {
 	cleanDomain := strings.ToLower(strings.TrimSpace(domain))
-	if cleanDomain == "" {
-		return errors.New("domain is required")
+	cleanSub := strings.ToLower(strings.TrimSpace(subDomain))
+	if cleanDomain == "" && cleanSub == "" {
+		return IssueACMEResult{}, errors.New("panel domain or subscription domain is required")
 	}
 	cleanEmail := strings.TrimSpace(email)
 	if cleanEmail == "" {
-		return errors.New("email is required")
+		cleanEmail = strings.TrimSpace(m.store.GetSettingOrDefault(ctx, keyACMEEmail, ""))
 	}
-	cleanSub := strings.ToLower(strings.TrimSpace(subDomain))
 
-	if err := m.store.SetSetting(ctx, keyPanelDomain, cleanDomain, false); err != nil {
-		return err
+	if cleanDomain != "" {
+		if err := m.store.SetSetting(ctx, keyPanelDomain, cleanDomain, false); err != nil {
+			return IssueACMEResult{}, err
+		}
 	}
 	if cleanSub != "" {
 		if err := m.store.SetSetting(ctx, keySubDomain, cleanSub, false); err != nil {
-			return err
+			return IssueACMEResult{}, err
 		}
 	}
-	if err := m.store.SetSetting(ctx, keyACMEEmail, cleanEmail, false); err != nil {
-		return err
+	if cleanEmail != "" {
+		if err := m.store.SetSetting(ctx, keyACMEEmail, cleanEmail, false); err != nil {
+			return IssueACMEResult{}, err
+		}
 	}
 	if err := m.store.SetSetting(ctx, keyMode, ModeACME, false); err != nil {
-		return err
+		return IssueACMEResult{}, err
 	}
 	m.invalidate()
 
-	m.acme.Email = cleanEmail
-	var challengeSrv *http.Server
-	if ln, err := net.Listen("tcp", ":80"); err == nil {
-		challengeSrv = &http.Server{
-			Handler:           m.acme.HTTPHandler(nil),
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		go func() {
-			_ = challengeSrv.Serve(ln)
-		}()
-		defer func() {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = challengeSrv.Shutdown(shutCtx)
-		}()
+	targets := make([]string, 0, 2)
+	if cleanDomain != "" {
+		targets = append(targets, cleanDomain)
 	}
-
-	targets := []string{cleanDomain}
 	if cleanSub != "" && cleanSub != cleanDomain {
 		targets = append(targets, cleanSub)
 	}
-	for _, host := range targets {
-		if _, err := m.acme.GetCertificate(&tls.ClientHelloInfo{ServerName: host}); err != nil {
-			return fmt.Errorf("acme certificate issuance for %s failed: %w", host, err)
+
+	var res IssueACMEResult
+	nginxReady := false
+	if runtime.GOOS == "linux" {
+		installedNow, nErr := nginxmgr.ApplyACMEChallengeConfig(ctx, targets, m.webrootDir)
+		if nErr == nil {
+			nginxReady = true
+			res.InstalledNginx = installedNow
 		}
 	}
-	return nil
+
+	var challengeSrv *http.Server
+	if !nginxReady {
+		_ = os.MkdirAll(filepath.Join(m.webrootDir, ".well-known", "acme-challenge"), 0o755)
+		if ln, lnErr := net.Listen("tcp", ":80"); lnErr == nil {
+			challengeSrv = &http.Server{
+				Handler:           m.HTTPChallengeHandler(nil),
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() {
+				_ = challengeSrv.Serve(ln)
+			}()
+			defer func() {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = challengeSrv.Shutdown(shutCtx)
+			}()
+		}
+	}
+
+	for _, host := range targets {
+		if _, err := m.issuer.IssueDomain(ctx, host, cleanEmail); err != nil {
+			res.Certificates = m.Status(ctx)
+			return res, err
+		}
+	}
+	m.invalidate()
+
+	if runtime.GOOS == "linux" {
+		applyRes, applyErr := nginxmgr.ApplyNginxConfig(ctx, nginxmgr.Config{
+			PanelDomain:      cleanDomain,
+			SubDomain:        cleanSub,
+			PanelPort:        panelPort,
+			SubPort:          subPort,
+			StrictDomainLock: strictDomainLock,
+			CertsDir:         m.certsDir,
+			ACMEWebroot:      m.webrootDir,
+		}, expectedIP, false)
+		if applyErr == nil && applyRes.Applied {
+			res.NginxApplied = true
+			if applyRes.InstalledNginx {
+				res.InstalledNginx = true
+			}
+		}
+	}
+
+	res.Certificates = m.Status(ctx)
+	res.Message = "Let's Encrypt SSL certificates issued and activated successfully"
+	return res, nil
+}
+
+func (m *Manager) StartRenewalLoop(ctx context.Context, onRenewed func()) {
+	m.mu.Lock()
+	if m.renewCancel != nil {
+		m.mu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	m.renewCancel = cancel
+	m.mu.Unlock()
+
+	go func() {
+		initial := time.NewTimer(5 * time.Minute)
+		defer initial.Stop()
+		select {
+		case <-loopCtx.Done():
+			return
+		case <-initial.C:
+			m.RenewDueCertificates(loopCtx, onRenewed)
+		}
+
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-ticker.C:
+				m.RenewDueCertificates(loopCtx, onRenewed)
+			}
+		}
+	}()
+}
+
+func (m *Manager) StopRenewalLoop() {
+	m.mu.Lock()
+	cancel := m.renewCancel
+	m.renewCancel = nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (m *Manager) RenewDueCertificates(ctx context.Context, onRenewed func()) bool {
+	cfg := m.LoadConfig(ctx)
+	if cfg.Mode != ModeACME {
+		return false
+	}
+	panelDomain, subDomain := m.domains(ctx)
+	targets := make([]string, 0, 2)
+	if panelDomain != "" {
+		targets = append(targets, panelDomain)
+	}
+	if subDomain != "" && subDomain != panelDomain {
+		targets = append(targets, subDomain)
+	}
+	if len(targets) == 0 {
+		return false
+	}
+
+	renewedAny := false
+	for _, host := range targets {
+		if !m.issuer.NeedsRenewal(host) {
+			continue
+		}
+		renewCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		_, err := m.issuer.IssueDomain(renewCtx, host, cfg.ACMEEmail)
+		cancel()
+		if err != nil {
+			log.Printf("acme auto-renewal for %s failed: %v", host, err)
+			continue
+		}
+		renewedAny = true
+	}
+
+	if renewedAny {
+		m.invalidate()
+		if onRenewed != nil {
+			onRenewed()
+		} else if runtime.GOOS == "linux" {
+			panelPort, _ := strconv.Atoi(m.store.GetSettingOrDefault(ctx, "panel_port", "2053"))
+			subPort, _ := strconv.Atoi(m.store.GetSettingOrDefault(ctx, "sub_port", "2096"))
+			strictLock := strings.EqualFold(m.store.GetSettingOrDefault(ctx, "strict_domain_lock", "true"), "true")
+			_, _ = nginxmgr.ApplyNginxConfig(ctx, nginxmgr.Config{
+				PanelDomain:      panelDomain,
+				SubDomain:        subDomain,
+				PanelPort:        panelPort,
+				SubPort:          subPort,
+				StrictDomainLock: strictLock,
+				CertsDir:         m.certsDir,
+				ACMEWebroot:      m.webrootDir,
+			}, "", false)
+		}
+	}
+	return renewedAny
 }
 
 func (m *Manager) loadPair(cacheID, certPath, keyPath, certPEM, keyPEM string) (*tls.Certificate, error) {
@@ -356,7 +557,6 @@ func (m *Manager) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, 
 	case ModeUpload:
 		return m.loadPair("panel-upload", "", "", m.store.GetSettingOrDefault(ctx, keyCertPEM, ""), m.store.GetSettingOrDefault(ctx, keyKeyPEM, ""))
 	case ModeACME:
-		m.acme.Email = cfg.ACMEEmail
 		if sni == "" {
 			sni = panelDomain
 			if sni == "" {
@@ -364,6 +564,10 @@ func (m *Manager) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, 
 			}
 			hello.ServerName = sni
 		}
+		if certPath, keyPath, ok := m.issuer.CertPaths(sni); ok {
+			return m.loadPair("acme-"+sni, certPath, keyPath, "", "")
+		}
+		m.acme.Email = cfg.ACMEEmail
 		return m.acme.GetCertificate(hello)
 	default:
 		return nil, errors.New("tls is not enabled")
@@ -371,16 +575,18 @@ func (m *Manager) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, 
 }
 
 func describe(role, domain, source string, leaf *x509.Certificate) CertStatus {
+	daysLeft := int(time.Until(leaf.NotAfter).Hours() / 24)
 	st := CertStatus{
 		Role:      role,
 		Domain:    domain,
 		Source:    source,
+		Active:    time.Now().Before(leaf.NotAfter) && time.Now().After(leaf.NotBefore.Add(-time.Minute)),
 		Subject:   leaf.Subject.CommonName,
 		Issuer:    leaf.Issuer.CommonName,
 		SANs:      append(append([]string{}, leaf.DNSNames...), ipStrings(leaf)...),
 		NotBefore: leaf.NotBefore,
 		NotAfter:  leaf.NotAfter,
-		DaysLeft:  int(time.Until(leaf.NotAfter).Hours() / 24),
+		DaysLeft:  daysLeft,
 	}
 	if st.Issuer == "" && len(leaf.Issuer.Organization) > 0 {
 		st.Issuer = leaf.Issuer.Organization[0]
@@ -427,6 +633,16 @@ func leafFromACMECache(ctx context.Context, cache autocert.Cache, domain string)
 	}
 }
 
+func (m *Manager) leafForACMEDomain(ctx context.Context, domain string) (*x509.Certificate, error) {
+	if certPath, keyPath, ok := m.issuer.CertPaths(domain); ok {
+		return leafFromPair(certPath, keyPath, "", "")
+	}
+	if leaf, err := leafFromACMECache(ctx, m.acme.Cache, domain); err == nil {
+		return leaf, nil
+	}
+	return nil, errors.New("certificate not yet issued; click Issue / Renew SSL Now to obtain a Let's Encrypt certificate")
+}
+
 func (m *Manager) Status(ctx context.Context) []CertStatus {
 	cfg := m.LoadConfig(ctx)
 	panelDomain, subDomain := m.domains(ctx)
@@ -448,10 +664,10 @@ func (m *Manager) Status(ctx context.Context) []CertStatus {
 		if domain == "" {
 			domain = subDomain
 		}
-		leaf, err = leafFromACMECache(ctx, m.acme.Cache, domain)
+		leaf, err = m.leafForACMEDomain(ctx, domain)
 	}
 	if err != nil {
-		panelStatus = CertStatus{Role: "panel", Domain: panelDomain, Source: cfg.Mode, Error: err.Error()}
+		panelStatus = CertStatus{Role: "panel", Domain: panelDomain, Source: cfg.Mode, Active: false, Error: err.Error()}
 	} else {
 		panelStatus = describe("panel", panelDomain, cfg.Mode, leaf)
 	}
@@ -469,7 +685,7 @@ func (m *Manager) Status(ctx context.Context) []CertStatus {
 			source = ModeCustom
 			subLeaf, subErr = leafFromPair(cfg.SubCertPath, cfg.SubKeyPath, "", "")
 		case cfg.Mode == ModeACME:
-			subLeaf, subErr = leafFromACMECache(ctx, m.acme.Cache, subDomain)
+			subLeaf, subErr = m.leafForACMEDomain(ctx, subDomain)
 		default:
 			subLeaf, subErr = leaf, err
 		}
@@ -478,7 +694,7 @@ func (m *Manager) Status(ctx context.Context) []CertStatus {
 			if subErr != nil {
 				msg = subErr.Error()
 			}
-			statuses = append(statuses, CertStatus{Role: "sub", Domain: subDomain, Source: source, Error: msg})
+			statuses = append(statuses, CertStatus{Role: "sub", Domain: subDomain, Source: source, Active: false, Error: msg})
 		} else {
 			statuses = append(statuses, describe("sub", subDomain, source, subLeaf))
 		}

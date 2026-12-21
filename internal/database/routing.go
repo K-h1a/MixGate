@@ -107,7 +107,7 @@ func (s *Store) ListRoutingRules(ctx context.Context, nodeID int64, inboundID in
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY r.id ASC"
+	q += " ORDER BY r.created_at ASC, r.id ASC"
 
 	rows, err := s.query(ctx, q, args...)
 	if err != nil {

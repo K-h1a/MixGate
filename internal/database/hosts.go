@@ -81,7 +81,7 @@ func (s *Store) ListInboundHosts(ctx context.Context, inboundID int64) ([]models
 		q += " WHERE h.inbound_id = ?"
 		args = append(args, inboundID)
 	}
-	q += " ORDER BY h.inbound_id ASC, h.sort_order ASC, h.created_at ASC"
+	q += " ORDER BY h.inbound_id ASC, h.sort_order ASC, h.created_at ASC, h.id ASC"
 
 	rows, err := s.query(ctx, q, args...)
 	if err != nil {

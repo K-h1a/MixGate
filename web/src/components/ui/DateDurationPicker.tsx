@@ -171,7 +171,7 @@ export function DateDurationPicker({
           disabled={disabled}
           onClick={() => !disabled && setOpen((o) => !o)}
           className={cn(
-            'flex w-full items-center justify-between gap-2 rounded-md border border-hairline bg-subtle px-3 py-1.5 text-sm transition-colors hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent/30 disabled:cursor-not-allowed disabled:opacity-50',
+            'flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-hairline bg-inset px-3 text-[13px] transition-colors hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50',
           )}
         >
           <span className="flex items-center gap-2 truncate">
@@ -208,7 +208,7 @@ export function DateDurationPicker({
       {open && !disabled && (
         <div
           dir="ltr"
-          className="absolute start-0 z-50 mt-1 w-64 rounded-lg border border-hairline bg-elevated p-3 shadow-2xl shadow-black/40"
+          className="glass-modal absolute start-0 z-50 mt-1 w-64 rounded-xl p-3"
         >
           <div className="mb-2 flex items-center justify-between">
             <button
@@ -257,9 +257,9 @@ export function DateDurationPicker({
                   className={cn(
                     'flex h-7 w-7 items-center justify-center rounded-md font-mono text-xs transition-colors',
                     isSelected
-                      ? 'bg-accent font-semibold text-white'
+                      ? 'bg-accent font-semibold text-accentFg'
                       : isToday
-                        ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                        ? 'border border-accent/40 bg-accent/10 text-ink'
                         : 'text-inkSecondary hover:bg-subtle hover:text-ink',
                   )}
                 >

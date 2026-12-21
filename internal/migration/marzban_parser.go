@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"mixgate/internal/database"
+	"mixgate/internal/netsec"
 	"mixgate/internal/nodeagent/xray"
 
 	_ "modernc.org/sqlite"
@@ -306,6 +307,18 @@ func ParseMarzbanJSON(raw []byte, sourceLabel string) (*ParseResult, error) {
 }
 
 func FetchMarzbanLiveAPI(ctx context.Context, baseURL, username, password string, insecureTLS bool, sourceLabel string) (*ParseResult, error) {
+	_ = insecureTLS
+	return FetchMarzbanLiveAPIWithOptions(ctx, baseURL, username, password, sourceLabel, netsec.Options{
+		Timeout:                    30 * time.Second,
+		DisallowCrossHostRedirects: true,
+		TLSConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: false,
+		},
+	})
+}
+
+func FetchMarzbanLiveAPIWithOptions(ctx context.Context, baseURL, username, password string, sourceLabel string, opts netsec.Options) (*ParseResult, error) {
 	if sourceLabel == "" {
 		sourceLabel = SourceMarzban
 	}
@@ -313,16 +326,21 @@ func FetchMarzbanLiveAPI(ctx context.Context, baseURL, username, password string
 	if cleanBase == "" || username == "" || password == "" {
 		return nil, errors.New("base_url, username, and password are required")
 	}
-
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: insecureTLS,
-			},
-		},
+	if opts.Timeout <= 0 {
+		opts.Timeout = 30 * time.Second
 	}
+	opts.DisallowCrossHostRedirects = true
+	if opts.TLSConfig == nil {
+		opts.TLSConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: false,
+		}
+	}
+	if _, err := netsec.ValidateURL(cleanBase, opts); err != nil {
+		return nil, err
+	}
+
+	client := netsec.NewSafeHTTPClient(opts)
 
 	form := url.Values{}
 	form.Set("username", username)

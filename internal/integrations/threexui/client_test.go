@@ -167,12 +167,13 @@ func TestThreeXUIV3ModernBearerCSRFAndTLSPin(t *testing.T) {
 	badPin := strings.Repeat("0", 64)
 
 	badPinClient, err := NewClient(Config{
-		BaseURL:      srv.URL,
-		BasePath:     "/secret/panel",
-		AuthMode:     "bearer_token",
-		BearerToken:  "test-v3-bearer",
-		TLSMode:      "pin",
-		PinnedSHA256: badPin,
+		BaseURL:              srv.URL,
+		BasePath:             "/secret/panel",
+		AuthMode:             "bearer_token",
+		BearerToken:          "test-v3-bearer",
+		TLSMode:              "pin",
+		PinnedSHA256:         badPin,
+		AllowLoopbackForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("new bad pin client: %v", err)
@@ -182,14 +183,15 @@ func TestThreeXUIV3ModernBearerCSRFAndTLSPin(t *testing.T) {
 	}
 
 	bearerClient, err := NewClient(Config{
-		BaseURL:       srv.URL,
-		BasePath:      "/secret/panel/",
-		PublicHost:    "vpn.germany.example",
-		AuthMode:      "bearer_token",
-		BearerToken:   "test-v3-bearer",
-		TLSMode:       "pin",
-		PinnedSHA256:  validPin,
-		APIGeneration: GenAuto,
+		BaseURL:              srv.URL,
+		BasePath:             "/secret/panel/",
+		PublicHost:           "vpn.germany.example",
+		AuthMode:             "bearer_token",
+		BearerToken:          "test-v3-bearer",
+		TLSMode:              "pin",
+		PinnedSHA256:         validPin,
+		APIGeneration:        GenAuto,
+		AllowLoopbackForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("new bearer client: %v", err)
@@ -255,13 +257,14 @@ func TestThreeXUIV3ModernBearerCSRFAndTLSPin(t *testing.T) {
 	}
 
 	cookieClient, err := NewClient(Config{
-		BaseURL:      srv.URL,
-		BasePath:     "/secret",
-		AuthMode:     "cookie_login",
-		Username:     "admin",
-		Password:     "secret123",
-		TLSMode:      "pin",
-		PinnedSHA256: validPin,
+		BaseURL:              srv.URL,
+		BasePath:             "/secret",
+		AuthMode:             "cookie_login",
+		Username:             "admin",
+		Password:             "secret123",
+		TLSMode:              "pin",
+		PinnedSHA256:         validPin,
+		AllowLoopbackForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("new cookie client: %v", err)
@@ -381,13 +384,14 @@ func TestThreeXUIV2LegacyFallbackAndEmptyResponseReadAfterWrite(t *testing.T) {
 	defer srv.Close()
 
 	client, err := NewClient(Config{
-		BaseURL:       srv.URL,
-		AuthMode:      "cookie_login",
-		Username:      "admin",
-		Password:      "admin",
-		TLSMode:       "skip",
-		APIGeneration: GenAuto,
-		RetryBaseWait: 10 * time.Millisecond,
+		BaseURL:              srv.URL,
+		AuthMode:             "cookie_login",
+		Username:             "admin",
+		Password:             "admin",
+		TLSMode:              "verify",
+		APIGeneration:        GenAuto,
+		RetryBaseWait:        10 * time.Millisecond,
+		AllowLoopbackForTest: true,
 	})
 	if err != nil {
 		t.Fatalf("new v2 client: %v", err)

@@ -192,7 +192,7 @@ func BuildFullConfigWithPolicy(
 				protoSettings["fallbacks"] = settings.Fallbacks
 			}
 			entry["settings"] = protoSettings
-			entry["streamSettings"] = buildStreamSettings(settings.Stream)
+			entry["streamSettings"] = buildStreamSettingsWithProxy(settings.Stream, inb.AcceptProxyProtocol)
 
 		case "vmess":
 			entry["protocol"] = "vmess"
@@ -214,7 +214,7 @@ func BuildFullConfigWithPolicy(
 				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
 			entry["settings"] = map[string]any{"clients": clients}
-			entry["streamSettings"] = buildStreamSettings(settings.Stream)
+			entry["streamSettings"] = buildStreamSettingsWithProxy(settings.Stream, inb.AcceptProxyProtocol)
 
 		case "trojan":
 			entry["protocol"] = "trojan"
@@ -239,7 +239,7 @@ func BuildFullConfigWithPolicy(
 				protoSettings["fallbacks"] = settings.Fallbacks
 			}
 			entry["settings"] = protoSettings
-			entry["streamSettings"] = buildStreamSettings(settings.Stream)
+			entry["streamSettings"] = buildStreamSettingsWithProxy(settings.Stream, inb.AcceptProxyProtocol)
 
 		case "shadowsocks":
 			entry["protocol"] = "shadowsocks"
@@ -275,7 +275,7 @@ func BuildFullConfigWithPolicy(
 				"clients":  clients,
 			}
 			entry["settings"] = protoSettings
-			entry["streamSettings"] = buildStreamSettings(settings.Stream)
+			entry["streamSettings"] = buildStreamSettingsWithProxy(settings.Stream, inb.AcceptProxyProtocol)
 
 		case "hysteria2":
 			entry["protocol"] = "hysteria2"
@@ -460,6 +460,20 @@ func normalizeNetwork(netType string) string {
 		return "raw"
 	}
 	return n
+}
+
+func buildStreamSettingsWithProxy(s StreamSettings, acceptProxy bool) map[string]any {
+	out := buildStreamSettings(s)
+	network := normalizeNetwork(s.Network)
+	if acceptProxy && (network == "raw" || network == "tcp" || network == "ws" || network == "grpc" || network == "xhttp") {
+		sockopt, ok := out["sockopt"].(map[string]any)
+		if !ok || sockopt == nil {
+			sockopt = map[string]any{}
+		}
+		sockopt["acceptProxyProtocol"] = true
+		out["sockopt"] = sockopt
+	}
+	return out
 }
 
 func buildStreamSettings(s StreamSettings) map[string]any {

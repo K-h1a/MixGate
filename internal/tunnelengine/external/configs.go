@@ -227,6 +227,9 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 		b.WriteString(fmt.Sprintf("mss = %d\n", mss))
 		b.WriteString(fmt.Sprintf("so_rcvbuf = %d\n", soRcv))
 		b.WriteString(fmt.Sprintf("so_sndbuf = %d\n", soSnd))
+		if cfg.SendProxyProtocol && transport != "udp" {
+			b.WriteString("proxy_protocol = true\n")
+		}
 		b.WriteString("sniffer = true\n")
 		if webPort > 0 {
 			b.WriteString(fmt.Sprintf("web_port = %d\n", webPort))
@@ -278,6 +281,10 @@ func normalizeRatholeTransport(mode string) string {
 }
 
 func GenerateRatholeTOML(cfg agenthub.SyncTunnelItem, certPath, keyPath string) (string, error) {
+	return GenerateRatholeTOMLWithBindAddr(cfg, certPath, keyPath, "")
+}
+
+func GenerateRatholeTOMLWithBindAddr(cfg agenthub.SyncTunnelItem, certPath, keyPath, tcpBindAddrOverride string) (string, error) {
 	transport := normalizeRatholeTransport(cfg.Mode)
 	svcBase := sanitizeServiceID(cfg.Name, cfg.TunnelID)
 	carryTCP := cfg.CarryTCP
@@ -322,9 +329,13 @@ func GenerateRatholeTOML(cfg agenthub.SyncTunnelItem, certPath, keyPath string) 
 			if carryUDP {
 				svcName = svcBase + "_tcp"
 			}
+			tcpBind := fmt.Sprintf("0.0.0.0:%d", cfg.ListenPort)
+			if strings.TrimSpace(tcpBindAddrOverride) != "" {
+				tcpBind = strings.TrimSpace(tcpBindAddrOverride)
+			}
 			b.WriteString(fmt.Sprintf("[server.services.%s]\n", svcName))
 			b.WriteString("type = \"tcp\"\n")
-			b.WriteString(fmt.Sprintf("bind_addr = %s\n\n", quoteTOML(fmt.Sprintf("0.0.0.0:%d", cfg.ListenPort))))
+			b.WriteString(fmt.Sprintf("bind_addr = %s\n\n", quoteTOML(tcpBind)))
 		}
 		if carryUDP {
 			svcName := svcBase
@@ -418,6 +429,11 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 	}
 	svcBase := sanitizeServiceID(cfg.Name, cfg.TunnelID)
 
+	ppVer := 2
+	if cfg.ProxyProtocolVersion == 1 {
+		ppVer = 1
+	}
+
 	var b strings.Builder
 	b.WriteString("services:\n")
 
@@ -432,6 +448,10 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 				b.WriteString(fmt.Sprintf("  - name: %s_tcp\n", svcBase))
 				b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", cfg.ListenPort))))
 				b.WriteString("    handler:\n      type: tcp\n")
+				if cfg.SendProxyProtocol {
+					b.WriteString("      metadata:\n")
+					b.WriteString(fmt.Sprintf("        proxyProtocol: %d\n", ppVer))
+				}
 				b.WriteString("    listener:\n      type: tcp\n")
 				b.WriteString("    forwarder:\n      nodes:\n")
 				b.WriteString(fmt.Sprintf("        - name: target_tcp\n          addr: %s\n", quoteYAML(remoteTarget)))
@@ -480,6 +500,10 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 			b.WriteString(fmt.Sprintf("  - name: %s_rtcp\n", svcBase))
 			b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", cfg.ListenPort))))
 			b.WriteString("    handler:\n      type: rtcp\n")
+			if cfg.SendProxyProtocol {
+				b.WriteString("      metadata:\n")
+				b.WriteString(fmt.Sprintf("        proxyProtocol: %d\n", ppVer))
+			}
 			b.WriteString("    listener:\n")
 			b.WriteString("      type: rtcp\n")
 			b.WriteString(fmt.Sprintf("      chain: %s\n", chainName))

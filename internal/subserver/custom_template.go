@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"io"
 	"math"
 	"strings"
 	"time"
@@ -14,7 +13,34 @@ import (
 	"mixgate/internal/models"
 )
 
-const MaxCustomTemplateBytes = 512 << 10
+const (
+	MaxCustomTemplateBytes       = 512 << 10
+	MaxCustomTemplateOutputBytes = 1 << 20
+)
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.buf.Len()+len(p) > l.max {
+		return 0, errors.New("custom template rendered output exceeds 1 MiB limit")
+	}
+	return l.buf.Write(p)
+}
+
+func sanitizeTemplateURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "tg://") || strings.HasPrefix(lower, "mailto:") {
+		return trimmed
+	}
+	return ""
+}
 
 type CustomTemplateConfig struct {
 	Name     string `json:"name"`
@@ -135,7 +161,7 @@ func BuildCustomTemplateData(client *models.Client, items []models.ExportedConfi
 		Dir:              dir,
 		Configs:          configs,
 		ConfigsJSON:      string(cfgJSONBytes),
-		SupportURL:       view.SupportURL,
+		SupportURL:       sanitizeTemplateURL(view.SupportURL),
 		Announcement:     view.Announcement,
 		MaxDevices:       client.MaxDevices,
 		ExpiryUnix:       expiryUnix,
@@ -198,33 +224,37 @@ func ValidateCustomTemplate(rawHTML string) (*template.Template, error) {
 	if len(rawHTML) > MaxCustomTemplateBytes {
 		return nil, fmt.Errorf("custom template exceeds maximum size of %d KB", MaxCustomTemplateBytes/1024)
 	}
-	tmpl, err := template.New("custom_sub").Parse(rawHTML)
+	tmpl, err := template.New("custom_sub").Funcs(template.FuncMap{}).Option("missingkey=zero").Parse(rawHTML)
 	if err != nil {
 		return nil, fmt.Errorf("invalid Go html/template syntax: %w", err)
 	}
 	client, items, subURL := MockPreviewClientAndItems("https://sub.example.com")
 	mockData := BuildCustomTemplateData(client, items, subURL, ViewSettings{
-		Theme:        ThemeLiquidGlass,
+		Theme:        ThemeLinearDark,
 		BrandTitle:   "MixGate Preview",
 		SupportURL:   "https://t.me/support",
 		Announcement: "All servers are operating normally.",
 	}, "en")
-	if err := tmpl.Execute(io.Discard, mockData); err != nil {
+	lb := &limitedBuffer{max: MaxCustomTemplateOutputBytes}
+	if err := tmpl.Execute(lb, mockData); err != nil {
 		return nil, fmt.Errorf("template execution check failed: %w", err)
 	}
 	return tmpl, nil
 }
 
 func RenderCustomTemplate(rawHTML string, data CustomTemplateData) (string, error) {
-	tmpl, err := template.New("custom_sub").Parse(rawHTML)
+	if len(rawHTML) > MaxCustomTemplateBytes {
+		return "", fmt.Errorf("custom template exceeds maximum size of %d KB", MaxCustomTemplateBytes/1024)
+	}
+	tmpl, err := template.New("custom_sub").Funcs(template.FuncMap{}).Option("missingkey=zero").Parse(rawHTML)
 	if err != nil {
 		return "", err
 	}
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, data); err != nil {
+	lb := &limitedBuffer{max: MaxCustomTemplateOutputBytes}
+	if err := tmpl.Execute(lb, data); err != nil {
 		return "", err
 	}
-	return buf.String(), nil
+	return lb.buf.String(), nil
 }
 
 func RenderPreviewHTML(themeOrMode string, view ViewSettings, subBaseURL string, lang string) (string, error) {

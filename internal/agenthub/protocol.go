@@ -107,14 +107,15 @@ type SyncClient struct {
 }
 
 type SyncInbound struct {
-	InboundID  int64           `json:"inbound_id"`
-	Tag        string          `json:"tag"`
-	Protocol   string          `json:"protocol"`
-	Engine     string          `json:"engine"`
-	ListenPort int             `json:"listen_port"`
-	Enabled    bool            `json:"enabled"`
-	Settings   json.RawMessage `json:"settings"`
-	Clients    []SyncClient    `json:"clients"`
+	InboundID           int64           `json:"inbound_id"`
+	Tag                 string          `json:"tag"`
+	Protocol            string          `json:"protocol"`
+	Engine              string          `json:"engine"`
+	ListenPort          int             `json:"listen_port"`
+	AcceptProxyProtocol bool            `json:"accept_proxy_protocol,omitempty"`
+	Enabled             bool            `json:"enabled"`
+	Settings            json.RawMessage `json:"settings"`
+	Clients             []SyncClient    `json:"clients"`
 }
 
 type SyncOutbound struct {
@@ -169,6 +170,7 @@ type PeerTrafficStat struct {
 	LastHandshakeUnix int64    `json:"last_handshake_unix"`
 	EndpointIP        string   `json:"endpoint_ip,omitempty"`
 	OnlineIPs         []string `json:"online_ips,omitempty"`
+	OnlineDeviceCount int      `json:"online_device_count,omitempty"`
 	Online            bool     `json:"online"`
 }
 
@@ -244,9 +246,12 @@ type SyncTunnelItem struct {
 	MSS               int    `json:"mss,omitempty"`
 	SoRcvBuf          int    `json:"so_rcvbuf,omitempty"`
 	SoSndBuf          int    `json:"so_sndbuf,omitempty"`
-	DialTimeout       int    `json:"dial_timeout,omitempty"`
-	RetryInterval     int    `json:"retry_interval,omitempty"`
-	Enabled           bool   `json:"enabled"`
+	DialTimeout               int    `json:"dial_timeout,omitempty"`
+	RetryInterval             int    `json:"retry_interval,omitempty"`
+	SendProxyProtocol         bool   `json:"send_proxy_protocol,omitempty"`
+	ProxyProtocolVersion      int    `json:"proxy_protocol_version,omitempty"`
+	TargetAcceptProxyProtocol bool   `json:"target_accept_proxy_protocol,omitempty"`
+	Enabled                   bool   `json:"enabled"`
 }
 
 type SyncTunnelsPayload struct {

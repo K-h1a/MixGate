@@ -154,9 +154,10 @@ func (s *Service) SendBackup(ctx context.Context) error {
 		s.logResult(ctx, "backup", "encrypted backup", err)
 		return err
 	}
+	filename := FormatBackupFilename(s.now(), cfg.BackupTimezone)
 	caption := FormatBackupCaption(ctx, s.store, s.version, cfg.BackupTimezone, res)
-	err = sendDocument(ctx, s.hc, cfg, res.Filename, res.Data, caption)
-	s.logResult(ctx, "backup", res.Filename+" sha256:"+res.SHA256[:16], err)
+	err = sendDocument(ctx, s.hc, cfg, filename, res.Data, caption)
+	s.logResult(ctx, "backup", filename+" sha256:"+res.SHA256[:16], err)
 	if err == nil {
 		_ = s.store.SetSetting(ctx, keyLastBackupAt, s.now().UTC().Format(time.RFC3339), false)
 	}

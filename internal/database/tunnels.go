@@ -20,6 +20,7 @@ const tunnelSelectQuery = `
 		t.inbound_id, COALESCE(i.tag, ''), COALESCE(i.protocol, ''),
 		t.engine, t.mode, t.protocol, t.listen_port, t.target_port, t.transport_port,
 		t.mtu, t.keepalive_sec, t.psk_enc, t.config_enc, t.traffic_limit_bytes,
+		t.send_proxy_protocol, t.proxy_protocol_version,
 		t.enabled, t.status, t.latency_ms, t.packet_loss,
 		t.rx_bytes, t.tx_bytes, t.active_conns, t.last_error, t.iran_error, t.foreign_error,
 		t.last_checked_at, t.created_at, t.updated_at
@@ -70,18 +71,24 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 		inboundID = *tun.InboundID
 	}
 
+	if tun.ProxyProtocolVersion != 1 && tun.ProxyProtocolVersion != 2 {
+		tun.ProxyProtocolVersion = 2
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	id, err := s.insertID(ctx, `
 		INSERT INTO tunnels (
 			name, iran_node_id, foreign_node_id, inbound_id,
 			engine, mode, protocol, listen_port, target_port, transport_port,
 			mtu, keepalive_sec, psk_enc, config_enc, traffic_limit_bytes,
+			send_proxy_protocol, proxy_protocol_version,
 			enabled, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		tun.Name, tun.IranNodeID, tun.ForeignNodeID, inboundID,
 		engine, tun.Mode, tun.Protocol, tun.ListenPort, tun.TargetPort, tun.TransportPort,
 		tun.MTU, tun.KeepaliveSec, pskEnc, cfgEnc, tun.TrafficLimitBytes,
+		boolToInt(tun.SendProxyProtocol), tun.ProxyProtocolVersion,
 		boolToInt(tun.Enabled), tun.Status, now, now,
 	)
 	if err != nil {
@@ -102,7 +109,7 @@ func (s *Store) ListTunnels(ctx context.Context, nodeID int64) ([]models.Tunnel,
 		q += " WHERE t.iran_node_id = ? OR t.foreign_node_id = ?"
 		args = append(args, nodeID, nodeID)
 	}
-	q += " ORDER BY t.id DESC"
+	q += " ORDER BY t.created_at ASC, t.id ASC"
 
 	rows, err := s.query(ctx, q, args...)
 	if err != nil {
@@ -122,7 +129,7 @@ func (s *Store) ListTunnels(ctx context.Context, nodeID int64) ([]models.Tunnel,
 }
 
 func (s *Store) ListTunnelsByInbound(ctx context.Context, inboundID int64) ([]models.Tunnel, error) {
-	rows, err := s.query(ctx, tunnelSelectQuery+" WHERE t.inbound_id = ? ORDER BY t.id DESC", inboundID)
+	rows, err := s.query(ctx, tunnelSelectQuery+" WHERE t.inbound_id = ? ORDER BY t.created_at ASC, t.id ASC", inboundID)
 	if err != nil {
 		return nil, fmt.Errorf("list tunnels by inbound: %w", err)
 	}
@@ -168,18 +175,24 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 		inboundID = *tun.InboundID
 	}
 
+	if tun.ProxyProtocolVersion != 1 && tun.ProxyProtocolVersion != 2 {
+		tun.ProxyProtocolVersion = 2
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.exec(ctx, `
 		UPDATE tunnels
 		SET name = ?, iran_node_id = ?, foreign_node_id = ?, inbound_id = ?,
 			engine = ?, mode = ?, protocol = ?, listen_port = ?, target_port = ?, transport_port = ?,
 			mtu = ?, keepalive_sec = ?, psk_enc = ?, config_enc = ?, traffic_limit_bytes = ?,
+			send_proxy_protocol = ?, proxy_protocol_version = ?,
 			enabled = ?, updated_at = ?
 		WHERE id = ?
 	`,
 		tun.Name, tun.IranNodeID, tun.ForeignNodeID, inboundID,
 		engine, tun.Mode, tun.Protocol, tun.ListenPort, tun.TargetPort, tun.TransportPort,
 		tun.MTU, tun.KeepaliveSec, pskEnc, cfgEnc, tun.TrafficLimitBytes,
+		boolToInt(tun.SendProxyProtocol), tun.ProxyProtocolVersion,
 		boolToInt(tun.Enabled), now, tun.ID,
 	)
 	if err != nil {
@@ -259,10 +272,10 @@ func (s *Store) UpdateTunnelRoleTelemetry(
 		_, err := s.exec(ctx, `
 			UPDATE tunnels
 			SET status = ?, latency_ms = ?, packet_loss = ?, rx_bytes = ?, tx_bytes = ?,
-				active_conns = ?, last_error = ?, iran_error = '', foreign_error = '',
+				active_conns = ?, last_error = '', iran_error = '', foreign_error = '',
 				last_checked_at = ?, updated_at = ?
 			WHERE id = ?
-		`, status, latencyMs, packetLoss, rxBytes, txBytes, activeConns, cleanErr, now, now, tunnelID)
+		`, status, latencyMs, packetLoss, rxBytes, txBytes, activeConns, now, now, tunnelID)
 		if err != nil {
 			return fmt.Errorf("update tunnel telemetry: %w", err)
 		}
@@ -373,6 +386,7 @@ func (s *Store) UsedPortsOnNode(ctx context.Context, nodeID int64) (map[int]bool
 func (s *Store) scanTunnel(scanner rowScanner) (*models.Tunnel, error) {
 	var t models.Tunnel
 	var inboundID sql.NullInt64
+	var sendProxyInt int
 	var enabledInt int
 	var lastCheckedRaw sql.NullString
 	var createdRaw, updatedRaw string
@@ -384,6 +398,7 @@ func (s *Store) scanTunnel(scanner rowScanner) (*models.Tunnel, error) {
 		&inboundID, &t.InboundTag, &t.InboundProtocol,
 		&t.Engine, &t.Mode, &t.Protocol, &t.ListenPort, &t.TargetPort, &t.TransportPort,
 		&t.MTU, &t.KeepaliveSec, &t.PSKEnc, &t.ConfigEnc, &t.TrafficLimitBytes,
+		&sendProxyInt, &t.ProxyProtocolVersion,
 		&enabledInt, &t.Status, &t.LatencyMs, &t.PacketLoss,
 		&t.RxBytes, &t.TxBytes, &t.ActiveConns, &t.LastError, &t.IranError, &t.ForeignError,
 		&lastCheckedRaw, &createdRaw, &updatedRaw,
@@ -401,6 +416,10 @@ func (s *Store) scanTunnel(scanner rowScanner) (*models.Tunnel, error) {
 	if inboundID.Valid && inboundID.Int64 > 0 {
 		v := inboundID.Int64
 		t.InboundID = &v
+	}
+	t.SendProxyProtocol = sendProxyInt == 1
+	if t.ProxyProtocolVersion != 1 && t.ProxyProtocolVersion != 2 {
+		t.ProxyProtocolVersion = 2
 	}
 	t.Enabled = enabledInt == 1
 	t.CreatedAt = parseSQLiteTime(createdRaw)

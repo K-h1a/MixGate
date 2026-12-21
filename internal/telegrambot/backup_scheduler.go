@@ -3,13 +3,11 @@ package telegrambot
 import (
 	"context"
 	"fmt"
-	"html"
 	"strings"
 	"time"
 
 	"mixgate/internal/backup"
 	"mixgate/internal/database"
-	"mixgate/internal/subserver"
 )
 
 const (
@@ -106,6 +104,14 @@ func ShouldTriggerNightlyBackup(now time.Time, backupTime, tzName, lastBackupDat
 	return false, today, nil
 }
 
+func FormatBackupFilename(ts time.Time, tzName string) string {
+	loc, err := ParseTimezone(tzName)
+	if err != nil || loc == nil {
+		loc = time.UTC
+	}
+	return fmt.Sprintf("mixgate-backup-%s.mgbak", ts.In(loc).Format("2006-01-02"))
+}
+
 func FormatBackupCaption(
 	ctx context.Context,
 	store *database.Store,
@@ -134,32 +140,12 @@ func FormatBackupCaption(
 		}
 	}
 
-	loc, err := ParseTimezone(tzName)
-	if err != nil || loc == nil {
-		loc = time.UTC
-		tzName = "UTC"
-	}
-	tsStr := res.Created.In(loc).Format("2006-01-02 15:04:05")
-	if strings.TrimSpace(tzName) != "" {
-		tsStr += " " + tzName
-	}
-
-	sizeLabel := subserver.FormatBytes(int64(len(res.Data)))
 	return fmt.Sprintf(
-		"🗄 <b>MixGate Nightly Encrypted Backup</b>\n"+
-			"🏷 Panel Version: <code>%s</code>\n"+
-			"💾 DB Engine: <code>%s</code>\n"+
-			"🖥 Active Nodes: <code>%d / %d</code>\n"+
-			"👥 Total Clients: <code>%d</code>\n"+
-			"📦 Backup Size: <code>%s</code>\n"+
-			"🕒 Timestamp: <code>%s</code>\n"+
-			"🔑 SHA-256: <code>%s</code>",
-		html.EscapeString(panelVersion),
-		html.EscapeString(dbEngine),
-		activeNodes, totalNodes,
+		"MixGate Backup · %s (%s)\nNodes: %d/%d · Clients: %d",
+		strings.TrimSpace(panelVersion),
+		dbEngine,
+		activeNodes,
+		totalNodes,
 		totalClients,
-		html.EscapeString(sizeLabel),
-		html.EscapeString(tsStr),
-		html.EscapeString(res.SHA256),
 	)
 }

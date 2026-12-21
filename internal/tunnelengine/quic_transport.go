@@ -281,6 +281,12 @@ func (r *quicReverseRunner) startIranTCPListener() error {
 					return
 				}
 				defer stream.Close()
+				if r.cfg.SendProxyProtocol {
+					if wErr := WriteProxyProtoHeader(stream, uc.RemoteAddr(), uc.LocalAddr(), r.cfg.ProxyProtocolVersion); wErr != nil {
+						r.stats.setError("proxy protocol header write: " + wErr.Error())
+						return
+					}
+				}
 				bridgeTCPWithStats(r.ctx, uc, stream, r.stats)
 			}(userConn)
 		}

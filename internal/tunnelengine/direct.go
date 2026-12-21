@@ -284,11 +284,18 @@ func (r *directRunner) startTCPForwarder() error {
 				}
 				defer remote.Close()
 				tuneTCPConn(remote, r.preset.NoDelay, r.preset.SockBufBytes)
+				if r.cfg.SendProxyProtocol {
+					if wErr := WriteProxyProtoHeader(remote, c.RemoteAddr(), c.LocalAddr(), r.cfg.ProxyProtocolVersion); wErr != nil {
+						r.stats.setError("proxy protocol header write: " + wErr.Error())
+						return
+					}
+				}
 				done := make(chan struct{}, 2)
 				go func() {
 					n, _ := io.Copy(remote, c)
 					if n > 0 {
 						r.stats.rxBytes.Add(n)
+						r.stats.setError("")
 					}
 					if cw, ok := remote.(interface{ CloseWrite() error }); ok {
 						_ = cw.CloseWrite()
@@ -401,6 +408,10 @@ func (r *directRunner) TestLink(ctx context.Context, timeout time.Duration) Link
 			targetOpen = false
 			errMsg = dErr.Error()
 		} else {
+			if r.cfg.SendProxyProtocol || r.cfg.TargetAcceptProxyProtocol {
+				_ = c.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+				_ = WriteProxyProtoHeader(c, c.LocalAddr(), c.RemoteAddr(), r.cfg.ProxyProtocolVersion)
+			}
 			_ = c.Close()
 		}
 	}

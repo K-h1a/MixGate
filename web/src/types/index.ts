@@ -167,6 +167,7 @@ export interface NginxApplyResult {
   applied: boolean;
   dry_run: boolean;
   nginx_installed: boolean;
+  installed_nginx?: boolean;
   config_path: string;
   config_preview: string;
   panel_dns?: NginxDNSCheck;
@@ -200,6 +201,7 @@ export interface Inbound {
   engine: 'kernel_wg' | 'xray' | 'mtproto' | 'classic_vpn';
   listen_port: number;
   settings_json: string;
+  accept_proxy_protocol?: boolean;
   client_count: number;
   enabled: boolean;
   created_at: string;
@@ -237,6 +239,12 @@ export interface ClientInbound {
   created_at: string;
 }
 
+export interface ClientOnlineIP {
+  ip: string;
+  node_id: number;
+  node_name: string;
+}
+
 export interface ClientItem {
   id: number;
   admin_id: number;
@@ -269,6 +277,8 @@ export interface ClientItem {
   online: boolean;
   last_online_at?: string | null;
   online_ips?: string[];
+  online_device_count?: number;
+  online_ip_nodes?: ClientOnlineIP[];
   last_handshake: string | null;
   flapping_count: number;
   throttled: boolean;
@@ -584,6 +594,8 @@ export interface TunnelItem {
   mtu: number;
   keepalive_sec: number;
   traffic_limit_bytes?: number;
+  send_proxy_protocol?: boolean;
+  proxy_protocol_version?: number;
   config: TunnelConfig;
   enabled: boolean;
   status: TunnelStatusState;
@@ -742,12 +754,12 @@ export interface UnifiedRemoteClient {
 }
 
 export type SubTheme =
-  | 'liquid-glass'
-  | 'aurora-neon'
-  | 'cyber-grid'
-  | 'minimal-pearl'
-  | 'obsidian-gold'
-  | 'sunset-wave';
+  | 'linear-dark'
+  | 'swiss-light'
+  | 'ios-card'
+  | 'slate-emerald'
+  | 'terminal-mono'
+  | 'obsidian-warm';
 
 export interface SubTemplateState {
   enabled: boolean;
@@ -774,6 +786,7 @@ export interface SSLCertStatus {
   role: 'panel' | 'sub' | string;
   domain: string;
   source: string;
+  active?: boolean;
   subject: string;
   issuer: string;
   sans: string[];

@@ -36,7 +36,7 @@ import type {
 } from '../types';
 import { Badge, Button, Card, Input, Modal, UnitInput } from './ui/Primitives';
 import { Select, type SelectOption } from './ui/Select';
-import { SegmentedControl, Switch } from './ui/Controls';
+import { SegmentedControl, Switch, Tabs } from './ui/Controls';
 import { DateDurationPicker } from './ui/DateDurationPicker';
 
 interface NodePanelsTabProps {
@@ -1034,26 +1034,24 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
       >
         {explorerPanel && (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
-              <div className="flex items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant={explorerTab === 'inbounds' ? 'primary' : 'secondary'}
-                  onClick={() => setExplorerTab('inbounds')}
-                >
-                  <Layers className="h-3.5 w-3.5" />
-                  {t.nodes.remoteInbounds} ({remoteInbounds.length})
-                </Button>
-                <Button
-                  size="sm"
-                  variant={explorerTab === 'clients' ? 'primary' : 'secondary'}
-                  onClick={() => setExplorerTab('clients')}
-                >
-                  <Users className="h-3.5 w-3.5" />
-                  {t.nodes.remoteClients} ({remoteClients.length})
-                </Button>
-              </div>
-              <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline">
+              <Tabs<'inbounds' | 'clients'>
+                value={explorerTab}
+                onChange={setExplorerTab}
+                tabs={[
+                  {
+                    id: 'inbounds',
+                    label: `${t.nodes.remoteInbounds} (${remoteInbounds.length})`,
+                    icon: <Layers className="h-3.5 w-3.5" />,
+                  },
+                  {
+                    id: 'clients',
+                    label: `${t.nodes.remoteClients} (${remoteClients.length})`,
+                    icon: <Users className="h-3.5 w-3.5" />,
+                  },
+                ]}
+              />
+              <div className="flex items-center gap-1.5 pb-1.5">
                 <Button
                   size="sm"
                   variant="secondary"

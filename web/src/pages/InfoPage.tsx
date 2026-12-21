@@ -27,7 +27,6 @@ import {
   RotateCw,
   Server,
   Shield,
-  Trash2,
   Upload,
   Users,
   Wifi,
@@ -44,9 +43,9 @@ import {
 import { api, ApiError } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import { useTheme } from '../theme/ThemeContext';
-import { formatBytes } from '../lib/utils';
+import { cn, formatBytes } from '../lib/utils';
 import type { Admin, NodeServer, ReleaseEntry, TunnelItem } from '../types';
-import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
+import { Badge, Button, Card, Input, Modal, StatusDot } from '../components/ui/Primitives';
 import { Select } from '../components/ui/Select';
 
 function formatLocalTime(iso: string): string {
@@ -75,16 +74,17 @@ function formatUptime(sec?: number): string {
 
 function Meter({ label, value, color }: { label: string; value: number; color: string }) {
   const pct = Math.min(100, Math.max(0, Math.round(value)));
+  const fill = pct >= 90 ? 'bg-bad' : pct >= 75 ? 'bg-warn' : color;
   return (
     <div>
-      <div className="mb-1 flex items-center justify-between text-xs">
+      <div className="mb-1 flex items-center justify-between text-[11px]">
         <span className="text-inkMuted">{label}</span>
         <span dir="ltr" className="font-mono text-ink">
           {pct}%
         </span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-hairline">
-        <div className={`h-full rounded-full transition-all ${color}`} style={{ width: `${pct}%` }} />
+      <div className="h-1 overflow-hidden rounded-full bg-hairline">
+        <div className={`h-full rounded-full transition-all ${fill}`} style={{ width: `${pct}%` }} />
       </div>
     </div>
   );
@@ -296,7 +296,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   });
 
   const data = infoQuery.data;
-  const masterVersion = data?.master_version ?? 'v0.6.0';
+  const masterVersion = data?.master_version ?? 'v0.7.0';
   const dbEngine = (data?.db_engine || 'sqlite').toLowerCase();
   const dbEngineLabel = dbEngine === 'postgres' || dbEngine === 'postgresql' ? 'PostgreSQL' : 'SQLite';
   const liveXrayVersion = data?.xray_version || '';
@@ -327,30 +327,43 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
 
   const isDark = theme === 'dark';
 
-  const kpis = [
+  const onlineNodesCount = [...vpnNodes, ...mixelNodes].filter((n) => n.status === 'online').length;
+  const kpis: {
+    label: string;
+    value: string;
+    icon: typeof Users;
+    dot: 'ok' | 'warn' | 'bad' | 'muted';
+  }[] = [
     {
       label: t.info.totalUsers,
       value: String(data?.total_users ?? 0),
       icon: Users,
-      tone: 'text-inkSecondary bg-subtle border-hairline',
+      dot: 'muted',
     },
     {
-      label: t.info.onlineUsers,
+      label: isFa ? 'آنلاین اکنون' : 'Online Now',
       value: String(data?.online_users ?? 0),
       icon: Wifi,
-      tone: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25',
+      dot: (data?.online_users ?? 0) > 0 ? 'ok' : 'muted',
     },
     {
-      label: t.info.deletedClients,
-      value: String(data?.deleted_clients ?? 0),
-      icon: Trash2,
-      tone: 'text-amber-600 dark:text-amber-400 bg-amber-500/10 border-amber-500/25',
+      label: isFa ? 'نودهای فعال' : 'Active Nodes',
+      value: `${onlineNodesCount}/${allNodes.length}`,
+      icon: Server,
+      dot:
+        allNodes.length === 0
+          ? 'muted'
+          : onlineNodesCount === allNodes.length
+            ? 'ok'
+            : onlineNodesCount > 0
+              ? 'warn'
+              : 'bad',
     },
     {
       label: t.info.totalTraffic,
       value: formatBytes(data?.total_traffic_bytes ?? 0),
       icon: Activity,
-      tone: 'text-sky-600 dark:text-sky-400 bg-sky-500/10 border-sky-500/25',
+      dot: 'muted',
     },
   ];
 
@@ -414,7 +427,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
               </div>
             </div>
           </div>
-          <Badge tone={node.status === 'online' ? 'emerald' : 'rose'}>
+          <Badge tone={node.status === 'online' ? 'emerald' : 'rose'} dot>
             {node.status === 'online' ? t.online : t.offline}
           </Badge>
         </div>
@@ -474,26 +487,26 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
             <div className="mb-1 flex items-center gap-1 text-[11px] text-inkMuted">
               <Cpu className="h-3 w-3" /> {t.info.cpu}
             </div>
-            <Meter label="" value={node.cpu_usage} color="bg-emerald-500" />
+            <Meter label="" value={node.cpu_usage} color="bg-accent" />
           </div>
           <div className="rounded-md border border-hairline bg-subtle p-2.5">
             <div className="mb-1 flex items-center gap-1 text-[11px] text-inkMuted">
               <MemoryStick className="h-3 w-3" /> {t.info.ram}
             </div>
-            <Meter label="" value={node.ram_usage} color="bg-sky-500" />
+            <Meter label="" value={node.ram_usage} color="bg-accent" />
           </div>
           <div className="rounded-md border border-hairline bg-subtle p-2.5">
             <div className="mb-1 flex items-center gap-1 text-[11px] text-inkMuted">
               <HardDrive className="h-3 w-3" /> {t.info.disk}
             </div>
-            <Meter label="" value={node.disk_usage} color="bg-amber-500" />
+            <Meter label="" value={node.disk_usage} color="bg-accent" />
           </div>
         </div>
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2.5 text-xs text-inkMuted">
           <div dir="ltr" className="flex items-center gap-3 font-mono">
             <span className="text-emerald-600 dark:text-emerald-400">↓ {formatBytes(node.net_rx_rate)}/s</span>
-            <span className="text-sky-600 dark:text-sky-400">↑ {formatBytes(node.net_tx_rate)}/s</span>
+            <span className="text-inkSecondary">↑ {formatBytes(node.net_tx_rate)}/s</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {isSuper && node.status === 'online' && (
@@ -569,70 +582,37 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-xl font-semibold tracking-tight text-ink">{t.info.title}</h1>
-          <Badge tone={dbEngineLabel === 'PostgreSQL' ? 'sky' : 'neutral'}>
-            <Database className="h-3 w-3" />
-            {dbEngineLabel}
-          </Badge>
-          <a
-            href="https://github.com/Mrzinex/MixGate"
-            target="_blank"
-            rel="noopener noreferrer"
-            dir="ltr"
-            className="inline-flex items-center gap-1 rounded-md border border-hairline bg-subtle px-2 py-0.5 font-mono text-[11px] font-medium text-inkMuted transition-colors hover:border-emerald-500/35 hover:text-ink"
-          >
-            <span>github.com/Mrzinex/MixGate</span>
-            <ExternalLink className="h-2.5 w-2.5" />
-          </a>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => infoQuery.refetch()}
-            disabled={infoQuery.isFetching}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${infoQuery.isFetching ? 'animate-spin' : ''}`} />
-            {t.refresh}
-          </Button>
-        </div>
-      </div>
-
-      {isSuper && (
-        <Card className="p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-2 rounded-md border border-hairline bg-subtle px-2.5 py-1.5">
-                <Package className="h-3.5 w-3.5 text-emerald-500" />
-                <span className="text-xs font-medium text-inkMuted">
-                  {isFa ? 'پنل MixGate' : 'MixGate Panel'}
-                </span>
-                <span dir="ltr" className="font-mono text-xs font-semibold text-ink">
-                  {masterVersion}
-                </span>
+    <div className="space-y-4">
+      <Card className="px-3.5 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="inline-flex items-center gap-1.5 rounded-md border border-hairline bg-inset px-2 py-1">
+              <Package className="h-3.5 w-3.5 text-inkMuted" />
+              <span className="text-inkMuted">{isFa ? 'پنل' : 'Panel'}</span>
+              <span dir="ltr" className="font-mono font-semibold text-ink">
+                {masterVersion}
+              </span>
+              {isSuper && (
                 <button
                   type="button"
                   onClick={() => {
                     setSelectedPanelRelease(null);
                     setPanelVersionModalOpen(true);
                   }}
-                  className="ms-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 transition-colors hover:bg-emerald-500/20 dark:text-emerald-400"
+                  className="ms-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-inkSecondary transition-colors hover:bg-subtle hover:text-ink"
                 >
-                  {isFa ? 'تغییر نسخه / آپدیت' : 'Change Version'}
+                  {isFa ? 'تغییر' : 'Update'}
                 </button>
-              </div>
+              )}
+            </div>
 
-              <div className="flex items-center gap-2 rounded-md border border-hairline bg-subtle px-2.5 py-1.5">
-                <Shield className="h-3.5 w-3.5 text-sky-500" />
-                <span className="text-xs font-medium text-inkMuted">
-                  {isFa ? 'هسته Xray' : 'Xray Core'}
-                </span>
-                <span dir="ltr" className="font-mono text-xs font-semibold text-ink">
-                  {liveXrayVersion || '-'}
-                </span>
+            <div className="inline-flex items-center gap-1.5 rounded-md border border-hairline bg-inset px-2 py-1">
+              <Shield className="h-3.5 w-3.5 text-inkMuted" />
+              <span className="text-inkMuted">Xray</span>
+              <span dir="ltr" className="font-mono font-semibold text-ink">
+                {liveXrayVersion || '-'}
+              </span>
+              {isSuper && (
                 <button
                   type="button"
                   onClick={() => {
@@ -640,64 +620,80 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     setXrayTargetNodeId('all');
                     setXrayVersionModalOpen(true);
                   }}
-                  className="ms-1 rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-600 transition-colors hover:bg-sky-500/20 dark:text-sky-400"
+                  className="ms-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-inkSecondary transition-colors hover:bg-subtle hover:text-ink"
                 >
-                  {isFa ? 'تغییر نسخه Xray' : 'Change Xray'}
+                  {isFa ? 'تغییر' : 'Switch'}
                 </button>
-              </div>
-
-              <Badge tone="emerald">
-                <Clock className="h-3 w-3" />
-                {t.info.panelUptime}: <span dir="ltr" className="font-mono">{formatUptime(data?.panel_uptime_sec)}</span>
-              </Badge>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={backupBusy}
-                onClick={handleQuickBackup}
-              >
-                <Download className="h-3.5 w-3.5 text-emerald-500" />
-                {t.info.quickBackup}
-              </Button>
-              <input
-                ref={restoreInputRef}
-                type="file"
-                accept=".mgbak,application/octet-stream"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0] ?? null;
-                  if (f) {
-                    setRestoreFile(f);
-                    setRestoreOpen(true);
-                  }
-                  e.target.value = '';
-                }}
-              />
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={backupBusy}
-                onClick={() => restoreInputRef.current?.click()}
-              >
-                <Upload className="h-3.5 w-3.5 text-sky-500" />
-                {t.info.quickRestore}
-              </Button>
-              <Button
-                size="sm"
-                variant="danger"
-                disabled={restartingPanel}
-                onClick={() => setRestartConfirmOpen(true)}
-              >
-                <Power className="h-3.5 w-3.5" />
-                {t.info.restartPanel}
-              </Button>
-            </div>
+            <Badge tone="neutral">
+              <Database className="h-3 w-3" />
+              {dbEngineLabel}
+            </Badge>
+
+            <Badge tone="emerald" dot>
+              <Clock className="h-3 w-3" />
+              <span dir="ltr" className="font-mono">
+                {formatUptime(data?.panel_uptime_sec)}
+              </span>
+            </Badge>
           </div>
-        </Card>
-      )}
+
+          <div className="flex flex-wrap items-center gap-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => infoQuery.refetch()}
+              disabled={infoQuery.isFetching}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${infoQuery.isFetching ? 'animate-spin' : ''}`} />
+              {t.refresh}
+            </Button>
+            {isSuper && (
+              <>
+                <Button size="sm" variant="ghost" disabled={backupBusy} onClick={handleQuickBackup}>
+                  <Download className="h-3.5 w-3.5" />
+                  {t.info.quickBackup}
+                </Button>
+                <input
+                  ref={restoreInputRef}
+                  type="file"
+                  accept=".mgbak,application/octet-stream"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0] ?? null;
+                    if (f) {
+                      setRestoreFile(f);
+                      setRestoreOpen(true);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={backupBusy}
+                  onClick={() => restoreInputRef.current?.click()}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {t.info.quickRestore}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="text-bad hover:bg-bad/10 hover:text-bad"
+                  disabled={restartingPanel}
+                  onClick={() => setRestartConfirmOpen(true)}
+                >
+                  <Power className="h-3.5 w-3.5" />
+                  {t.info.restartPanel}
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      </Card>
 
       {restartingPanel && (
         <div className="flex items-center gap-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300">
@@ -721,26 +717,35 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
         </div>
       )}
 
-      <div className="grid gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
-        {kpis.map((kpi) => {
-          const Icon = kpi.icon;
-          return (
-            <Card key={kpi.label} className="p-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <div className="text-xs font-medium text-inkMuted">{kpi.label}</div>
-                  <div dir="ltr" className="mt-1.5 font-mono text-2xl font-semibold text-ink">
-                    {kpi.value}
-                  </div>
+      <Card className="overflow-hidden">
+        <div className="grid grid-cols-2 xl:grid-cols-4">
+          {kpis.map((kpi, idx) => {
+            const Icon = kpi.icon;
+            return (
+              <div
+                key={kpi.label}
+                className={cn(
+                  'min-w-0 p-4',
+                  idx % 2 === 1 && 'border-s border-hairline',
+                  idx >= 2 && 'border-t border-hairline xl:border-t-0',
+                  idx > 0 && 'xl:border-s xl:border-hairline',
+                )}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-inkMuted">
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <StatusDot tone={kpi.dot} />
+                    <span className="truncate">{kpi.label}</span>
+                  </span>
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
                 </div>
-                <div className={`flex h-10 w-10 items-center justify-center rounded-lg border ${kpi.tone}`}>
-                  <Icon className="h-4 w-4" />
+                <div dir="ltr" className="mt-2 truncate text-start font-mono text-2xl font-semibold tabular-nums text-ink">
+                  {kpi.value}
                 </div>
               </div>
-            </Card>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      </Card>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Card className="min-w-0 p-4">
@@ -748,11 +753,11 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
             <h2 className="text-sm font-semibold text-ink">{t.info.trafficChartTitle}</h2>
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-inkMuted">
               <span className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-full bg-[#0A84FF]" />
+                <span className="h-2 w-2 rounded-full bg-[#10B981]" />
                 {t.info.rxRate}
               </span>
               <span className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-full bg-[#5E5CE6]" />
+                <span className="h-2 w-2 rounded-full bg-[#A1A1AA]" />
                 {t.info.txRate}
               </span>
             </div>
@@ -763,24 +768,23 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                 <AreaChart data={chartData}>
                   <defs>
                     <linearGradient id="rxGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#0A84FF" stopOpacity={0.28} />
-                      <stop offset="95%" stopColor="#0A84FF" stopOpacity={0.02} />
+                      <stop offset="5%" stopColor="#10B981" stopOpacity={0.14} />
+                      <stop offset="95%" stopColor="#10B981" stopOpacity={0} />
                     </linearGradient>
                     <linearGradient id="txGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#5E5CE6" stopOpacity={0.28} />
-                      <stop offset="95%" stopColor="#5E5CE6" stopOpacity={0.02} />
+                      <stop offset="5%" stopColor="#A1A1AA" stopOpacity={0.14} />
+                      <stop offset="95%" stopColor="#A1A1AA" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke={isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'} />
-                  <XAxis dataKey="time" stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} minTickGap={24} />
-                  <YAxis stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} width={38} />
+                  <CartesianGrid vertical={false} strokeDasharray="1 4" stroke={isDark ? '#3f3f46' : '#d4d4d8'} />
+                  <XAxis dataKey="time" stroke={isDark ? '#71717a' : '#71717a'} tickLine={false} axisLine={false} fontSize={10} minTickGap={24} />
+                  <YAxis stroke={isDark ? '#71717a' : '#71717a'} tickLine={false} axisLine={false} fontSize={10} width={38} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: isDark ? 'rgba(28, 30, 38, 0.86)' : 'rgba(255, 255, 255, 0.88)',
-                      borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.10)',
-                      color: isDark ? '#f5f5f7' : '#1d1d1f',
-                      borderRadius: '1rem',
-                      backdropFilter: 'blur(20px)',
+                      backgroundColor: isDark ? '#121215' : '#ffffff',
+                      borderColor: isDark ? '#242429' : '#e4e4e7',
+                      color: isDark ? '#f4f4f5' : '#09090b',
+                      borderRadius: '8px',
                       fontSize: '12px',
                     }}
                   />
@@ -788,8 +792,8 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     type="monotone"
                     dataKey="rxKB"
                     name={`${t.info.rxRate} (KB/s)`}
-                    stroke="#0A84FF"
-                    strokeWidth={2}
+                    stroke="#10B981"
+                    strokeWidth={1.5}
                     fill="url(#rxGrad)"
                     isAnimationActive={false}
                   />
@@ -797,8 +801,8 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     type="monotone"
                     dataKey="txKB"
                     name={`${t.info.txRate} (KB/s)`}
-                    stroke="#5E5CE6"
-                    strokeWidth={2}
+                    stroke="#A1A1AA"
+                    strokeWidth={1.5}
                     fill="url(#txGrad)"
                     isAnimationActive={false}
                   />
@@ -819,11 +823,11 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
             </h2>
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-inkMuted">
               <span className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-full bg-[#30D158]" />
+                <span className="h-2 w-2 rounded-full bg-[#10B981]" />
                 TCP ({data?.tcp_connections ?? 0})
               </span>
               <span className="flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-full bg-[#FF9F0A]" />
+                <span className="h-2 w-2 rounded-full bg-[#A1A1AA]" />
                 UDP ({data?.udp_connections ?? 0})
               </span>
             </div>
@@ -834,24 +838,23 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                 <AreaChart data={chartData}>
                   <defs>
                     <linearGradient id="tcpGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#30D158" stopOpacity={0.28} />
-                      <stop offset="95%" stopColor="#30D158" stopOpacity={0.02} />
+                      <stop offset="5%" stopColor="#10B981" stopOpacity={0.14} />
+                      <stop offset="95%" stopColor="#10B981" stopOpacity={0} />
                     </linearGradient>
                     <linearGradient id="udpGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#FF9F0A" stopOpacity={0.28} />
-                      <stop offset="95%" stopColor="#FF9F0A" stopOpacity={0.02} />
+                      <stop offset="5%" stopColor="#A1A1AA" stopOpacity={0.14} />
+                      <stop offset="95%" stopColor="#A1A1AA" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke={isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'} />
-                  <XAxis dataKey="time" stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} minTickGap={24} />
-                  <YAxis stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} width={34} allowDecimals={false} />
+                  <CartesianGrid vertical={false} strokeDasharray="1 4" stroke={isDark ? '#3f3f46' : '#d4d4d8'} />
+                  <XAxis dataKey="time" stroke={isDark ? '#71717a' : '#71717a'} tickLine={false} axisLine={false} fontSize={10} minTickGap={24} />
+                  <YAxis stroke={isDark ? '#71717a' : '#71717a'} tickLine={false} axisLine={false} fontSize={10} width={34} allowDecimals={false} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: isDark ? 'rgba(28, 30, 38, 0.86)' : 'rgba(255, 255, 255, 0.88)',
-                      borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.10)',
-                      color: isDark ? '#f5f5f7' : '#1d1d1f',
-                      borderRadius: '1rem',
-                      backdropFilter: 'blur(20px)',
+                      backgroundColor: isDark ? '#121215' : '#ffffff',
+                      borderColor: isDark ? '#242429' : '#e4e4e7',
+                      color: isDark ? '#f4f4f5' : '#09090b',
+                      borderRadius: '8px',
                       fontSize: '12px',
                     }}
                   />
@@ -859,8 +862,8 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     type="monotone"
                     dataKey="tcp"
                     name="TCP"
-                    stroke="#30D158"
-                    strokeWidth={2}
+                    stroke="#10B981"
+                    strokeWidth={1.5}
                     fill="url(#tcpGrad)"
                     isAnimationActive={false}
                   />
@@ -868,8 +871,8 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     type="monotone"
                     dataKey="udp"
                     name="UDP"
-                    stroke="#FF9F0A"
-                    strokeWidth={2}
+                    stroke="#A1A1AA"
+                    strokeWidth={1.5}
                     fill="url(#udpGrad)"
                     isAnimationActive={false}
                   />
@@ -887,7 +890,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-ink">{t.info.onlineUsers}</h2>
             <div className="flex items-center gap-2 text-[11px] text-inkMuted">
-              <span className="h-2.5 w-2.5 rounded-full bg-[#BF5AF2]" />
+              <span className="h-2 w-2 rounded-full bg-[#10B981]" />
               <span>{data?.online_users ?? 0}</span>
             </div>
           </div>
@@ -897,20 +900,19 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                 <AreaChart data={chartData}>
                   <defs>
                     <linearGradient id="onlineGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#BF5AF2" stopOpacity={0.30} />
-                      <stop offset="95%" stopColor="#BF5AF2" stopOpacity={0.02} />
+                      <stop offset="5%" stopColor="#10B981" stopOpacity={0.14} />
+                      <stop offset="95%" stopColor="#10B981" stopOpacity={0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke={isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)'} />
-                  <XAxis dataKey="time" stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} minTickGap={24} />
-                  <YAxis stroke={isDark ? '#8e8e93' : '#6e6e73'} fontSize={10} width={34} allowDecimals={false} />
+                  <CartesianGrid vertical={false} strokeDasharray="1 4" stroke={isDark ? '#3f3f46' : '#d4d4d8'} />
+                  <XAxis dataKey="time" stroke={isDark ? '#71717a' : '#71717a'} tickLine={false} axisLine={false} fontSize={10} minTickGap={24} />
+                  <YAxis stroke={isDark ? '#71717a' : '#71717a'} tickLine={false} axisLine={false} fontSize={10} width={34} allowDecimals={false} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: isDark ? 'rgba(28, 30, 38, 0.86)' : 'rgba(255, 255, 255, 0.88)',
-                      borderColor: isDark ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.10)',
-                      color: isDark ? '#f5f5f7' : '#1d1d1f',
-                      borderRadius: '1rem',
-                      backdropFilter: 'blur(20px)',
+                      backgroundColor: isDark ? '#121215' : '#ffffff',
+                      borderColor: isDark ? '#242429' : '#e4e4e7',
+                      color: isDark ? '#f4f4f5' : '#09090b',
+                      borderRadius: '8px',
                       fontSize: '12px',
                     }}
                   />
@@ -918,8 +920,8 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     type="monotone"
                     dataKey="online"
                     name={t.info.onlineUsers}
-                    stroke="#BF5AF2"
-                    strokeWidth={2}
+                    stroke="#10B981"
+                    strokeWidth={1.5}
                     fill="url(#onlineGrad)"
                     isAnimationActive={false}
                   />
@@ -973,11 +975,11 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                 <Card key={tun.id} className="p-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Network className="h-4 w-4 text-emerald-500" />
+                      <Network className="h-4 w-4 text-inkMuted" />
                       <span className="text-xs font-semibold text-ink">{tun.name}</span>
                       <Badge tone="neutral">{tun.mode.toUpperCase()}</Badge>
                     </div>
-                    <Badge tone={tone}>{label}</Badge>
+                    <Badge tone={tone} dot>{label}</Badge>
                   </div>
                   <div
                     dir="ltr"
@@ -986,7 +988,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     <span className="flex items-center gap-1.5 text-inkSecondary">
                       <span className="text-amber-600 dark:text-amber-400">{tun.iran_node_name}</span>
                       :{tun.listen_port}
-                      <ArrowRight className="h-3 w-3 text-emerald-500" />
+                      <ArrowRight className="h-3 w-3 text-inkMuted" />
                       <span className="text-emerald-600 dark:text-emerald-400">{tun.foreign_node_name}</span>
                       :{tun.target_port}
                     </span>
@@ -1082,7 +1084,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                         </div>
                       </div>
                     </div>
-                    <Badge tone={tone}>{statusText}</Badge>
+                    <Badge tone={tone} dot>{statusText}</Badge>
                   </div>
 
                   <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2">
@@ -1090,13 +1092,13 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                       <div className="mb-1 flex items-center gap-1 text-[11px] text-inkMuted">
                         <Cpu className="h-3 w-3" /> {t.info.cpu}
                       </div>
-                      <Meter label="" value={panel.cpu_usage} color="bg-emerald-500" />
+                      <Meter label="" value={panel.cpu_usage} color="bg-accent" />
                     </div>
                     <div className="rounded-md border border-hairline bg-subtle p-2.5">
                       <div className="mb-1 flex items-center gap-1 text-[11px] text-inkMuted">
                         <MemoryStick className="h-3 w-3" /> {t.info.ram}
                       </div>
-                      <Meter label="" value={panel.ram_usage} color="bg-sky-500" />
+                      <Meter label="" value={panel.ram_usage} color="bg-accent" />
                     </div>
                   </div>
 
@@ -1214,7 +1216,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                         </div>
                       )}
                     </div>
-                    {isSelected && <Check className="h-4 w-4 shrink-0 text-emerald-500" />}
+                    {isSelected && <Check className="h-4 w-4 shrink-0 text-inkMuted" />}
                   </button>
                 );
               })}
@@ -1355,7 +1357,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                         </div>
                       )}
                     </div>
-                    {isSelected && <Check className="h-4 w-4 shrink-0 text-sky-500" />}
+                    {isSelected && <Check className="h-4 w-4 shrink-0 text-inkMuted" />}
                   </button>
                 );
               })}

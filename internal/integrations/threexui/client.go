@@ -17,6 +17,7 @@ import (
 
 	"mixgate/internal/auth"
 	"mixgate/internal/integrations/mixgatefed"
+	"mixgate/internal/netsec"
 )
 
 const (
@@ -41,9 +42,10 @@ type Config struct {
 	TOTPSecret    string
 	TLSMode       string
 	PinnedSHA256  string
-	APIGeneration string
-	Timeout       time.Duration
-	RetryBaseWait time.Duration
+	APIGeneration        string
+	Timeout              time.Duration
+	RetryBaseWait        time.Duration
+	AllowLoopbackForTest bool
 }
 
 type APIError struct {
@@ -248,27 +250,22 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	cfg.APIGeneration = gen
 
-	if err := mixgatefed.ValidateRemotePanelURL(baseURL); err != nil {
-		return nil, err
+	opts := netsec.Options{
+		AllowLoopbackForTest:       cfg.AllowLoopbackForTest,
+		DisallowCrossHostRedirects: true,
+		Timeout:                    timeout,
+		TLSConfig:                  tlsCfg,
+		CookieJar:                  jar,
 	}
-	safeDialer := mixgatefed.NewSSRFSafeDialer(timeout)
-	transport := &http.Transport{
-		DialContext:         safeDialer.DialContext,
-		TLSClientConfig:     tlsCfg,
-		MaxIdleConns:        10,
-		IdleConnTimeout:     60 * time.Second,
-		TLSHandshakeTimeout: 8 * time.Second,
+	if _, err := netsec.ValidateURL(baseURL, opts); err != nil {
+		return nil, err
 	}
 
 	c := &Client{
-		cfg:      cfg,
-		baseURL:  baseURL,
-		baseHost: baseHost,
-		httpClient: &http.Client{
-			Transport: transport,
-			Jar:       jar,
-			Timeout:   timeout,
-		},
+		cfg:        cfg,
+		baseURL:    baseURL,
+		baseHost:   baseHost,
+		httpClient: netsec.NewSafeHTTPClient(opts),
 	}
 	if gen == GenV3Modern || gen == GenV2Legacy {
 		c.detectedGen = gen

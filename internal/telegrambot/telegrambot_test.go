@@ -233,11 +233,12 @@ func TestTelegramDailyReportAlertDeduplicationAndEncryptedBackupUpload(t *testin
 	docCall := calls[3]
 	mu.Unlock()
 
-	if !strings.HasSuffix(docCall.Filename, ".mgbak") {
-		t.Fatalf("expected .mgbak filename, got %q", docCall.Filename)
+	if !strings.HasPrefix(docCall.Filename, "mixgate-backup-") || !strings.HasSuffix(docCall.Filename, ".mgbak") {
+		t.Fatalf("expected mixgate-backup-YYYY-MM-DD.mgbak filename, got %q", docCall.Filename)
 	}
-	if !strings.Contains(docCall.Caption, "0.6.0") || !strings.Contains(docCall.Caption, "SHA-256") {
-		t.Fatalf("unexpected backup caption: %s", docCall.Caption)
+	wantCaption := "MixGate Backup · 0.6.0 (SQLite)\nNodes: 2/2 · Clients: 1"
+	if docCall.Caption != wantCaption {
+		t.Fatalf("unexpected backup caption: got %q want %q", docCall.Caption, wantCaption)
 	}
 	if _, openErr := backup.Open(store.Encryptor(), "", docCall.DocBytes); openErr != nil {
 		t.Fatalf("uploaded .mgbak failed decryption verification: %v", openErr)

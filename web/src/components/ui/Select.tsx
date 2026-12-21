@@ -162,8 +162,8 @@ export function Select({
         aria-haspopup="listbox"
         aria-expanded={open}
         className={cn(
-          'flex w-full items-center justify-between gap-2 rounded-[14px] border border-hairline bg-subtle px-3.5 py-2 text-start text-sm text-ink transition-all duration-200 ease-apple hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:cursor-not-allowed disabled:opacity-50',
-          open && 'border-accent bg-elevated ring-2 ring-accent/25',
+          'flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-hairline bg-inset px-3 text-start text-[13px] text-ink transition-colors duration-150 hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50',
+          open && 'border-accent ring-1 ring-accent',
         )}
       >
         <span className="flex min-w-0 items-center gap-2 truncate">
@@ -191,7 +191,7 @@ export function Select({
               width: pos.width,
               maxHeight: pos.maxHeight,
             }}
-            className="glass-modal z-[9999] overflow-y-auto rounded-[18px] p-1.5"
+            className="glass-modal z-[9999] overflow-y-auto rounded-xl p-1.5"
           >
             {options.map((opt, idx) => {
               const isSelected = opt.value === value;
@@ -207,7 +207,7 @@ export function Select({
                     setOpen(false);
                   }}
                   className={cn(
-                    'flex w-full items-center justify-between gap-2 rounded-[12px] px-3 py-2 text-start text-xs transition-colors',
+                    'flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-start text-xs transition-colors',
                     idx === highlight ? 'bg-subtle text-ink' : 'text-inkSecondary',
                     isSelected && 'bg-accent/15 text-accent',
                   )}
@@ -359,7 +359,7 @@ export function Combobox({
               setOpenState(false);
             }
           }}
-          className="w-full rounded-[14px] border border-hairline bg-subtle pe-8 ps-3.5 py-2 font-mono text-xs text-ink placeholder:text-inkMuted transition-all duration-200 ease-apple hover:border-hairlineHover focus:border-accent focus:bg-elevated focus:outline-none focus:ring-2 focus:ring-accent/25 disabled:opacity-50"
+          className="h-9 w-full rounded-lg border border-hairline bg-inset pe-8 ps-3 font-mono text-xs text-ink placeholder:text-inkMuted transition-colors duration-150 hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50"
         />
         <button
           type="button"
@@ -370,7 +370,7 @@ export function Combobox({
             setQuery(allowCustom ? value : '');
             setOpenState(!open);
           }}
-          className="absolute end-1.5 top-1.5 rounded p-0.5 text-inkMuted hover:text-ink"
+          className="absolute end-1.5 top-2 rounded p-0.5 text-inkMuted hover:text-ink"
         >
           <ChevronDown className={cn('h-4 w-4 transition-transform', open && 'rotate-180')} />
         </button>
@@ -389,7 +389,7 @@ export function Combobox({
               width: pos.width,
               maxHeight: pos.maxHeight,
             }}
-            className="glass-modal z-[9999] overflow-y-auto rounded-[18px] p-1.5"
+            className="glass-modal z-[9999] overflow-y-auto rounded-xl p-1.5"
           >
             {!allowCustom && (
               <div className="mb-1 flex items-center gap-1.5 border-b border-hairline px-2 py-1 text-[11px] text-inkMuted">
@@ -409,7 +409,7 @@ export function Combobox({
                     setOpenState(false);
                   }}
                   className={cn(
-                    'flex w-full items-center justify-between gap-2 rounded-[12px] px-3 py-2 text-start text-xs transition-colors hover:bg-subtle',
+                    'flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-start text-xs transition-colors hover:bg-subtle',
                     isSelected ? 'bg-accent/15 text-accent' : 'text-inkSecondary',
                   )}
                 >

@@ -24,7 +24,7 @@ import { useI18n } from '../i18n/I18nContext';
 import { formatBytes } from '../lib/utils';
 import type { EnrollTokenResponse, NodeServer } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
-import { SegmentedControl } from '../components/ui/Controls';
+import { Tabs } from '../components/ui/Controls';
 import { NodePanelsTab } from '../components/NodePanelsTab';
 
 type NodesTab = 'servers' | 'panels';
@@ -195,7 +195,7 @@ export function NodesPage() {
       <Card key={node.id} className="p-5">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-accent/25 bg-accent/10 text-accent">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-hairline bg-subtle text-inkSecondary">
               <Server className="h-4 w-4" />
             </div>
             <div>
@@ -224,12 +224,13 @@ export function NodesPage() {
             </div>
           </div>
           <div className="flex items-center gap-1.5">
-            <Badge tone={node.status === 'online' ? 'emerald' : 'rose'}>
+            <Badge tone={node.status === 'online' ? 'emerald' : 'rose'} dot>
               {node.status === 'online' ? t.online : t.offline}
             </Badge>
             <Button
               size="sm"
-              variant="danger"
+              variant="ghost"
+              className="h-8 w-8 p-0 hover:bg-bad/10 hover:text-bad"
               onClick={() => {
                 if (window.confirm(`${t.nodes.revokeConfirm} "${node.name}"?`)) {
                   deleteNodeMutation.mutate(node.id);
@@ -241,7 +242,7 @@ export function NodesPage() {
           </div>
         </div>
 
-        <div className="mt-4 grid grid-cols-3 gap-2 rounded-2xl border border-hairline bg-subtle p-3 text-xs">
+        <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl border border-hairline bg-subtle p-3 text-xs">
           <div>
             <div className="text-[11px] text-inkMuted">{t.info.cpu}</div>
             <div dir="ltr" className="mt-0.5 font-mono font-semibold text-ink tabular-nums">
@@ -308,7 +309,7 @@ export function NodesPage() {
           <button
             type="button"
             onClick={() => setExpandedMtlsNode(mtlsOpen ? null : node.id)}
-            className="flex w-full items-center justify-between rounded-2xl border border-hairline bg-subtle px-3.5 py-2 text-xs text-inkSecondary transition-colors hover:border-hairlineHover hover:text-ink"
+            className="flex w-full items-center justify-between rounded-xl border border-hairline bg-subtle px-3.5 py-2 text-xs text-inkSecondary transition-colors hover:border-hairlineHover hover:text-ink"
           >
             <span className="flex items-center gap-1.5">
               <Lock className="h-3.5 w-3.5 text-accent" />
@@ -321,7 +322,7 @@ export function NodesPage() {
             )}
           </button>
           {mtlsOpen && (
-            <div className="space-y-2 rounded-2xl border border-hairline bg-panel p-3 text-[11px]">
+            <div className="space-y-2 rounded-xl border border-hairline bg-panel p-3 text-[11px]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-inkMuted">{t.nodes.fingerprint}</span>
                 <div className="flex items-center gap-1.5">
@@ -356,43 +357,39 @@ export function NodesPage() {
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={() => setExpandedNodeErr(expanded ? null : node.id)}
-            className="flex w-full items-center justify-between rounded-2xl border border-hairline bg-subtle px-3.5 py-2 text-xs text-inkSecondary transition-colors hover:border-hairlineHover hover:text-ink"
-          >
-            <span className="flex items-center gap-1.5">
-              <AlertTriangle
-                className={`h-3.5 w-3.5 ${
-                  node.error_logs.length > 0 ? 'text-amber-500' : 'text-inkMuted'
-                }`}
-              />
-              {t.info.errorLogs} ({node.error_logs.length})
-            </span>
-            {expanded ? (
-              <ChevronUp className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronDown className="h-3.5 w-3.5" />
-            )}
-          </button>
-          {expanded && (
-            <div
-              dir="ltr"
-              className="max-h-28 overflow-y-auto rounded-2xl border border-hairline bg-panel p-2.5 font-mono text-[11px] text-inkSecondary"
-            >
-              {node.error_logs.length === 0 ? (
-                <div className="text-inkMuted">{t.info.noErrors}</div>
-              ) : (
-                node.error_logs.map((line, idx) => (
-                  <div
-                    key={idx}
-                    className="border-b border-hairline py-1 break-all last:border-0"
-                  >
-                    {line}
-                  </div>
-                ))
+          {node.error_logs.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => setExpandedNodeErr(expanded ? null : node.id)}
+                className="flex w-full items-center justify-between rounded-lg border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-[#b45309] transition-colors dark:text-[#fbbf24]"
+              >
+                <span className="flex items-center gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  {t.info.errorLogs} ({node.error_logs.length})
+                </span>
+                {expanded ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+              {expanded && (
+                <div
+                  dir="ltr"
+                  className="max-h-28 overflow-y-auto rounded-lg border border-hairline bg-inset p-2.5 font-mono text-[11px] text-inkSecondary"
+                >
+                  {node.error_logs.map((line, idx) => (
+                    <div
+                      key={idx}
+                      className="border-b border-hairline py-1 break-all last:border-0"
+                    >
+                      {line}
+                    </div>
+                  ))}
+                </div>
               )}
-            </div>
+            </>
           )}
         </div>
       </Card>
@@ -432,28 +429,24 @@ export function NodesPage() {
         <div
           className={
             nodeActionFeedback.type === 'ok'
-              ? 'rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300'
-              : 'rounded-2xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-600 dark:text-rose-400'
+              ? 'rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300'
+              : 'rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-600 dark:text-rose-400'
           }
         >
           {nodeActionFeedback.text}
         </div>
       )}
 
-      <SegmentedControl<NodesTab>
-        value={tab}
-        onChange={setTab}
-        options={[
+      <Tabs<NodesTab> value={tab} onChange={setTab} tabs={[
           {
-            value: 'servers',
+            id: 'servers',
             label: `${t.nodes.tabServers} (${vpnNodes.length})`,
           },
           {
-            value: 'panels',
+            id: 'panels',
             label: `${t.nodes.tabPanels} (${(nodePanelsQuery.data?.panels ?? []).length})`,
           },
-        ]}
-      />
+        ]} />
 
       {tab === 'servers' && (
         <div className="grid gap-4 md:grid-cols-2">
@@ -500,7 +493,7 @@ export function NodesPage() {
                 />
               </div>
               {enrollError && (
-                <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-600 dark:text-rose-400">
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-600 dark:text-rose-400">
                   {enrollError}
                 </div>
               )}
@@ -520,7 +513,7 @@ export function NodesPage() {
             </form>
           ) : (
             <div className="space-y-4">
-              <div className="flex items-center justify-between rounded-2xl border border-hairline bg-subtle px-3.5 py-2.5 text-xs">
+              <div className="flex items-center justify-between rounded-xl border border-hairline bg-subtle px-3.5 py-2.5 text-xs">
                 <span className="font-semibold text-ink">{enrollData.node_name}</span>
                 <Badge tone={remainingSec > 0 ? 'amber' : 'rose'}>
                   <Clock className="h-3 w-3" />
@@ -536,7 +529,7 @@ export function NodesPage() {
                 </label>
                 <div
                   dir="ltr"
-                  className="rounded-2xl border border-hairline bg-panel p-3.5 font-mono text-xs text-accent break-all"
+                  className="rounded-xl border border-hairline bg-panel p-3.5 font-mono text-xs text-accent break-all"
                 >
                   {enrollData.command}
                 </div>

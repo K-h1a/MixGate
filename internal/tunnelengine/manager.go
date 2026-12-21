@@ -593,6 +593,8 @@ func (m *Manager) ProbeNow(ctx context.Context) {
 	for _, mt := range m.active {
 		if mt.cfg.Role == "iran" {
 			list = append(list, mt)
+		} else if mt.stats.activeConns.Load() > 0 || mt.stats.rxBytes.Load() > 0 || mt.stats.txBytes.Load() > 0 {
+			mt.stats.setError("")
 		}
 	}
 	m.mu.RUnlock()
@@ -633,7 +635,12 @@ func (m *Manager) TestTunnel(ctx context.Context, tunnelID int64, timeout time.D
 	res := mt.runner.TestLink(ctx, timeout)
 	res.RequiredPorts = RequiredIranPorts(mt.cfg)
 	status := ClassifyHealth(res.PacketLoss, res.Reachable)
-	mt.stats.setHealth(status, res.LatencyMs, res.JitterMs, res.PacketLoss, res.Error)
+	errMsg := res.Error
+	if status == "up" && res.TargetPortOpen {
+		errMsg = ""
+		res.Error = ""
+	}
+	mt.stats.setHealth(status, res.LatencyMs, res.JitterMs, res.PacketLoss, errMsg)
 	return res
 }
 

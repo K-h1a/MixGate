@@ -578,7 +578,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                   className={cn(
                     'rounded-md border px-2.5 py-1 text-xs font-medium transition-colors',
                     active
-                      ? 'border-accent bg-accent text-white'
+                      ? 'border-accent bg-accent text-accentFg'
                       : 'border-hairline bg-subtle text-inkSecondary hover:border-hairlineHover hover:text-ink',
                   )}
                 >

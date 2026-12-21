@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +21,7 @@ import (
 	"mixgate/internal/integrations/threexui"
 	"mixgate/internal/middleware"
 	"mixgate/internal/models"
+	"mixgate/internal/netsec"
 	"mixgate/internal/publicapi"
 	"mixgate/internal/telegrambot"
 	"mixgate/internal/tlsmgr"
@@ -281,10 +281,10 @@ type updateWebhookRequest struct {
 	Enabled *bool    `json:"enabled"`
 }
 
-func validateWebhookURLAndEvents(rawURL string, evs []string) (string, []string, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", nil, errors.New("url must be a valid http:// or https:// URL")
+func validateWebhookURLAndEvents(rawURL string, evs []string, opts netsec.Options) (string, []string, error) {
+	u, err := netsec.ValidateURL(rawURL, opts)
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid webhook url: %w", err)
 	}
 	if len(evs) == 0 {
 		return "", nil, errors.New("at least one event is required")
@@ -327,7 +327,7 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	cleanURL, cleanEvents, err := validateWebhookURLAndEvents(req.URL, req.Events)
+	cleanURL, cleanEvents, err := validateWebhookURLAndEvents(req.URL, req.Events, s.netsecOptions())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -398,7 +398,7 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 	if req.Events != nil {
 		nextEvents = req.Events
 	}
-	cleanURL, cleanEvents, vErr := validateWebhookURLAndEvents(nextURL, nextEvents)
+	cleanURL, cleanEvents, vErr := validateWebhookURLAndEvents(nextURL, nextEvents, s.netsecOptions())
 	if vErr != nil {
 		writeError(w, http.StatusBadRequest, vErr.Error())
 		return
@@ -458,7 +458,7 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 	disp := s.hooks
 	tempDisp := false
 	if disp == nil {
-		disp = publicapi.NewWebhookDispatcher(s.store, 1)
+		disp = publicapi.NewWebhookDispatcherWithOptions(s.store, 1, s.netsecOptions())
 		disp.SetRetryPolicy(1, 0)
 		tempDisp = true
 	}
@@ -536,6 +536,60 @@ func (s *Server) handleUploadSSLCert(w http.ResponseWriter, r *http.Request) {
 	s.handleGetSSLSettings(w, r)
 }
 
+func (s *Server) handleIssueACMESSL(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PanelDomain      string `json:"panel_domain"`
+		SubDomain        string `json:"sub_domain"`
+		ACMEEmail        string `json:"acme_email"`
+		StrictDomainLock *bool  `json:"strict_domain_lock"`
+	}
+	_ = decodeJSON(r, &req)
+	ctx := r.Context()
+
+	panelDomain := strings.TrimSpace(req.PanelDomain)
+	if panelDomain == "" {
+		panelDomain = strings.TrimSpace(s.store.GetSettingOrDefault(ctx, "panel_domain", s.cfg.PanelDomain))
+	}
+	subDomain := strings.TrimSpace(req.SubDomain)
+	if subDomain == "" {
+		subDomain = strings.TrimSpace(s.store.GetSettingOrDefault(ctx, "sub_domain", s.cfg.SubDomain))
+	}
+	email := strings.TrimSpace(req.ACMEEmail)
+	if email == "" {
+		email = strings.TrimSpace(s.store.GetSettingOrDefault(ctx, "ssl_acme_email", ""))
+	}
+	strictLock := strings.EqualFold(s.store.GetSettingOrDefault(ctx, "strict_domain_lock", "true"), "true")
+	if req.StrictDomainLock != nil {
+		strictLock = *req.StrictDomainLock
+	}
+	panelPort, _ := strconv.Atoi(s.store.GetSettingOrDefault(ctx, "panel_port", strconv.Itoa(s.cfg.PanelPort)))
+	if panelPort <= 0 {
+		panelPort = s.cfg.PanelPort
+	}
+	subPort, _ := strconv.Atoi(s.store.GetSettingOrDefault(ctx, "sub_port", strconv.Itoa(s.cfg.SubPort)))
+	if subPort <= 0 {
+		subPort = s.cfg.SubPort
+	}
+
+	res, err := s.tlsMgr.IssueACMEWithResult(ctx, panelDomain, email, subDomain, panelPort, subPort, strictLock, s.cfg.PublicIP)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":           err.Error(),
+			"installed_nginx": res.InstalledNginx,
+			"nginx_applied":   res.NginxApplied,
+			"certificates":    res.Certificates,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ssl":             s.tlsMgr.LoadConfig(ctx),
+		"certificates":    res.Certificates,
+		"installed_nginx": res.InstalledNginx,
+		"nginx_applied":   res.NginxApplied,
+		"message":         res.Message,
+	})
+}
+
 func (s *Server) handleGetTelegramSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg := telegrambot.Load(ctx, s.store)
@@ -580,9 +634,15 @@ func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request)
 	channel := strings.TrimSpace(r.URL.Query().Get("channel"))
 	limit := 50
 	if raw := r.URL.Query().Get("limit"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil {
-			limit = v
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
 		}
+		limit = v
+	}
+	if limit > 500 {
+		limit = 500
 	}
 	logs, err := s.store.ListNotificationLogs(r.Context(), channel, limit)
 	if err != nil {
@@ -649,7 +709,7 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	const maxUpload = 256 << 20
+	const maxUpload = 64 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
 
 	var data []byte
@@ -658,9 +718,18 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			if isMaxBytesError(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, "backup upload exceeds maximum size of 64 MB")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "invalid multipart backup upload")
 			return
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		if formPass := strings.TrimSpace(r.FormValue("passphrase")); formPass != "" {
 			passphrase = formPass
 		}
@@ -671,15 +740,27 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		}
 		defer file.Close()
 		var readErr error
-		data, readErr = io.ReadAll(file)
+		data, readErr = io.ReadAll(io.LimitReader(file, maxUpload+1))
 		if readErr != nil {
+			if isMaxBytesError(readErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "backup upload exceeds maximum size of 64 MB")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "failed to read uploaded backup")
+			return
+		}
+		if len(data) > maxUpload {
+			writeError(w, http.StatusRequestEntityTooLarge, "backup upload exceeds maximum size of 64 MB")
 			return
 		}
 	} else {
 		var readErr error
 		data, readErr = io.ReadAll(r.Body)
 		if readErr != nil {
+			if isMaxBytesError(readErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "backup payload exceeds maximum size of 64 MB")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "failed to read backup payload")
 			return
 		}
@@ -735,7 +816,7 @@ func (s *Server) bindRemoteClientForPublicAPI(
 	enabled := true
 
 	if panel.PanelType == models.PanelTypeMixGate {
-		client, cErr := newMixGateClient(panel, creds)
+		client, cErr := s.newMixGateClient(panel, creds)
 		if cErr != nil {
 			return cErr
 		}
@@ -777,7 +858,7 @@ func (s *Server) bindRemoteClientForPublicAPI(
 		return err
 	}
 
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		return err
 	}

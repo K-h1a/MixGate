@@ -141,7 +141,7 @@ func (s *Store) GetNodeByUUID(ctx context.Context, nodeUUID string) (*models.Nod
 }
 
 func (s *Store) ListNodes(ctx context.Context) ([]models.Node, error) {
-	rows, err := s.query(ctx, nodeSelectQuery+" ORDER BY id ASC")
+	rows, err := s.query(ctx, nodeSelectQuery+" ORDER BY created_at ASC, id ASC")
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}

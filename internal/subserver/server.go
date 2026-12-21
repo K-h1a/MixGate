@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,26 +44,113 @@ type Server struct {
 	misses     *missLimiter
 }
 
+const defaultMaxMissRecords = 10000
+
 type missLimiter struct {
-	mu      sync.Mutex
-	window  time.Duration
-	max     int
-	records map[string][]time.Time
+	mu         sync.Mutex
+	window     time.Duration
+	max        int
+	maxRecords int
+	records    map[string][]time.Time
+	lastSweep  time.Time
+	nowFunc    func() time.Time
 }
 
 func newMissLimiter(max int, window time.Duration) *missLimiter {
-	return &missLimiter{window: window, max: max, records: make(map[string][]time.Time)}
+	return newMissLimiterWithCap(max, window, defaultMaxMissRecords)
+}
+
+func newMissLimiterWithCap(max int, window time.Duration, maxRecords int) *missLimiter {
+	if max <= 0 {
+		max = 30
+	}
+	if window <= 0 {
+		window = time.Minute
+	}
+	if maxRecords <= 0 {
+		maxRecords = defaultMaxMissRecords
+	}
+	now := time.Now()
+	return &missLimiter{
+		window:     window,
+		max:        max,
+		maxRecords: maxRecords,
+		records:    make(map[string][]time.Time),
+		lastSweep:  now,
+		nowFunc:    time.Now,
+	}
+}
+
+func (m *missLimiter) setClock(fn func() time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nowFunc = fn
+	m.lastSweep = fn()
+}
+
+func (m *missLimiter) len() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.records)
+}
+
+func (m *missLimiter) sweepLocked(now time.Time) {
+	for ip, times := range m.records {
+		kept := times[:0]
+		for _, t := range times {
+			if now.Sub(t) < m.window {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.records, ip)
+		} else {
+			m.records[ip] = kept
+		}
+	}
+	m.lastSweep = now
+}
+
+func (m *missLimiter) evictOldestLocked() {
+	var oldestIP string
+	var oldestTime time.Time
+	first := true
+	for ip, times := range m.records {
+		var latest time.Time
+		if len(times) > 0 {
+			latest = times[len(times)-1]
+		}
+		if first || latest.Before(oldestTime) {
+			oldestIP = ip
+			oldestTime = latest
+			first = false
+		}
+	}
+	if oldestIP != "" {
+		delete(m.records, oldestIP)
+	}
 }
 
 func (m *missLimiter) blocked(ip string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := time.Now()
-	kept := m.records[ip][:0]
-	for _, t := range m.records[ip] {
+	now := m.nowFunc()
+	if now.Sub(m.lastSweep) >= m.window {
+		m.sweepLocked(now)
+	}
+	times, ok := m.records[ip]
+	if !ok {
+		return false
+	}
+	kept := times[:0]
+	for _, t := range times {
 		if now.Sub(t) < m.window {
 			kept = append(kept, t)
 		}
+	}
+	if len(kept) == 0 {
+		delete(m.records, ip)
+		return false
 	}
 	m.records[ip] = kept
 	return len(kept) >= m.max
@@ -71,7 +159,21 @@ func (m *missLimiter) blocked(ip string) bool {
 func (m *missLimiter) record(ip string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.records[ip] = append(m.records[ip], time.Now())
+	now := m.nowFunc()
+	if now.Sub(m.lastSweep) >= m.window || len(m.records) >= m.maxRecords {
+		m.sweepLocked(now)
+	}
+	if _, exists := m.records[ip]; !exists && len(m.records) >= m.maxRecords {
+		m.evictOldestLocked()
+	}
+	times := m.records[ip]
+	kept := times[:0]
+	for _, t := range times {
+		if now.Sub(t) < m.window {
+			kept = append(kept, t)
+		}
+	}
+	m.records[ip] = append(kept, now)
 }
 
 func New(opts Options) *Server {
@@ -331,9 +433,20 @@ func isOpenVPNItem(item models.ExportedConfigItem) bool {
 	return !item.IsRemote && strings.HasSuffix(strings.ToLower(item.Filename), ".ovpn")
 }
 
+func sanitizeAttachmentFilename(filename string) string {
+	cleaned := strings.ReplaceAll(filename, "\\", "/")
+	base := filepath.Base(strings.TrimSpace(cleaned))
+	base = strings.NewReplacer("\r", "", "\n", "", `"`, "", "/", "", "\\", "").Replace(base)
+	if base == "" || base == "." || base == ".." {
+		return "download.txt"
+	}
+	return base
+}
+
 func sendAttachment(w http.ResponseWriter, filename string, contentType string, content string) {
+	safeName := sanitizeAttachmentFilename(filename)
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", safeName))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(content))

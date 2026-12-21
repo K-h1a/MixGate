@@ -29,11 +29,9 @@ export function ToastHost() {
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none fixed bottom-5 end-5 z-[100] flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-panel px-3.5 py-2 text-xs font-medium text-emerald-600 shadow-lg dark:text-emerald-400"
+      className="glass-modal pointer-events-none fixed bottom-4 end-4 z-[100] flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-ink"
     >
-      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/15">
-        <Check className="h-3.5 w-3.5 text-emerald-500" />
-      </span>
+      <Check className="h-3.5 w-3.5 text-accent" />
       <span>{message}</span>
     </div>
   );

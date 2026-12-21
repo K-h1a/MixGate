@@ -16,25 +16,27 @@ import (
 	"mixgate/internal/integrations/mixgatefed"
 	"mixgate/internal/integrations/threexui"
 	"mixgate/internal/models"
+	"mixgate/internal/netsec"
 	"mixgate/internal/panelpoller"
 )
 
 type nodePanelRequest struct {
-	Name            string `json:"name"`
-	PanelType       string `json:"panel_type"`
-	BaseURL         string `json:"base_url"`
-	BasePath        string `json:"base_path"`
-	PublicHost      string `json:"public_host"`
-	AuthMode        string `json:"auth_mode"`
-	Token           string `json:"token"`
-	Username        string `json:"username"`
-	Password        string `json:"password"`
-	TOTPSecret      string `json:"totp_secret"`
-	TLSMode         string `json:"tls_mode"`
-	PinnedSHA256    string `json:"pinned_sha256"`
-	PermissionLevel string `json:"permission_level"`
-	APIGeneration   string `json:"api_generation"`
-	Enabled         *bool  `json:"enabled"`
+	Name               string `json:"name"`
+	PanelType          string `json:"panel_type"`
+	BaseURL            string `json:"base_url"`
+	BasePath           string `json:"base_path"`
+	PublicHost         string `json:"public_host"`
+	AuthMode           string `json:"auth_mode"`
+	Token              string `json:"token"`
+	Username           string `json:"username"`
+	Password           string `json:"password"`
+	TOTPSecret         string `json:"totp_secret"`
+	TLSMode            string `json:"tls_mode"`
+	PinnedSHA256       string `json:"pinned_sha256"`
+	TLSCertFingerprint string `json:"tls_cert_fingerprint"`
+	PermissionLevel    string `json:"permission_level"`
+	APIGeneration      string `json:"api_generation"`
+	Enabled            *bool  `json:"enabled"`
 }
 
 type unifiedRemoteInbound struct {
@@ -62,7 +64,7 @@ type unifiedRemoteClient struct {
 	Enabled           bool   `json:"enabled"`
 }
 
-func normalizeNodePanelInput(req *nodePanelRequest) error {
+func normalizeNodePanelInput(req *nodePanelRequest, opts netsec.Options) error {
 	req.Name = strings.TrimSpace(req.Name)
 	req.PanelType = strings.ToLower(strings.TrimSpace(req.PanelType))
 	req.BaseURL = strings.TrimSpace(req.BaseURL)
@@ -70,6 +72,9 @@ func normalizeNodePanelInput(req *nodePanelRequest) error {
 	req.PublicHost = strings.TrimSpace(req.PublicHost)
 	req.AuthMode = strings.ToLower(strings.TrimSpace(req.AuthMode))
 	req.TLSMode = strings.ToLower(strings.TrimSpace(req.TLSMode))
+	if strings.TrimSpace(req.PinnedSHA256) == "" && strings.TrimSpace(req.TLSCertFingerprint) != "" {
+		req.PinnedSHA256 = req.TLSCertFingerprint
+	}
 	req.PinnedSHA256 = mixgatefed.NormalizeSHA256(req.PinnedSHA256)
 	req.PermissionLevel = strings.ToLower(strings.TrimSpace(req.PermissionLevel))
 	req.APIGeneration = strings.ToLower(strings.TrimSpace(req.APIGeneration))
@@ -77,14 +82,18 @@ func normalizeNodePanelInput(req *nodePanelRequest) error {
 	if req.PanelType != models.PanelTypeMixGate && req.PanelType != models.PanelType3xUI {
 		return errors.New("panel_type must be 'mixgate' or '3xui'")
 	}
-	if err := mixgatefed.ValidateRemotePanelURL(req.BaseURL); err != nil {
+	if err := mixgatefed.ValidateRemotePanelURLWithOptions(req.BaseURL, opts); err != nil {
 		return err
 	}
 	if req.TLSMode == "" {
-		req.TLSMode = models.TLSModeVerify
+		if req.PinnedSHA256 != "" {
+			req.TLSMode = models.TLSModePin
+		} else {
+			req.TLSMode = models.TLSModeVerify
+		}
 	}
-	if req.TLSMode != models.TLSModeVerify && req.TLSMode != models.TLSModePin && req.TLSMode != models.TLSModeSkip {
-		return errors.New("tls_mode must be verify, pin, or skip")
+	if req.TLSMode != models.TLSModeVerify && req.TLSMode != models.TLSModePin {
+		return errors.New("tls_mode must be verify or pin (insecure skip is disallowed)")
 	}
 	if req.TLSMode == models.TLSModePin && len(req.PinnedSHA256) != 64 {
 		return errors.New("pinned_sha256 must be a 64-character SHA-256 hex digest when tls_mode is pin")
@@ -130,7 +139,7 @@ func (s *Server) handleCreateNodePanel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid node panel payload")
 		return
 	}
-	if err := normalizeNodePanelInput(&req); err != nil {
+	if err := normalizeNodePanelInput(&req, s.netsecOptions()); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -233,7 +242,7 @@ func (s *Server) handleUpdateNodePanel(w http.ResponseWriter, r *http.Request) {
 		req.APIGeneration = existing.APIGeneration
 	}
 
-	if err := normalizeNodePanelInput(&req); err != nil {
+	if err := normalizeNodePanelInput(&req, s.netsecOptions()); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -309,7 +318,7 @@ func (s *Server) handleTestNodePanelDraft(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid test payload")
 		return
 	}
-	if err := normalizeNodePanelInput(&req); err != nil {
+	if err := normalizeNodePanelInput(&req, s.netsecOptions()); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -405,29 +414,31 @@ func (s *Server) loadPanelAndCreds(w http.ResponseWriter, r *http.Request) (*mod
 	return panel, creds, true
 }
 
-func newMixGateClient(panel *models.NodePanel, creds models.NodePanelCredentials) (*mixgatefed.Client, error) {
+func (s *Server) newMixGateClient(panel *models.NodePanel, creds models.NodePanelCredentials) (*mixgatefed.Client, error) {
 	return mixgatefed.NewClient(mixgatefed.Config{
-		BaseURL:       panel.BaseURL,
-		BasePath:      panel.BasePath,
-		FederationKey: creds.Token,
-		TLSMode:       panel.TLSMode,
-		PinnedSHA256:  panel.PinnedSHA256,
+		BaseURL:              panel.BaseURL,
+		BasePath:             panel.BasePath,
+		FederationKey:        creds.Token,
+		TLSMode:              panel.TLSMode,
+		PinnedSHA256:         panel.PinnedSHA256,
+		AllowLoopbackForTest: s.allowLoopbackForTest,
 	})
 }
 
-func new3xUIClient(panel *models.NodePanel, creds models.NodePanelCredentials) (*threexui.Client, error) {
+func (s *Server) new3xUIClient(panel *models.NodePanel, creds models.NodePanelCredentials) (*threexui.Client, error) {
 	return threexui.NewClient(threexui.Config{
-		BaseURL:       panel.BaseURL,
-		BasePath:      panel.BasePath,
-		PublicHost:    panel.PublicHost,
-		AuthMode:      panel.AuthMode,
-		BearerToken:   creds.Token,
-		Username:      creds.Username,
-		Password:      creds.Password,
-		TOTPSecret:    creds.TOTPSecret,
-		TLSMode:       panel.TLSMode,
-		PinnedSHA256:  panel.PinnedSHA256,
-		APIGeneration: panel.APIGeneration,
+		BaseURL:              panel.BaseURL,
+		BasePath:             panel.BasePath,
+		PublicHost:           panel.PublicHost,
+		AuthMode:             panel.AuthMode,
+		BearerToken:          creds.Token,
+		Username:             creds.Username,
+		Password:             creds.Password,
+		TOTPSecret:           creds.TOTPSecret,
+		TLSMode:              panel.TLSMode,
+		PinnedSHA256:         panel.PinnedSHA256,
+		APIGeneration:        panel.APIGeneration,
+		AllowLoopbackForTest: s.allowLoopbackForTest,
 	})
 }
 
@@ -438,7 +449,7 @@ func (s *Server) handleNodePanelListInbounds(w http.ResponseWriter, r *http.Requ
 	}
 
 	if panel.PanelType == models.PanelTypeMixGate {
-		client, err := newMixGateClient(panel, creds)
+		client, err := s.newMixGateClient(panel, creds)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -465,7 +476,7 @@ func (s *Server) handleNodePanelListInbounds(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -531,7 +542,7 @@ func (s *Server) handleNodePanelCreateInbound(w http.ResponseWriter, r *http.Req
 	}
 
 	if panel.PanelType == models.PanelTypeMixGate {
-		client, err := newMixGateClient(panel, creds)
+		client, err := s.newMixGateClient(panel, creds)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -556,7 +567,7 @@ func (s *Server) handleNodePanelCreateInbound(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -600,7 +611,7 @@ func (s *Server) handleNodePanelListClients(w http.ResponseWriter, r *http.Reque
 	}
 
 	if panel.PanelType == models.PanelTypeMixGate {
-		client, err := newMixGateClient(panel, creds)
+		client, err := s.newMixGateClient(panel, creds)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -637,7 +648,7 @@ func (s *Server) handleNodePanelListClients(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -732,7 +743,7 @@ func (s *Server) handleNodePanelCreateClient(w http.ResponseWriter, r *http.Requ
 	}
 
 	if panel.PanelType == models.PanelTypeMixGate {
-		client, err := newMixGateClient(panel, creds)
+		client, err := s.newMixGateClient(panel, creds)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -782,7 +793,7 @@ func (s *Server) handleNodePanelCreateClient(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -878,7 +889,7 @@ func (s *Server) handleNodePanelToggleClient(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusBadRequest, "invalid remote client id")
 			return
 		}
-		client, err := newMixGateClient(panel, creds)
+		client, err := s.newMixGateClient(panel, creds)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -893,7 +904,7 @@ func (s *Server) handleNodePanelToggleClient(w http.ResponseWriter, r *http.Requ
 	}
 
 	inboundID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("inbound_id")), 10, 64)
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -932,7 +943,7 @@ func (s *Server) handleNodePanelResetClientTraffic(w http.ResponseWriter, r *htt
 			writeError(w, http.StatusBadRequest, "invalid remote client id")
 			return
 		}
-		client, err := newMixGateClient(panel, creds)
+		client, err := s.newMixGateClient(panel, creds)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -947,7 +958,7 @@ func (s *Server) handleNodePanelResetClientTraffic(w http.ResponseWriter, r *htt
 
 	inboundID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("inbound_id")), 10, 64)
 	email := strings.TrimSpace(r.URL.Query().Get("email"))
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -989,7 +1000,7 @@ func (s *Server) handleNodePanelDeleteClient(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusBadRequest, "invalid remote client id")
 			return
 		}
-		client, err := newMixGateClient(panel, creds)
+		client, err := s.newMixGateClient(panel, creds)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1004,7 +1015,7 @@ func (s *Server) handleNodePanelDeleteClient(w http.ResponseWriter, r *http.Requ
 	}
 
 	inboundID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("inbound_id")), 10, 64)
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1044,7 +1055,7 @@ func (s *Server) handleNodePanelExportClient(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusBadRequest, "invalid remote client id")
 			return
 		}
-		client, err := newMixGateClient(panel, creds)
+		client, err := s.newMixGateClient(panel, creds)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1074,7 +1085,7 @@ func (s *Server) handleNodePanelExportClient(w http.ResponseWriter, r *http.Requ
 
 	inboundID, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("inbound_id")), 10, 64)
 	email := strings.TrimSpace(r.URL.Query().Get("email"))
-	client, err := new3xUIClient(panel, creds)
+	client, err := s.new3xUIClient(panel, creds)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

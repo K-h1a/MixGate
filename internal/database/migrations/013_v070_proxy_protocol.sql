@@ -1,0 +1,3 @@
+ALTER TABLE tunnels ADD COLUMN send_proxy_protocol INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tunnels ADD COLUMN proxy_protocol_version INTEGER NOT NULL DEFAULT 2;
+ALTER TABLE inbounds ADD COLUMN accept_proxy_protocol INTEGER NOT NULL DEFAULT 0;

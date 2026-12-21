@@ -30,11 +30,11 @@ export function MultiSelect({ values, onChange, options, className }: MultiSelec
             className={cn(
               'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors',
               active
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                ? 'border-accent/40 bg-accent/10 text-ink'
                 : 'border-hairline bg-subtle text-inkMuted hover:border-hairlineHover hover:text-ink',
             )}
           >
-            {active && <Check className="h-3 w-3 text-emerald-500" />}
+            {active && <Check className="h-3 w-3 text-accent" />}
             <span>{opt.label}</span>
           </button>
         );
@@ -49,16 +49,26 @@ interface TagChipsProps {
   placeholder?: string;
   dir?: 'ltr' | 'rtl';
   className?: string;
+  draft?: string;
+  onDraftChange?: (draft: string) => void;
 }
 
-export function TagChips({ values, onChange, placeholder = 'Add value...', dir = 'ltr', className }: TagChipsProps) {
-  const [draft, setDraft] = useState('');
+export function TagChips({
+  values,
+  onChange,
+  placeholder = 'Add value...',
+  dir = 'ltr',
+  className,
+  draft: controlledDraft,
+  onDraftChange,
+}: TagChipsProps) {
+  const [localDraft, setLocalDraft] = useState('');
+  const draft = controlledDraft ?? localDraft;
+  const setDraft = onDraftChange ?? setLocalDraft;
 
   const commitDraft = () => {
-    const clean = draft.trim();
-    if (!clean) return;
-    const parts = clean
-      .split(',')
+    const parts = draft
+      .split(/[\s,]+/)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
     if (parts.length === 0) return;
@@ -73,7 +83,7 @@ export function TagChips({ values, onChange, placeholder = 'Add value...', dir =
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' || e.key === ',') {
+    if (e.key === 'Enter' || e.key === ',' || e.key === ' ') {
       e.preventDefault();
       commitDraft();
     } else if (e.key === 'Backspace' && draft === '' && values.length > 0) {
@@ -84,7 +94,7 @@ export function TagChips({ values, onChange, placeholder = 'Add value...', dir =
   return (
     <div
       className={cn(
-        'rounded-md border border-hairline bg-subtle p-1.5 transition-colors hover:border-hairlineHover focus-within:border-accent focus-within:ring-1 focus-within:ring-accent/30',
+        'rounded-lg border border-hairline bg-inset p-1.5 transition-colors hover:border-hairlineHover focus-within:border-accent focus-within:ring-1 focus-within:ring-accent',
         className,
       )}
     >
@@ -93,13 +103,13 @@ export function TagChips({ values, onChange, placeholder = 'Add value...', dir =
           <span
             key={tag}
             dir={dir}
-            className="inline-flex items-center gap-1 rounded border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-xs text-emerald-700 dark:text-emerald-400"
+            className="inline-flex items-center gap-1 rounded-md border border-hairline bg-subtle px-2 py-0.5 font-mono text-xs text-ink"
           >
             <span>{tag}</span>
             <button
               type="button"
               onClick={() => onChange(values.filter((v) => v !== tag))}
-              className="text-emerald-600/70 hover:text-emerald-900 dark:text-emerald-300/70 dark:hover:text-white"
+              className="text-inkMuted hover:text-ink"
             >
               <X className="h-3 w-3" />
             </button>
@@ -112,6 +122,7 @@ export function TagChips({ values, onChange, placeholder = 'Add value...', dir =
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={handleKeyDown}
+            onBlur={commitDraft}
             placeholder={placeholder}
             className="w-full bg-transparent px-1 py-0.5 font-mono text-xs text-ink placeholder:text-inkMuted focus:outline-none"
           />
@@ -119,7 +130,7 @@ export function TagChips({ values, onChange, placeholder = 'Add value...', dir =
             type="button"
             disabled={!draft.trim()}
             onClick={commitDraft}
-            className="inline-flex shrink-0 items-center gap-1 rounded border border-hairline bg-panel px-1.5 py-0.5 text-[11px] font-medium text-inkSecondary transition-colors hover:border-hairlineHover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-hairline bg-surface px-1.5 py-0.5 text-[11px] font-medium text-inkSecondary transition-colors hover:border-hairlineHover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Plus className="h-3 w-3" />
           </button>

@@ -320,9 +320,9 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
                       key={item.id}
                       type="button"
                       onClick={() => setProfile(item.id)}
-                      className={`flex items-start gap-3 rounded-2xl border p-3.5 text-start transition-all ${
+                      className={`flex items-start gap-3 rounded-xl border p-3.5 text-start transition-all ${
                         active
-                          ? 'border-accent bg-accent/10 shadow-sm'
+                          ? 'border-accent bg-accent/10'
                           : 'border-hairline bg-subtle hover:border-hairlineHover'
                       }`}
                     >

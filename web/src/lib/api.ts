@@ -398,6 +398,7 @@ export const api = {
     protocol: InboundProtocol;
     listen_port: number;
     settings: Record<string, unknown>;
+    accept_proxy_protocol?: boolean;
     enabled: boolean;
   }) =>
     request<{ inbound: Inbound }>('/api/inbounds', {
@@ -412,6 +413,7 @@ export const api = {
       protocol?: InboundProtocol;
       listen_port?: number;
       settings?: Record<string, unknown>;
+      accept_proxy_protocol?: boolean;
       enabled?: boolean;
     },
   ) =>
@@ -774,6 +776,9 @@ export const api = {
     fallback_mode?: string;
     sni?: string;
     aggressive_pool?: boolean;
+    send_proxy_protocol?: boolean;
+    proxy_protocol_version?: number;
+    sync_inbound_proxy_protocol?: boolean;
     enabled?: boolean;
     auto_create_host?: boolean;
   }) =>
@@ -812,6 +817,9 @@ export const api = {
       fallback_mode?: string;
       sni?: string;
       aggressive_pool?: boolean;
+      send_proxy_protocol?: boolean;
+      proxy_protocol_version?: number;
+      sync_inbound_proxy_protocol?: boolean;
       enabled?: boolean;
       auto_create_host?: boolean;
     },
@@ -1025,7 +1033,24 @@ export const api = {
     request<{ status: string }>(`/api/federation-keys/${id}`, { method: 'DELETE' }),
 
   getSSLSettings: () =>
-    request<{ ssl: SSLSettings; certificates: SSLCertStatus[] }>('/api/settings/ssl'),
+    request<{ ssl: SSLSettings; certificates: SSLCertStatus[] }>('/api/settings/ssl-status'),
+
+  issueACMESSL: (payload?: {
+    panel_domain?: string;
+    sub_domain?: string;
+    acme_email?: string;
+    strict_domain_lock?: boolean;
+  }) =>
+    request<{
+      ssl: SSLSettings;
+      certificates: SSLCertStatus[];
+      installed_nginx?: boolean;
+      nginx_applied?: boolean;
+      message?: string;
+    }>('/api/settings/ssl/issue', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
 
   updateSSLSettings: (payload: {
     mode: SSLMode;

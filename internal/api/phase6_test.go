@@ -463,6 +463,7 @@ func TestPhase6PublicBotAPIScopesResellerQuotasRateLimitAndOpenAPI(t *testing.T)
 
 func TestPhase6WebhookHMACSigningRetryAndDeliveryLog(t *testing.T) {
 	srv, store, handler, superPath, _ := setupPhase2Server(t)
+	srv.SetAllowLoopbackForTest(true)
 	superCookies, superCSRF := loginSession(t, handler, superPath, "super", "SuperPass123!")
 
 	disp := srv.EnableWebhooks(1)

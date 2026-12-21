@@ -163,7 +163,7 @@ func (s *Store) GetClientGroupByName(ctx context.Context, name string) (*models.
 }
 
 func (s *Store) ListClientGroups(ctx context.Context) ([]models.ClientGroup, error) {
-	rows, err := s.query(ctx, clientGroupSelectQuery+" ORDER BY g.name ASC")
+	rows, err := s.query(ctx, clientGroupSelectQuery+" ORDER BY g.created_at ASC, g.id ASC")
 	if err != nil {
 		return nil, fmt.Errorf("list client groups: %w", err)
 	}

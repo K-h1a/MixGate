@@ -29,10 +29,10 @@ export function Checkbox({ checked, onChange, label, disabled = false, className
           if (!disabled) onChange(!checked);
         }}
         className={cn(
-          'flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-all duration-200 ease-apple focus:outline-none focus:ring-2 focus:ring-accent/30',
+          'flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40',
           checked
-            ? 'border-accent bg-accent text-white shadow-[0_2px_6px_rgba(10,132,255,0.35)]'
-            : 'border-hairlineHover bg-subtle hover:border-accent/60',
+            ? 'border-accent bg-accent text-accentFg'
+            : 'border-hairlineHover bg-inset hover:border-inkMuted',
         )}
       >
         {checked && <Check className="h-3 w-3 stroke-[2.75]" />}
@@ -65,16 +65,16 @@ export function Switch({ checked, onChange, label, description, disabled = false
         disabled={disabled}
         onClick={() => !disabled && onChange(!checked)}
         className={cn(
-          'relative inline-flex h-6 w-10 shrink-0 items-center rounded-full border transition-all duration-200 ease-apple focus:outline-none focus:ring-2 focus:ring-accent/30',
-          checked
-            ? 'border-transparent bg-[#34c759] dark:bg-[#30d158] shadow-[inset_0_1px_2px_rgba(0,0,0,0.12)]'
-            : 'border-hairline bg-subtle',
+          'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40',
+          checked ? 'border-transparent bg-accent' : 'border-hairlineHover bg-subtle',
         )}
       >
         <span
           className={cn(
-            'inline-block h-4.5 w-4.5 h-[18px] w-[18px] rounded-full bg-white shadow-[0_2px_6px_rgba(0,0,0,0.22)] transition-transform duration-200 ease-apple',
-            checked ? 'translate-x-[19px] rtl:-translate-x-[19px]' : 'translate-x-[2px] rtl:-translate-x-[2px]',
+            'inline-block h-3.5 w-3.5 rounded-full transition-transform duration-150',
+            checked
+              ? 'translate-x-[18px] bg-accentFg rtl:-translate-x-[18px]'
+              : 'translate-x-[2px] bg-inkMuted rtl:-translate-x-[2px]',
           )}
         />
       </button>
@@ -109,7 +109,7 @@ export function SegmentedControl<T extends string = string>({
   return (
     <div
       className={cn(
-        'glass-pill inline-flex flex-wrap items-center gap-0.5 rounded-full p-[3px]',
+        'inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-hairline bg-inset p-0.5',
         className,
       )}
     >
@@ -121,10 +121,10 @@ export function SegmentedControl<T extends string = string>({
             type="button"
             onClick={() => onChange(opt.value)}
             className={cn(
-              'rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-200 ease-apple active:scale-[0.98]',
+              'rounded-md px-3 py-1.5 text-xs font-medium transition-colors duration-150',
               active
-                ? 'bg-accent bg-accent-lit text-white shadow-[0_4px_14px_-2px_rgba(10,132,255,0.45),inset_0_1px_0_rgba(255,255,255,0.3)]'
-                : 'text-inkMuted hover:bg-subtle hover:text-ink',
+                ? 'bg-elevated text-ink ring-1 ring-hairlineHover'
+                : 'text-inkMuted hover:text-ink',
             )}
           >
             {opt.label}
@@ -142,10 +142,50 @@ interface AccordionProps {
   children: React.ReactNode;
 }
 
+interface TabItem<T extends string = string> {
+  id: T;
+  label: React.ReactNode;
+  icon?: React.ReactNode;
+}
+
+interface TabsProps<T extends string = string> {
+  value: T;
+  onChange: (value: T) => void;
+  tabs: TabItem<T>[];
+  className?: string;
+}
+
+export function Tabs<T extends string = string>({ value, onChange, tabs, className }: TabsProps<T>) {
+  return (
+    <div role="tablist" className={cn('no-scrollbar -mx-1 flex overflow-x-auto border-b border-hairline px-1', className)}>
+      {tabs.map((tab) => {
+        const active = tab.id === value;
+        return (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onChange(tab.id)}
+            className={cn(
+              'relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-[13px] font-medium transition-colors duration-150',
+              active ? 'text-ink' : 'text-inkMuted hover:text-ink',
+            )}
+          >
+            {tab.icon}
+            {tab.label}
+            {active && <span className="absolute inset-x-2 -bottom-px h-0.5 rounded-full bg-accent" />}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function Accordion({ title, badge, defaultOpen = false, children }: AccordionProps) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <div className="overflow-hidden rounded-[18px] border border-hairline bg-subtle/60">
+    <div className="overflow-hidden rounded-xl border border-hairline bg-inset">
       <button
         type="button"
         onClick={() => setOpen((prev) => !prev)}
@@ -154,7 +194,7 @@ export function Accordion({ title, badge, defaultOpen = false, children }: Accor
         <span className="flex items-center gap-2">
           <span>{title}</span>
           {badge && (
-            <span className="rounded-full border border-hairline bg-panel px-2 py-0.5 font-mono text-[10px] font-medium text-inkMuted">
+            <span className="rounded-md border border-hairline bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium text-inkMuted">
               {badge}
             </span>
           )}

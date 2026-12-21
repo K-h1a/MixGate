@@ -29,12 +29,13 @@ import (
 )
 
 type inboundPayload struct {
-	NodeID       int64           `json:"node_id"`
-	Tag          string          `json:"tag"`
-	Protocol     string          `json:"protocol"`
-	ListenPort   int             `json:"listen_port"`
-	SettingsJSON json.RawMessage `json:"settings"`
-	Enabled      *bool           `json:"enabled"`
+	NodeID              int64           `json:"node_id"`
+	Tag                 string          `json:"tag"`
+	Protocol            string          `json:"protocol"`
+	ListenPort          int             `json:"listen_port"`
+	SettingsJSON        json.RawMessage `json:"settings"`
+	AcceptProxyProtocol *bool           `json:"accept_proxy_protocol"`
+	Enabled             *bool           `json:"enabled"`
 }
 
 type keygenRequest struct {
@@ -166,15 +167,20 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	acceptProxy := false
+	if req.AcceptProxyProtocol != nil {
+		acceptProxy = *req.AcceptProxyProtocol
+	}
 
 	inb := &models.Inbound{
-		NodeID:       req.NodeID,
-		Tag:          req.Tag,
-		Protocol:     req.Protocol,
-		Engine:       engine,
-		ListenPort:   req.ListenPort,
-		SettingsJSON: normalizedSettings,
-		Enabled:      enabled,
+		NodeID:              req.NodeID,
+		Tag:                 req.Tag,
+		Protocol:            req.Protocol,
+		Engine:              engine,
+		ListenPort:          req.ListenPort,
+		SettingsJSON:        normalizedSettings,
+		AcceptProxyProtocol: acceptProxy,
+		Enabled:             enabled,
 	}
 	id, err := s.store.CreateInbound(r.Context(), inb)
 	if err != nil {
@@ -254,6 +260,9 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		existing.SettingsJSON = normalizedSettings
+	}
+	if req.AcceptProxyProtocol != nil {
+		existing.AcceptProxyProtocol = *req.AcceptProxyProtocol
 	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled

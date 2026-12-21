@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { KeyRound, Languages, Lock, Moon, Shield, Sun, User } from 'lucide-react';
+import { KeyRound, Lock, Moon, Shield, Sun, User } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { getBasePath } from '../lib/basePath';
 import { useI18n } from '../i18n/I18nContext';
@@ -49,48 +49,39 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
   };
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center p-4">
-      <div className="absolute end-5 top-5">
-        <div className="glass-pill inline-flex items-center gap-1 rounded-full p-1">
-          <button
-            type="button"
-            onClick={toggleTheme}
-            title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-            aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-inkSecondary transition-colors hover:bg-elevated hover:text-ink"
-          >
-            {theme === 'dark' ? (
-              <Sun className="h-3.5 w-3.5 text-[#ff9f0a]" />
-            ) : (
-              <Moon className="h-3.5 w-3.5 text-[#5856d6]" />
-            )}
-          </button>
-          <span className="h-3.5 w-px bg-hairline" />
-          <button
-            type="button"
-            onClick={toggleLang}
-            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-inkSecondary transition-colors hover:bg-elevated hover:text-ink"
-          >
-            <Languages className="h-3.5 w-3.5 text-accent" />
-            <span>{lang === 'en' ? 'فارسی' : 'EN'}</span>
-          </button>
-        </div>
+    <div className="grid-canvas relative flex min-h-screen items-center justify-center bg-canvas p-4">
+      <div className="absolute end-4 top-4 flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+          aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-hairline bg-surface text-inkSecondary transition-colors hover:border-hairlineHover hover:text-ink"
+        >
+          {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+        </button>
+        <button
+          type="button"
+          onClick={toggleLang}
+          className="inline-flex h-8 min-w-[44px] items-center justify-center rounded-lg border border-hairline bg-surface px-2.5 text-xs font-medium text-inkSecondary transition-colors hover:border-hairlineHover hover:text-ink"
+        >
+          {lang === 'en' ? 'فا' : 'EN'}
+        </button>
       </div>
 
-      <div className="w-full max-w-[390px]">
-        <div className="mb-7 text-center">
-          <div className="mx-auto mb-3.5 flex h-14 w-14 items-center justify-center rounded-[20px] bg-accent/15 text-accent border border-accent/25 shadow-[0_12px_32px_rgba(10,132,255,0.2),inset_0_1px_0_rgba(255,255,255,0.28)]">
-            <Shield className="h-6 w-6" />
+      <div className="w-full max-w-[380px]">
+        <div className="mb-6 text-center">
+          <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-accent text-accentFg">
+            <Shield className="h-5 w-5" />
           </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-ink">{t.appName}</h1>
+          <h1 className="text-xl font-semibold text-ink">{t.appName}</h1>
           <p className="mt-1 text-xs text-inkMuted">
             {t.login.portal}{' '}
-            <span dir="ltr" className="font-mono text-accent">
+            <span dir="ltr" className="font-mono text-inkSecondary">
               {getBasePath() || '/'}
             </span>
           </p>
         </div>
-
         <Card className="p-6">
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
@@ -152,7 +143,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             )}
 
             {error && (
-              <div className="rounded-[14px] border border-[#ff453a]/30 bg-[#ff453a]/12 px-3.5 py-2.5 text-xs text-[#ff453a]">
+              <div className="rounded-lg border border-bad/30 bg-bad/10 px-3 py-2 text-xs text-bad">
                 {error}
               </div>
             )}
@@ -169,7 +160,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             target="_blank"
             rel="noopener noreferrer"
             dir="ltr"
-            className="inline-flex items-center gap-1.5 text-[11px] font-medium text-inkMuted transition-colors hover:text-accent"
+            className="inline-flex items-center gap-1.5 text-[11px] font-medium text-inkMuted transition-colors hover:text-ink"
           >
             <svg
               viewBox="0 0 24 24"

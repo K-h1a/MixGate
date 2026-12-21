@@ -15,7 +15,6 @@ import {
   Eye,
   FileCode2,
   Globe,
-  KeyRound,
   Link2,
   Lock,
   Monitor,
@@ -35,7 +34,7 @@ import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
 import type { Admin, SSLMode, SubTheme, TelegramSettings } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
-import { Switch } from '../components/ui/Controls';
+import { Switch, Tabs } from '../components/ui/Controls';
 import { DateDurationPicker } from '../components/ui/DateDurationPicker';
 import { Select } from '../components/ui/Select';
 import { MultiSelect, TagChips } from '../components/ui/MultiSelect';
@@ -79,6 +78,29 @@ const BACKUP_TIMEZONE_OPTIONS = [
   { value: 'Asia/Singapore', label: 'Asia/Singapore (UTC+08:00)' },
 ];
 
+function SettingsSection({
+  title,
+  hint,
+  action,
+  children,
+}: {
+  title: React.ReactNode;
+  hint?: React.ReactNode;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="grid gap-3 border-b border-hairline pb-6 last:border-b-0 last:pb-0 lg:grid-cols-[240px_minmax(0,1fr)] lg:gap-8">
+      <div className="space-y-1.5">
+        <h2 className="text-[13px] font-semibold text-ink">{title}</h2>
+        {hint && <p className="text-xs leading-relaxed text-inkMuted">{hint}</p>}
+        {action && <div className="pt-1">{action}</div>}
+      </div>
+      <div className="min-w-0">{children}</div>
+    </div>
+  );
+}
+
 export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps) {
   const { lang, t } = useI18n();
   const isFa = lang === 'fa';
@@ -112,7 +134,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [antiBanTorrent, setAntiBanTorrent] = useState(true);
   const [antiBanPorts, setAntiBanPorts] = useState(true);
 
-  const [subTheme, setSubTheme] = useState<SubTheme>('liquid-glass');
+  const [subTheme, setSubTheme] = useState<SubTheme>('linear-dark');
   const [subBrandTitle, setSubBrandTitle] = useState('MixGate');
   const [subSupportUrl, setSubSupportUrl] = useState('');
   const [subAnnouncement, setSubAnnouncement] = useState('');
@@ -121,7 +143,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [hasCustomSaved, setHasCustomSaved] = useState(false);
   const [subTemplateBusy, setSubTemplateBusy] = useState(false);
   const [subPreviewOpen, setSubPreviewOpen] = useState(false);
-  const [subPreviewTheme, setSubPreviewTheme] = useState<string>('liquid-glass');
+  const [subPreviewTheme, setSubPreviewTheme] = useState<string>('linear-dark');
   const [subPreviewLang, setSubPreviewLang] = useState<'en' | 'fa'>('en');
   const [subPreviewViewport, setSubPreviewViewport] = useState<'desktop' | 'mobile'>('desktop');
   const [subPreviewSrcDoc, setSubPreviewSrcDoc] = useState<string | null>(null);
@@ -195,7 +217,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const sslQuery = useQuery({
     queryKey: ['settings-ssl'],
     queryFn: api.getSSLSettings,
-    enabled: isSuper && activeTab === 'ssl',
+    enabled: isSuper && (activeTab === 'ssl' || activeTab === 'general'),
   });
 
   const apiKeysQuery = useQuery({
@@ -259,17 +281,26 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     setPanelEnabled(s.panel_enabled);
     const rawTheme = (s.sub_theme || '').toLowerCase();
     const themeMap: Record<string, SubTheme> = {
-      'liquid-glass': 'liquid-glass',
-      'aurora-neon': 'aurora-neon',
-      'cyber-grid': 'cyber-grid',
-      'minimal-pearl': 'minimal-pearl',
-      'obsidian-gold': 'obsidian-gold',
-      'sunset-wave': 'sunset-wave',
-      emerald_glass: 'liquid-glass',
-      minimal_light: 'minimal-pearl',
-      carbon_dark: 'obsidian-gold',
+      'linear-dark': 'linear-dark',
+      'swiss-light': 'swiss-light',
+      'ios-card': 'ios-card',
+      'slate-emerald': 'slate-emerald',
+      'terminal-mono': 'terminal-mono',
+      'obsidian-warm': 'obsidian-warm',
+      'liquid-glass': 'linear-dark',
+      'minimal-pearl': 'swiss-light',
+      'sunset-wave': 'ios-card',
+      'aurora-neon': 'slate-emerald',
+      'cyber-grid': 'terminal-mono',
+      'obsidian-gold': 'obsidian-warm',
+      emerald_glass: 'linear-dark',
+      'emerald-glass': 'linear-dark',
+      minimal_light: 'swiss-light',
+      'minimal-light': 'swiss-light',
+      carbon_dark: 'obsidian-warm',
+      'carbon-dark': 'obsidian-warm',
     };
-    const normalizedTheme: SubTheme = themeMap[rawTheme] ?? 'liquid-glass';
+    const normalizedTheme: SubTheme = themeMap[rawTheme] ?? 'linear-dark';
     setSubTheme(normalizedTheme);
     setSubBrandTitle(s.sub_brand_title || 'MixGate');
     setSubSupportUrl(s.sub_support_url || '');
@@ -544,64 +575,64 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     badge: string;
   }[] = [
     {
-      id: 'liquid-glass',
-      nameEn: 'Liquid Glass',
-      nameFa: 'شیشه مایع (Liquid Glass)',
-      descEn: 'Apple glassmorphism cards over drifting aurora mesh orbs',
-      descFa: 'کارت‌های شیشه‌ای اپل روی گوی‌های نورانی متحرک',
-      swatch: 'bg-gradient-to-br from-slate-950 via-sky-950 to-indigo-950 text-sky-50 border-sky-400/35',
-      dot: 'bg-sky-400',
-      badge: 'Glass',
+      id: 'linear-dark',
+      nameEn: 'Linear Dark',
+      nameFa: 'لینیر تیره (Linear Dark)',
+      descEn: 'Carbon #09090B utility card with SVG ring gauge & segmented tabs',
+      descFa: 'کارت کربنی تیره با حلقه مصرف SVG و تب‌های یکپارچه',
+      swatch: 'bg-[#09090B] text-[#F4F4F5] border-[#242429]',
+      dot: 'bg-[#10B981]',
+      badge: 'Default',
     },
     {
-      id: 'aurora-neon',
-      nameEn: 'Aurora Neon',
-      nameFa: 'شفق نئونی (Aurora Neon)',
-      descEn: 'Deep midnight with animated northern lights ribbons & neon ring',
-      descFa: 'پس‌زمینه شب عمیق با امواج شفق قطبی و حلقه نئونی',
-      swatch: 'bg-gradient-to-br from-slate-950 via-cyan-950 to-fuchsia-950 text-cyan-50 border-cyan-400/35',
-      dot: 'bg-cyan-400',
-      badge: 'Neon',
-    },
-    {
-      id: 'cyber-grid',
-      nameEn: 'Cyber Grid',
-      nameFa: 'شبکه سایبری (Cyber Grid)',
-      descEn: 'Animated 3D perspective grid + tactical radar telemetry UI',
-      descFa: 'شبکه سه‌بعدی متحرک با رادار تله‌متری تاکتیکی',
-      swatch: 'bg-gradient-to-br from-zinc-950 via-emerald-950 to-teal-950 text-emerald-50 border-emerald-400/35',
-      dot: 'bg-emerald-400',
-      badge: 'HUD',
-    },
-    {
-      id: 'minimal-pearl',
-      nameEn: 'Minimal Pearl',
-      nameFa: 'مروارید مینیمال (Minimal Pearl)',
-      descEn: 'Clean Apple/Linear light mode with floating frosted cards',
-      descFa: 'حالت روشن و شفاف مینیمال با کارت‌های مات شناور',
-      swatch: 'bg-gradient-to-br from-white via-slate-50 to-blue-50 text-slate-900 border-slate-300',
-      dot: 'bg-blue-600',
+      id: 'swiss-light',
+      nameEn: 'Swiss Light',
+      nameFa: 'سوئیس روشن (Swiss Light)',
+      descEn: 'Crisp pure white daylight layout with razor-sharp hairlines',
+      descFa: 'پوسته سفید روزانه با تایپوگرافی دقیق و خطوط ظریف',
+      swatch: 'bg-[#FFFFFF] text-[#09090B] border-[#E4E4E7]',
+      dot: 'bg-[#09090B]',
       badge: 'Light',
     },
     {
-      id: 'obsidian-gold',
-      nameEn: 'Obsidian Gold',
-      nameFa: 'ابسیدین طلایی (Obsidian Gold)',
-      descEn: 'Luxury dark obsidian with animated metallic gold shimmer',
-      descFa: 'مشکی لوکس ابسیدین با درخشش طلایی متالیک متحرک',
-      swatch: 'bg-gradient-to-br from-zinc-950 via-stone-950 to-amber-950/60 text-amber-50 border-amber-400/40',
-      dot: 'bg-amber-400',
-      badge: 'Luxury',
+      id: 'ios-card',
+      nameEn: 'iOS Card',
+      nameFa: 'کارت iOS (iOS Card)',
+      descEn: 'Adaptive light/dark native iOS grouped-list sheet layout',
+      descFa: 'چیدمان لیستی بومی iOS با تطبیق خودکار حالت روشن و تیره',
+      swatch: 'bg-[#F2F2F7] text-[#1C1C1E] border-[#D1D1D6]',
+      dot: 'bg-[#007AFF]',
+      badge: 'Adaptive',
     },
     {
-      id: 'sunset-wave',
-      nameEn: 'Sunset Wave',
-      nameFa: 'موج غروب (Sunset Wave)',
-      descEn: 'Warm animated SVG liquid waves with coral-violet glass cards',
-      descFa: 'امواج مایع SVG گرم با کارت‌های شیشه‌ای مرجانی-بنفش',
-      swatch: 'bg-gradient-to-br from-purple-950 via-rose-950 to-orange-950/70 text-rose-50 border-rose-400/35',
-      dot: 'bg-rose-400',
-      badge: 'Waves',
+      id: 'slate-emerald',
+      nameEn: 'Slate Emerald',
+      nameFa: 'اسلیت زمردی (Slate Emerald)',
+      descEn: 'Deep neutral slate #0F1115 with emerald status & mono pills',
+      descFa: 'خاکستری تیره خنثی با نشانگر زمردی و تگ‌های مونواسپیس',
+      swatch: 'bg-[#0F1115] text-[#F1F5F9] border-[#222630]',
+      dot: 'bg-[#10B981]',
+      badge: 'Emerald',
+    },
+    {
+      id: 'terminal-mono',
+      nameEn: 'Terminal Mono',
+      nameFa: 'ترمینال مونو (Terminal Mono)',
+      descEn: 'Developer-grade monospace status sheet inspired by Vercel CLI',
+      descFa: 'برگه وضعیت مونواسپیس مهندسی با تراز دقیق و سرعت بالا',
+      swatch: 'bg-[#0A0A0A] text-[#EDEDED] border-[#262626] font-mono',
+      dot: 'bg-[#EDEDED]',
+      badge: 'Mono',
+    },
+    {
+      id: 'obsidian-warm',
+      nameEn: 'Obsidian Warm',
+      nameFa: 'ابسیدین گرم (Obsidian Warm)',
+      descEn: 'Warm charcoal #121110 with understated sand/amber accents',
+      descFa: 'ذغالی گرم با تاکیدهای کهربایی ملایم و فاصله‌گذاری ظریف',
+      swatch: 'bg-[#121110] text-[#F5F2EB] border-[#292623]',
+      dot: 'bg-[#D6A85A]',
+      badge: 'Warm',
     },
   ];
 
@@ -632,6 +663,26 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       setFeedback({ type: 'ok', text: t.settings.savedOk });
     },
     onError: (err) => showError(err, 'Failed to update SSL settings'),
+  });
+
+  const issueSslMutation = useMutation({
+    mutationFn: () =>
+      api.issueACMESSL({
+        panel_domain: panelDomain.trim(),
+        sub_domain: subDomain.trim(),
+        acme_email: acmeEmail.trim(),
+        strict_domain_lock: strictDomainLock,
+      }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['settings-ssl'] });
+      queryClient.invalidateQueries({ queryKey: ['settings'] });
+      const extra = res.installed_nginx ? ' (Nginx auto-installed)' : '';
+      setFeedback({
+        type: 'ok',
+        text: (res.message || "Let's Encrypt SSL certificates issued successfully") + extra,
+      });
+    },
+    onError: (err) => showError(err, 'Failed to issue SSL certificate'),
   });
 
   const uploadSslMutation = useMutation({
@@ -703,6 +754,24 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       showError(err, 'Webhook test failed');
     },
   });
+
+  const [tgChatDraft, setTgChatDraft] = useState('');
+
+  const commitTgChatDraft = (form: TelegramSettings): TelegramSettings => {
+    const parts = tgChatDraft
+      .split(/[\s,]+/)
+      .map((v) => v.trim())
+      .filter((v) => v.length > 0);
+    if (parts.length === 0) return form;
+    const merged = [...form.tg_chat_ids];
+    for (const part of parts) {
+      if (!merged.includes(part)) merged.push(part);
+    }
+    const next = { ...form, tg_chat_ids: merged };
+    setTgForm(next);
+    setTgChatDraft('');
+    return next;
+  };
 
   const saveTgMutation = useMutation({
     mutationFn: api.updateTelegramSettings,
@@ -885,37 +954,50 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const distinctSubDomain =
     subDomain.trim() !== '' && subDomain.trim().toLowerCase() !== panelDomain.trim().toLowerCase();
 
-  return (
-    <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight text-ink">{t.settings.title}</h1>
-      </div>
+  const liveCerts = sslQuery.data?.certificates ?? [];
+  const primaryCert = liveCerts.find((c) => !c.error && c.active !== false) ?? liveCerts[0];
 
-      <div className="flex flex-wrap gap-1.5 border-b border-hairline pb-3">
-        {tabs
+  const renderLiveSslBadge = () => {
+    if (primaryCert && !primaryCert.error && primaryCert.active !== false) {
+      return (
+        <Badge tone={primaryCert.days_left > 14 ? 'emerald' : 'amber'} dot>
+          {isFa ? `SSL معتبر · ${primaryCert.days_left} روز` : `Valid · ${primaryCert.days_left}d`}
+        </Badge>
+      );
+    }
+    if (primaryCert?.error) {
+      return (
+        <Badge tone="rose" dot>
+          {isFa ? 'خطای SSL' : 'SSL Error'}
+        </Badge>
+      );
+    }
+    return (
+      <Badge tone="neutral" dot>
+        {sslMode === 'none' ? (isFa ? 'بدون SSL' : 'No SSL') : `SSL (${sslMode.toUpperCase()})`}
+      </Badge>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <Tabs
+        value={activeTab}
+        onChange={(id) => {
+          setFeedback(null);
+          setActiveTab(id);
+        }}
+        tabs={tabs
           .filter((tab) => !tab.superOnly || isSuper)
-          .map((tab) => (
-            <Button
-              key={tab.id}
-              size="sm"
-              variant={activeTab === tab.id ? 'primary' : 'secondary'}
-              onClick={() => {
-                setFeedback(null);
-                setActiveTab(tab.id);
-              }}
-            >
-              {tab.icon}
-              {tab.label}
-            </Button>
-          ))}
-      </div>
+          .map((tab) => ({ id: tab.id, label: tab.label, icon: tab.icon }))}
+      />
 
       {feedback && (
         <div
           className={
             feedback.type === 'ok'
-              ? 'flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-700 dark:text-emerald-400'
-              : 'rounded-md border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-600 dark:text-rose-400'
+              ? 'flex items-center gap-2 rounded-lg border border-ok/30 bg-ok/10 px-3.5 py-2 text-xs text-[#15803d] dark:text-[#4ade80]'
+              : 'rounded-lg border border-bad/30 bg-bad/10 px-3.5 py-2 text-xs text-bad'
           }
         >
           {feedback.type === 'ok' && <CheckCircle2 className="h-4 w-4 shrink-0" />}
@@ -924,133 +1006,113 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       )}
 
       {activeTab === 'general' && isSuper && (
-        <Card className="p-5">
-          <form onSubmit={submitCoreSettings} className="space-y-4">
-            <div className="rounded-lg border border-hairline bg-subtle p-3.5 space-y-2">
-              <Switch
-                checked={panelEnabled}
-                onChange={setPanelEnabled}
-                label={t.settings.panelEnabled}
-              />
-              {!panelEnabled && (
-                <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{t.settings.panelDisabledWarn}</span>
-                </div>
-              )}
-            </div>
+        <form onSubmit={submitCoreSettings} className="space-y-6">
+          <SettingsSection
+            title={isFa ? 'دامنه، Nginx خودکار و SSL' : 'Domain, Auto-Nginx & SSL'}
+            hint={
+              isFa
+                ? 'بررسی رکورد DNS، پیکربندی Nginx و صدور گواهی SSL با یک کلیک.'
+                : 'Verify DNS records, configure Nginx reverse proxy, and issue TLS.'
+            }
+          >
+            <Card className="p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
+                <span className="text-xs font-semibold text-ink">
+                  {isFa ? 'دامنه‌ها و گواهی زنده' : 'Domains & Live Certificate'}
+                </span>
+                {renderLiveSslBadge()}
+              </div>
 
-            <div className="grid gap-3.5 md:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.panelDomain}
-                </label>
-                <Input
-                  dir="ltr"
-                  value={panelDomain}
-                  onChange={(e) => setPanelDomain(e.target.value)}
-                  placeholder="panel.example.com"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.panelPort}
-                </label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  dir="ltr"
-                  className="font-mono"
-                  value={panelPort}
-                  onChange={(e) => setPanelPort(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="grid gap-3.5 md:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.globalDns}
-                </label>
-                <Input
-                  dir="ltr"
-                  className="font-mono"
-                  value={globalDns}
-                  onChange={(e) => setGlobalDns(e.target.value)}
-                  placeholder="1.1.1.1, 8.8.8.8"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.autoConfigDefault}
-                </label>
-                <Select
-                  value={autoProfile}
-                  onChange={setAutoProfile}
-                  options={[
-                    { value: 'hybrid_wg_reality', label: t.settings.profileBalanced },
-                    { value: 'kernel_wireguard', label: t.settings.profileWG },
-                    { value: 'amneziawg', label: t.settings.profileAWG },
-                    { value: 'vless_reality', label: t.settings.profileReality },
-                  ]}
-                />
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="grid gap-3.5 sm:grid-cols-2">
                 <div>
-                  <div className="text-xs font-semibold text-sky-700 dark:text-sky-300">
-                    {lang === 'fa'
-                      ? 'پروکسی معکوس خودکار Nginx و قفل دامنه (مسدودسازی دسترسی مستقیم IP:Port)'
-                      : 'Automatic Nginx Reverse Proxy & Strict Domain Lock'}
-                  </div>
-                  <p className="mt-0.5 text-[11px] text-inkMuted">
-                    {lang === 'fa'
-                      ? 'وقتی فعال باشد، Nginx برای دامنه‌های پنل و ساب پیکربندی می‌شود و دسترسی مستقیم از طریق IP مسدود می‌گردد. ابتدا رکورد DNS دامنه را بررسی کنید (بازیابی اضطراری از طریق دستور mix امکان‌پذیر است).'
-                      : 'When enabled, Nginx serves your Panel & Sub domains while rejecting raw IP:port access (return 444). Verify DNS first; emergency recovery is always available via the mix CLI.'}
-                  </p>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.panelDomain}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    value={panelDomain}
+                    onChange={(e) => setPanelDomain(e.target.value)}
+                    placeholder="panel.example.com"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.subDomain}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    value={subDomain}
+                    onChange={(e) => setSubDomain(e.target.value)}
+                    placeholder={t.settings.subDomainPlaceholder}
+                  />
                 </div>
               </div>
-              <Switch
-                checked={strictDomainLock}
-                onChange={setStrictDomainLock}
-                label={
-                  lang === 'fa'
-                    ? 'فعال‌سازی قفل دامنه (مسدود کردن دسترسی مستقیم با IP)'
-                    : 'Enable Strict Domain Lock (Block direct IP:port access)'
-                }
-              />
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={nginxBusy || (!panelDomain.trim() && !subDomain.trim())}
-                  onClick={() => handleApplyNginx(true)}
-                >
-                  {nginxBusy
-                    ? '...'
-                    : lang === 'fa'
-                      ? 'بررسی DNS و پیش‌نمایش Nginx'
-                      : 'Verify DNS & Preview Nginx'}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={nginxBusy || (!panelDomain.trim() && !subDomain.trim())}
-                  onClick={() => handleApplyNginx(false)}
-                >
-                  {nginxBusy
-                    ? '...'
-                    : lang === 'fa'
-                      ? 'اعمال خودکار Nginx و قفل دامنه'
-                      : 'Apply Nginx & Domain Lock'}
-                </Button>
+
+              <div className="rounded-lg border border-hairline bg-inset p-3 space-y-2.5">
+                <Switch
+                  checked={strictDomainLock}
+                  onChange={setStrictDomainLock}
+                  label={
+                    isFa
+                      ? 'فعال‌سازی قفل دامنه (مسدود کردن دسترسی مستقیم با IP)'
+                      : 'Enable Strict Domain Lock (Block direct IP:port access)'
+                  }
+                />
+                <p className="text-[11px] text-inkMuted">
+                  {isFa
+                    ? 'ابتدا اتصال DNS دامنه را بررسی کنید؛ بازیابی اضطراری همیشه از طریق دستور mix در دسترس است.'
+                    : 'Verify DNS before locking raw IP access; emergency recovery remains available via mix CLI.'}
+                </p>
               </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={
+                      issueSslMutation.isPending ||
+                      nginxBusy ||
+                      (!panelDomain.trim() && !subDomain.trim())
+                    }
+                    onClick={() => issueSslMutation.mutate()}
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    {issueSslMutation.isPending
+                      ? isFa
+                        ? 'در حال بررسی و صدور...'
+                        : 'Setting up Nginx + SSL...'
+                      : isFa
+                        ? 'بررسی DNS و نصب خودکار Nginx + SSL'
+                        : 'Verify DNS & Setup Nginx + SSL'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={nginxBusy || (!panelDomain.trim() && !subDomain.trim())}
+                    onClick={() => handleApplyNginx(true)}
+                  >
+                    {nginxBusy
+                      ? '...'
+                      : isFa
+                        ? 'پیش‌نمایش Nginx'
+                        : 'Preview Nginx'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={nginxBusy || (!panelDomain.trim() && !subDomain.trim())}
+                    onClick={() => handleApplyNginx(false)}
+                  >
+                    {isFa ? 'اعمال فقط Nginx' : 'Apply Nginx Only'}
+                  </Button>
+                </div>
+              </div>
+
               {nginxPreview && (
-                <div className="space-y-2 pt-1">
+                <div className="space-y-2 border-t border-hairline pt-3">
                   <div className="text-[11px] text-inkSecondary">{nginxPreview.message}</div>
                   {nginxPreview.panelDNS && (
                     <div dir="ltr" className="break-all font-mono text-[11px] text-inkMuted">
@@ -1072,83 +1134,136 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   )}
                 </div>
               )}
-            </div>
+            </Card>
+          </SettingsSection>
 
-            {isSuper && (
-              <div className="rounded-lg border border-hairline bg-subtle p-4 space-y-3">
+          <SettingsSection
+            title={isFa ? 'شبکه و پورت‌های پنل' : 'Core Network & Ports'}
+            hint={isFa ? 'پورت پنل، DNS سراسری و پروفایل پیش‌فرض.' : 'Panel listener port, global DNS, and default profile.'}
+          >
+            <Card className="p-4 sm:p-5 space-y-4">
+              <div className="space-y-2">
+                <Switch
+                  checked={panelEnabled}
+                  onChange={setPanelEnabled}
+                  label={t.settings.panelEnabled}
+                />
+                {!panelEnabled && (
+                  <div className="flex items-start gap-2 rounded-lg border border-warn/30 bg-warn/10 px-3 py-2 text-xs text-[#b45309] dark:text-[#fbbf24]">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{t.settings.panelDisabledWarn}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid gap-3.5 sm:grid-cols-3">
                 <div>
-                  <div className="text-xs font-semibold text-ink">
-                    {lang === 'fa' ? 'مسیر مخفی پنل سوپرادمین (Panel Secret Path)' : 'Panel Secret Path'}
-                  </div>
-                  <p className="mt-0.5 text-[11px] text-inkMuted">
-                    {lang === 'fa'
-                      ? 'مسیر اختصاصی ورود و مدیریت پنل را بدون نیاز به ری‌استارت تغییر دهید.'
-                      : 'Customize the secret base URL path for your Super-Admin panel with zero-downtime live hot-swap.'}
-                  </p>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.panelPort}
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    dir="ltr"
+                    className="font-mono"
+                    value={panelPort}
+                    onChange={(e) => setPanelPort(e.target.value)}
+                  />
                 </div>
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5" dir="ltr">
-                    <span className="text-xs font-mono text-inkMuted">/</span>
-                    <Input
-                      dir="ltr"
-                      className="font-mono"
-                      value={panelPathDraft}
-                      onChange={(e) => setPanelPathDraft(e.target.value.replace(/^\/+/, ''))}
-                      placeholder="my-secret-panel"
-                    />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button type="button" variant="secondary" size="sm" onClick={generateRandomPanelPath}>
-                      {lang === 'fa' ? 'تولید تصادفی' : 'Random'}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={panelPathBusy || !panelPathDraft.trim()}
-                      onClick={handleSavePanelPath}
-                    >
-                      {panelPathBusy ? '...' : lang === 'fa' ? 'ذخیره مسیر جدید' : 'Save Panel Path'}
-                    </Button>
-                  </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.globalDns}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    className="font-mono"
+                    value={globalDns}
+                    onChange={(e) => setGlobalDns(e.target.value)}
+                    placeholder="1.1.1.1, 8.8.8.8"
+                  />
                 </div>
-                <div dir="ltr" className="break-all font-mono text-[11px] text-inkMuted">
-                  {window.location.origin}/{panelPathDraft.trim().replace(/^\/+|\/+$/g, '') || 'mg-panel'}
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.autoConfigDefault}
+                  </label>
+                  <Select
+                    value={autoProfile}
+                    onChange={setAutoProfile}
+                    options={[
+                      { value: 'hybrid_wg_reality', label: t.settings.profileBalanced },
+                      { value: 'kernel_wireguard', label: t.settings.profileWG },
+                      { value: 'amneziawg', label: t.settings.profileAWG },
+                      { value: 'vless_reality', label: t.settings.profileReality },
+                    ]}
+                  />
                 </div>
               </div>
-            )}
+            </Card>
+          </SettingsSection>
 
-            <div className="rounded-lg border border-hairline bg-subtle p-3.5 space-y-2">
+          <SettingsSection
+            title={isFa ? 'مسیر مخفی پنل' : 'Panel Secret Path'}
+            hint={isFa ? 'تغییر آنی مسیر ورود پنل بدون قطعی.' : 'Live hot-swap base URL path without restart.'}
+          >
+            <Card className="p-4 sm:p-5 space-y-3">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5" dir="ltr">
+                  <span className="font-mono text-xs text-inkMuted">/</span>
+                  <Input
+                    dir="ltr"
+                    className="font-mono"
+                    value={panelPathDraft}
+                    onChange={(e) => setPanelPathDraft(e.target.value.replace(/^\/+/, ''))}
+                    placeholder="my-secret-panel"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="button" variant="secondary" size="sm" onClick={generateRandomPanelPath}>
+                    {isFa ? 'تصادفی' : 'Random'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={panelPathBusy || !panelPathDraft.trim()}
+                    onClick={handleSavePanelPath}
+                  >
+                    {panelPathBusy ? '...' : isFa ? 'ذخیره مسیر' : 'Update Path'}
+                  </Button>
+                </div>
+              </div>
+              <div dir="ltr" className="break-all font-mono text-[11px] text-inkMuted">
+                {window.location.origin}/{panelPathDraft.trim().replace(/^\/+|\/+$/g, '') || 'mg-panel'}
+              </div>
+            </Card>
+          </SettingsSection>
+
+          <SettingsSection
+            title={t.settings.antiBanTitle}
+            hint={isFa ? 'محافظت خودکار نودها در برابر مسدودسازی دیتاسنتر.' : 'Node agent updates and outbound abuse protection.'}
+          >
+            <Card className="p-4 sm:p-5 space-y-4">
               <Switch
                 checked={autoUpdateAgents}
                 onChange={setAutoUpdateAgents}
                 label={t.settings.autoUpdateAgents}
               />
-              <p className="text-[11px] text-inkMuted">{t.settings.autoUpdateAgentsDesc}</p>
-            </div>
 
-            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-4 space-y-3">
-              <div>
-                <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                  {t.settings.antiBanTitle}
-                </div>
-                <p className="mt-0.5 text-[11px] text-inkMuted">{t.settings.antiBanSubtitle}</p>
+              <div className="max-w-sm border-t border-hairline pt-3.5">
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.settings.engineStealthAlias}
+                </label>
+                <Input
+                  dir="ltr"
+                  className="font-mono"
+                  value={engineStealthAlias}
+                  onChange={(e) => setEngineStealthAlias(e.target.value)}
+                  placeholder="mg-engine"
+                />
               </div>
-              <div className="grid gap-3 md:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                    {t.settings.engineStealthAlias}
-                  </label>
-                  <Input
-                    dir="ltr"
-                    className="font-mono"
-                    value={engineStealthAlias}
-                    onChange={(e) => setEngineStealthAlias(e.target.value)}
-                    placeholder="mg-engine"
-                  />
-                  <p className="mt-1 text-[11px] text-inkMuted">{t.settings.engineStealthAliasHint}</p>
-                </div>
-              </div>
-              <div className="space-y-2 pt-1">
+
+              <div className="grid gap-2.5 border-t border-hairline pt-3.5 sm:grid-cols-2">
                 <Switch
                   checked={antiBanPrivate}
                   onChange={setAntiBanPrivate}
@@ -1165,85 +1280,128 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   label={t.settings.antiBanAbusePorts}
                 />
               </div>
-            </div>
 
-            <div className="flex justify-end">
-              <Button type="submit" disabled={saveSettingsMutation.isPending}>
-                {t.settings.saveSettings}
-              </Button>
-            </div>
-          </form>
-        </Card>
+              <div className="flex justify-end border-t border-hairline pt-3.5">
+                <Button type="submit" disabled={saveSettingsMutation.isPending}>
+                  {t.settings.saveSettings}
+                </Button>
+              </div>
+            </Card>
+          </SettingsSection>
+        </form>
       )}
 
       {activeTab === 'sub' && isSuper && (
-        <Card className="p-5">
-          <form onSubmit={submitCoreSettings} className="space-y-4">
-            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3.5 text-xs space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                  {t.settings.resolvedEndpoint}
-                </span>
-                <Badge tone="emerald">{liveSourceLabel}</Badge>
+        <form onSubmit={submitCoreSettings} className="space-y-6">
+          <SettingsSection
+            title={t.settings.resolvedEndpoint}
+            hint={isFa ? 'هاست، پورت و برندینگ سرویس اشتراک.' : 'Subscription host, port, and portal branding.'}
+          >
+            <Card className="p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-inset px-3 py-2.5 text-xs">
+                <div dir="ltr" className="flex flex-wrap items-center gap-3 font-mono">
+                  <span className="text-ink">Host: {liveResolvedHost}</span>
+                  {settings && (
+                    <span className="text-inkSecondary">
+                      {settings.effective_sub_url}/sub/:token
+                    </span>
+                  )}
+                </div>
+                <Badge tone="emerald" dot>
+                  {liveSourceLabel}
+                </Badge>
               </div>
-              <div className="text-[11px] text-inkMuted">{t.settings.fallbackOrder}</div>
-              <div dir="ltr" className="flex flex-wrap items-center gap-3 pt-0.5 font-mono">
-                <span className="text-ink">Host: {liveResolvedHost}</span>
-                {settings && (
-                  <span className="text-emerald-600 dark:text-emerald-400">
-                    URL: {settings.effective_sub_url}/sub/:token
-                  </span>
-                )}
-              </div>
-            </div>
 
-            <div className="grid gap-3.5 md:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.subDomain}
-                </label>
-                <Input
-                  dir="ltr"
-                  value={subDomain}
-                  onChange={(e) => setSubDomain(e.target.value)}
-                  placeholder={t.settings.subDomainPlaceholder}
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.subPort}
-                </label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  dir="ltr"
-                  className="font-mono"
-                  value={subPort}
-                  onChange={(e) => setSubPort(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="block text-xs font-semibold text-ink">
-                  {isFa ? 'پوسته صفحه اشتراک (۶ تم متحرک + قالب HTML سفارشی)' : 'Subscription Page Theme (6 Animated Themes + Custom HTML)'}
-                </label>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => openSubPreview(subCustomMode ? 'custom' : subTheme, subCustomMode)}
-                  >
-                    <Eye className="h-3.5 w-3.5 text-emerald-500" />
-                    {isFa ? 'پیش‌نمایش زنده' : 'Live Preview'}
-                  </Button>
+              <div className="grid gap-3.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.subDomain}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    value={subDomain}
+                    onChange={(e) => setSubDomain(e.target.value)}
+                    placeholder={t.settings.subDomainPlaceholder}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.subPort}
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    dir="ltr"
+                    className="font-mono"
+                    value={subPort}
+                    onChange={(e) => setSubPort(e.target.value)}
+                  />
                 </div>
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid gap-3.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.brandTitle}
+                  </label>
+                  <Input
+                    value={subBrandTitle}
+                    onChange={(e) => setSubBrandTitle(e.target.value)}
+                    placeholder="MixGate VPN"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.settings.supportUrl}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    value={subSupportUrl}
+                    onChange={(e) => setSubSupportUrl(e.target.value)}
+                    placeholder="https://t.me/support"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.settings.announcement}
+                </label>
+                <Input
+                  value={subAnnouncement}
+                  onChange={(e) => setSubAnnouncement(e.target.value)}
+                  placeholder=""
+                />
+              </div>
+            </Card>
+          </SettingsSection>
+
+          <SettingsSection
+            title={isFa ? 'پوسته صفحه اشتراک' : 'Subscription Theme'}
+            hint={
+              isFa
+                ? '۶ پوسته مدرن موبایل-محور یا قالب HTML سفارشی.'
+                : '6 precision mobile-first themes or a custom Go HTML template.'
+            }
+          >
+            <Card className="p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-ink">
+                  {isFa ? 'انتخاب پوسته' : 'Built-in Themes'}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => openSubPreview(subCustomMode ? 'custom' : subTheme, subCustomMode)}
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  {isFa ? 'پیش‌نمایش زنده' : 'Live Preview'}
+                </Button>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                 {SUB_THEMES.map((th) => {
                   const selected = !subCustomMode && subTheme === th.id;
                   return (
@@ -1255,30 +1413,30 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                         setSubTheme(th.id);
                       }}
                       className={cn(
-                        'group relative flex flex-col justify-between rounded-xl border p-3.5 text-start transition-all',
+                        'group relative flex flex-col justify-between rounded-xl border p-3.5 text-start transition-colors',
                         th.swatch,
-                        selected
-                          ? 'ring-2 ring-emerald-500 shadow-md scale-[1.01]'
-                          : 'opacity-90 hover:opacity-100 hover:scale-[1.01]',
+                        selected ? 'ring-2 ring-accent' : 'hover:opacity-95',
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="flex items-center gap-2 text-xs font-bold">
-                          <span className={cn('h-2.5 w-2.5 rounded-full shadow-sm', th.dot)} />
+                        <span className="flex items-center gap-2 text-xs font-semibold">
+                          <span className={cn('h-2 w-2 rounded-full', th.dot)} />
                           {isFa ? th.nameFa : th.nameEn}
                         </span>
-                        <span className="flex items-center gap-1">
-                          <span className="rounded-full bg-black/20 px-2 py-0.5 text-[10px] font-semibold">
+                        <span className="flex items-center gap-1.5">
+                          <span className="rounded border border-current/20 px-1.5 py-0.5 text-[10px] font-medium opacity-75">
                             {th.badge}
                           </span>
-                          {selected && <Check className="h-4 w-4 text-emerald-400" />}
+                          {selected && <Check className="h-3.5 w-3.5 text-accent" />}
                         </span>
                       </div>
-                      <p className="mt-2 text-[11px] opacity-80 leading-relaxed">
+                      <p className="mt-2 text-[11px] leading-relaxed opacity-75">
                         {isFa ? th.descFa : th.descEn}
                       </p>
-                      <div className="mt-2.5 flex items-center justify-between text-[10px] opacity-75">
-                        <span dir="ltr" className="font-mono">{th.id}</span>
+                      <div className="mt-3 flex items-center justify-between text-[10px] opacity-70">
+                        <span dir="ltr" className="font-mono">
+                          {th.id}
+                        </span>
                         <span
                           role="button"
                           tabIndex={0}
@@ -1307,233 +1465,183 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   type="button"
                   onClick={() => setSubCustomMode(true)}
                   className={cn(
-                    'flex flex-col justify-between rounded-xl border border-dashed p-3.5 text-start transition-all sm:col-span-2 lg:col-span-3',
+                    'flex flex-col justify-between rounded-xl border border-dashed p-3.5 text-start transition-colors sm:col-span-2 lg:col-span-3',
                     subCustomMode
-                      ? 'border-emerald-500 bg-emerald-500/10 ring-2 ring-emerald-500'
-                      : 'border-hairline bg-subtle hover:border-hairlineHover',
+                      ? 'border-accent bg-accent/5 ring-1 ring-accent'
+                      : 'border-hairline bg-inset hover:border-hairlineHover',
                   )}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 text-xs font-bold text-ink">
-                      <FileCode2 className="h-4 w-4 text-emerald-500" />
-                      {isFa ? 'حالت قالب HTML سفارشی (Custom HTML Template)' : 'Custom HTML Template Mode'}
+                    <span className="flex items-center gap-2 text-xs font-semibold text-ink">
+                      <FileCode2 className="h-4 w-4 text-inkSecondary" />
+                      {isFa ? 'حالت قالب HTML سفارشی' : 'Custom HTML Template'}
                     </span>
                     <div className="flex items-center gap-2">
                       {hasCustomSaved && (
                         <Badge tone={subCustomMode ? 'emerald' : 'neutral'}>
-                          {subCustomMode
-                            ? isFa
-                              ? 'فعال'
-                              : 'Active'
-                            : isFa
-                              ? 'ذخیره شده'
-                              : 'Saved'}
+                          {subCustomMode ? (isFa ? 'فعال' : 'Active') : isFa ? 'ذخیره شده' : 'Saved'}
                         </Badge>
                       )}
-                      {subCustomMode && <Check className="h-4 w-4 text-emerald-500" />}
+                      {subCustomMode && <Check className="h-4 w-4 text-accent" />}
                     </div>
                   </div>
-                  <p className="mt-1.5 text-[11px] text-inkMuted">
+                  <p className="mt-1 text-[11px] text-inkMuted">
                     {isFa
-                      ? 'فایل HTML سفارشی خود را با متغیرهای Go html/template آپلود یا ویرایش کنید (حداکثر ۵۱۲ کیلوبایت، ایمن در برابر XSS).'
-                      : 'Upload or edit your own Go html/template subscription page (max 512 KB, XSS auto-escaped).'}
+                      ? 'آپلود یا ویرایش قالب Go html/template اختصاصی (حداکثر ۵۱۲ کیلوبایت).'
+                      : 'Upload or edit a Go html/template subscription page (max 512 KB, XSS-safe).'}
                   </p>
                 </button>
               </div>
-            </div>
 
-            {subCustomMode && (
-              <div className="space-y-3.5 rounded-xl border border-emerald-500/30 bg-subtle/70 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-ink">
-                    <Code2 className="h-4 w-4 text-emerald-500" />
-                    {isFa ? 'آپلود و ویرایشگر قالب HTML سفارشی' : 'Custom HTML Template Upload & Editor'}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button type="button" size="sm" variant="secondary" onClick={handleDownloadStarterHtml}>
-                      <Download className="h-3.5 w-3.5" />
-                      {isFa ? 'دانلود فایل نمونه (Starter HTML)' : 'Download Starter HTML'}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      disabled={!customHtmlDraft.trim() && !hasCustomSaved}
-                      onClick={() => openSubPreview('custom', Boolean(customHtmlDraft.trim()))}
-                    >
-                      <Eye className="h-3.5 w-3.5 text-emerald-500" />
-                      {isFa ? 'پیش‌نمایش زنده' : 'Live Preview'}
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="danger"
-                      disabled={subTemplateBusy}
-                      onClick={handleResetSubTemplate}
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      {isFa ? 'بازگشت به پوسته پیش‌فرض' : 'Reset to Built-in Theme'}
-                    </Button>
-                  </div>
-                </div>
-
-                <div
-                  onDragOver={(ev) => {
-                    ev.preventDefault();
-                    setDragActive(true);
-                  }}
-                  onDragLeave={() => setDragActive(false)}
-                  onDrop={(ev) => {
-                    ev.preventDefault();
-                    setDragActive(false);
-                    const f = ev.dataTransfer.files?.[0] ?? null;
-                    handleSubTemplateFile(f);
-                  }}
-                  onClick={() => subTemplateFileRef.current?.click()}
-                  className={cn(
-                    'flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed p-5 text-center transition-colors',
-                    dragActive
-                      ? 'border-emerald-500 bg-emerald-500/10'
-                      : 'border-hairline bg-surface hover:border-emerald-500/60',
-                  )}
-                >
-                  <input
-                    ref={subTemplateFileRef}
-                    type="file"
-                    accept=".html,.htm,.tmpl,text/html"
-                    className="hidden"
-                    onChange={(ev) => {
-                      const f = ev.target.files?.[0] ?? null;
-                      handleSubTemplateFile(f);
-                      ev.target.value = '';
-                    }}
-                  />
-                  <Upload className="h-5 w-5 text-emerald-500" />
-                  <div className="text-xs font-medium text-ink">
-                    {isFa
-                      ? 'فایل .html را اینجا بکشید و رها کنید یا کلیک کنید'
-                      : 'Drag & drop an .html template file here, or click to browse'}
-                  </div>
-                  <div className="text-[11px] text-inkMuted">
-                    {isFa
-                      ? 'حداکثر ۵۱۲ کیلوبایت · اعتبارسنجی خودکار سینتکس Go html/template قبل از ذخیره'
-                      : 'Max 512 KB · Automatically validates Go html/template syntax before saving'}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-inkMuted">
-                    <span>{isFa ? 'متغیرهای قابل استفاده در قالب (برای کپی کلیک کنید):' : 'Available template variables (click to copy):'}</span>
-                    <span dir="ltr" className="font-mono">
-                      {(new Blob([customHtmlDraft]).size / 1024).toFixed(1)} KB / 512 KB
-                    </span>
-                  </div>
-                  <div dir="ltr" className="flex flex-wrap gap-1.5">
-                    {TEMPLATE_VARS.map((v) => (
-                      <button
-                        key={v}
+              {subCustomMode && (
+                <div className="space-y-3.5 rounded-xl border border-hairline bg-inset p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+                      <Code2 className="h-4 w-4 text-inkSecondary" />
+                      {isFa ? 'ویرایشگر قالب HTML سفارشی' : 'Custom HTML Template Editor'}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button type="button" size="sm" variant="secondary" onClick={handleDownloadStarterHtml}>
+                        <Download className="h-3.5 w-3.5" />
+                        {isFa ? 'دانلود فایل نمونه' : 'Starter HTML'}
+                      </Button>
+                      <Button
                         type="button"
-                        onClick={() => handleCopy(`tplvar-${v}`, v)}
-                        className="rounded-md border border-hairline bg-surface px-2 py-0.5 font-mono text-[10px] text-inkSecondary hover:border-emerald-500 hover:text-emerald-600 dark:hover:text-emerald-400"
+                        size="sm"
+                        variant="secondary"
+                        disabled={!customHtmlDraft.trim() && !hasCustomSaved}
+                        onClick={() => openSubPreview('custom', Boolean(customHtmlDraft.trim()))}
                       >
-                        {copiedId === `tplvar-${v}` ? '✓ ' + v : v}
-                      </button>
-                    ))}
+                        <Eye className="h-3.5 w-3.5" />
+                        {isFa ? 'پیش‌نمایش' : 'Preview'}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger"
+                        disabled={subTemplateBusy}
+                        onClick={handleResetSubTemplate}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        {isFa ? 'بازنشانی' : 'Reset'}
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div
+                    onDragOver={(ev) => {
+                      ev.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={(ev) => {
+                      ev.preventDefault();
+                      setDragActive(false);
+                      const f = ev.dataTransfer.files?.[0] ?? null;
+                      handleSubTemplateFile(f);
+                    }}
+                    onClick={() => subTemplateFileRef.current?.click()}
+                    className={cn(
+                      'flex cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border border-dashed p-4 text-center transition-colors',
+                      dragActive
+                        ? 'border-accent bg-accent/10'
+                        : 'border-hairlineHover bg-surface hover:border-accent',
+                    )}
+                  >
+                    <input
+                      ref={subTemplateFileRef}
+                      type="file"
+                      accept=".html,.htm,.tmpl,text/html"
+                      className="hidden"
+                      onChange={(ev) => {
+                        const f = ev.target.files?.[0] ?? null;
+                        handleSubTemplateFile(f);
+                        ev.target.value = '';
+                      }}
+                    />
+                    <Upload className="h-4 w-4 text-inkSecondary" />
+                    <div className="text-xs font-medium text-ink">
+                      {isFa
+                        ? 'فایل .html را اینجا بکشید یا کلیک کنید (حداکثر ۵۱۲ کیلوبایت)'
+                        : 'Drop an .html file here or click to upload (max 512 KB)'}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-inkMuted">
+                      <span>{isFa ? 'متغیرهای قالب (کپی با کلیک):' : 'Template variables (click to copy):'}</span>
+                      <span dir="ltr" className="font-mono">
+                        {(new Blob([customHtmlDraft]).size / 1024).toFixed(1)} KB / 512 KB
+                      </span>
+                    </div>
+                    <div dir="ltr" className="flex flex-wrap gap-1.5">
+                      {TEMPLATE_VARS.map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => handleCopy(`tplvar-${v}`, v)}
+                          className="rounded-md border border-hairline bg-surface px-2 py-0.5 font-mono text-[10px] text-inkSecondary hover:border-accent hover:text-ink"
+                        >
+                          {copiedId === `tplvar-${v}` ? '✓ ' + v : v}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <textarea
+                    dir="ltr"
+                    rows={10}
+                    value={customHtmlDraft}
+                    onChange={(e) => setCustomHtmlDraft(e.target.value)}
+                    placeholder="<!doctype html><html><body><h1>{{.PanelTitle}} - {{.Username}}</h1></body></html>"
+                    className="w-full rounded-lg border border-hairline bg-surface p-3 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                  />
+
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      disabled={subTemplateBusy || !customHtmlDraft.trim()}
+                      onClick={handleSaveCustomHtml}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {isFa ? 'اعتبارسنجی و ذخیره قالب' : 'Validate & Save HTML'}
+                    </Button>
                   </div>
                 </div>
+              )}
 
-                <textarea
-                  dir="ltr"
-                  rows={12}
-                  value={customHtmlDraft}
-                  onChange={(e) => setCustomHtmlDraft(e.target.value)}
-                  placeholder="<!doctype html><html><body><h1>{{.PanelTitle}} - {{.Username}}</h1></body></html>"
-                  className="w-full rounded-xl border border-hairline bg-surface p-3 font-mono text-xs text-ink focus:border-emerald-500 focus:outline-none"
-                />
-
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  <Button
-                    type="button"
-                    variant="primary"
-                    disabled={subTemplateBusy || !customHtmlDraft.trim()}
-                    onClick={handleSaveCustomHtml}
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    {isFa ? 'اعتبارسنجی و ذخیره قالب سفارشی' : 'Validate & Save Custom HTML'}
-                  </Button>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  {previewSubUrl && (
+                    <a
+                      href={previewSubUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 text-xs font-medium text-ink hover:border-hairlineHover hover:bg-subtle"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5 text-inkSecondary" />
+                      {t.settings.livePreview}
+                    </a>
+                  )}
                 </div>
-              </div>
-            )}
-
-            <div className="grid gap-3.5 md:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.brandTitle}
-                </label>
-                <Input
-                  value={subBrandTitle}
-                  onChange={(e) => setSubBrandTitle(e.target.value)}
-                  placeholder="MixGate VPN"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                  {t.settings.supportUrl}
-                </label>
-                <Input
-                  dir="ltr"
-                  value={subSupportUrl}
-                  onChange={(e) => setSubSupportUrl(e.target.value)}
-                  placeholder="https://t.me/support"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                {t.settings.announcement}
-              </label>
-              <Input
-                value={subAnnouncement}
-                onChange={(e) => setSubAnnouncement(e.target.value)}
-                placeholder=""
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => openSubPreview(subCustomMode ? 'custom' : subTheme, subCustomMode)}
-                >
-                  <Eye className="h-3.5 w-3.5 text-emerald-500" />
-                  {isFa ? 'پیش‌نمایش داخل پنل' : 'Preview in Panel'}
+                <Button type="submit" disabled={saveSettingsMutation.isPending}>
+                  {t.settings.saveSettings}
                 </Button>
-                {previewSubUrl && (
-                  <a
-                    href={previewSubUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-md border border-hairline bg-subtle px-3 py-1.5 text-xs font-medium text-ink hover:border-hairlineHover"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5 text-emerald-500" />
-                    {t.settings.livePreview}
-                  </a>
-                )}
               </div>
-              <Button type="submit" disabled={saveSettingsMutation.isPending}>
-                {t.settings.saveSettings}
-              </Button>
-            </div>
-          </form>
-        </Card>
+            </Card>
+          </SettingsSection>
+        </form>
       )}
 
       {activeTab === 'ssl' && isSuper && (
-        <div className="space-y-4">
-          <Card className="p-5 space-y-4">
+        <div className="space-y-6">
+          <SettingsSection
+            title={t.settings.tabSSL}
+            hint={isFa ? 'حالت TLS، گواهی سفارشی یا ACME خودکار.' : 'TLS termination mode, PEM upload, or ACME.'}
+          >
+            <Card className="p-4 sm:p-5 space-y-4">
             <div className="grid gap-3.5 md:grid-cols-2">
               <div>
                 <label className="mb-1 block text-xs font-medium text-inkSecondary">
@@ -1695,7 +1803,22 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               </div>
             )}
 
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {sslMode === 'acme' && (
+                <Button
+                  variant="secondary"
+                  onClick={() => issueSslMutation.mutate()}
+                  disabled={issueSslMutation.isPending}
+                >
+                  {issueSslMutation.isPending
+                    ? lang === 'fa'
+                      ? 'در حال صدور گواهی SSL...'
+                      : 'Issuing SSL...'
+                    : lang === 'fa'
+                      ? 'صدور / تمدید فوری SSL'
+                      : 'Issue / Renew SSL Now'}
+                </Button>
+              )}
               <Button
                 onClick={() =>
                   saveSslMutation.mutate({
@@ -1713,9 +1836,14 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               </Button>
             </div>
           </Card>
+          </SettingsSection>
 
-          <Card className="p-5 space-y-3">
-            <h3 className="text-sm font-semibold text-ink">{t.settings.certStatusTitle}</h3>
+          <SettingsSection
+            title={t.settings.certStatusTitle}
+            hint={isFa ? 'وضعیت اعتبار و روزهای باقی‌مانده گواهی‌ها.' : 'Live validity and expiry countdown.'}
+          >
+            <Card className="p-4 sm:p-5 space-y-3">
+              {renderLiveSslBadge()}
             {(sslQuery.data?.certificates ?? []).length === 0 ? (
               <p className="text-xs text-inkMuted">{t.settings.noActiveCerts}</p>
             ) : (
@@ -1732,9 +1860,14 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                       {cert.error ? (
                         <Badge tone="rose">Error</Badge>
                       ) : (
-                        <Badge tone={cert.days_left > 14 ? 'emerald' : 'amber'}>
-                          {cert.days_left} {t.settings.daysLeft}
-                        </Badge>
+                        <div className="flex items-center gap-1.5">
+                          <Badge tone={cert.active === false ? 'amber' : 'emerald'}>
+                            {cert.active === false ? 'Inactive' : 'Active'}
+                          </Badge>
+                          <Badge tone={cert.days_left > 14 ? 'emerald' : 'amber'}>
+                            {cert.days_left} {t.settings.daysLeft}
+                          </Badge>
+                        </div>
                       )}
                     </div>
                     {cert.error ? (
@@ -1764,7 +1897,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 ))}
               </div>
             )}
-          </Card>
+            </Card>
+          </SettingsSection>
         </div>
       )}
 
@@ -1988,8 +2122,12 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       )}
 
       {activeTab === 'telegram' && isSuper && (
-        <div className="space-y-4">
-          <Card className="p-5 space-y-4">
+        <div className="space-y-6">
+          <SettingsSection
+            title={t.settings.tabTelegram}
+            hint={isFa ? 'ربات گزارش‌دهی، هشدارها و بکاپ شبانه.' : 'Bot token, admin chat IDs, alerts, and nightly backup.'}
+          >
+          <Card className="p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <Switch
                 checked={tgForm.tg_enabled}
@@ -2000,8 +2138,15 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => testTgReportMutation.mutate()}
-                  disabled={testTgReportMutation.isPending}
+                  onClick={async () => {
+                    try {
+                      await saveTgMutation.mutateAsync(commitTgChatDraft(tgForm));
+                      testTgReportMutation.mutate();
+                    } catch {
+                      return;
+                    }
+                  }}
+                  disabled={testTgReportMutation.isPending || saveTgMutation.isPending}
                 >
                   <Send className="h-3.5 w-3.5" />
                   {t.settings.tgSendTestReport}
@@ -2009,8 +2154,17 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => sendTgBackupMutation.mutate()}
-                  disabled={sendTgBackupMutation.isPending}
+                  onClick={async () => {
+                    try {
+                      if (tgChatDraft.trim()) {
+                        await saveTgMutation.mutateAsync(commitTgChatDraft(tgForm));
+                      }
+                      sendTgBackupMutation.mutate();
+                    } catch {
+                      return;
+                    }
+                  }}
+                  disabled={sendTgBackupMutation.isPending || saveTgMutation.isPending}
                 >
                   <DatabaseBackup className="h-3.5 w-3.5" />
                   {t.settings.tgSendBackupNow}
@@ -2055,6 +2209,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               </label>
               <TagChips
                 values={tgForm.tg_chat_ids}
+                draft={tgChatDraft}
+                onDraftChange={setTgChatDraft}
                 onChange={(vals) => setTgForm((p) => ({ ...p, tg_chat_ids: vals }))}
                 placeholder="123456789"
                 dir="ltr"
@@ -2113,10 +2269,19 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={sendTgBackupMutation.isPending}
-                  onClick={() => sendTgBackupMutation.mutate()}
+                  disabled={sendTgBackupMutation.isPending || saveTgMutation.isPending}
+                  onClick={async () => {
+                    try {
+                      if (tgChatDraft.trim()) {
+                        await saveTgMutation.mutateAsync(commitTgChatDraft(tgForm));
+                      }
+                      sendTgBackupMutation.mutate();
+                    } catch {
+                      return;
+                    }
+                  }}
                 >
-                  <DatabaseBackup className="h-3.5 w-3.5 text-emerald-500" />
+                  <DatabaseBackup className="h-3.5 w-3.5" />
                   {isFa ? 'ارسال بکاپ به تلگرام همین حالا' : 'Send Backup to Telegram Now'}
                 </Button>
               </div>
@@ -2174,14 +2339,19 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
 
             <div className="flex justify-end">
               <Button
-                onClick={() => saveTgMutation.mutate(tgForm)}
+                onClick={() => saveTgMutation.mutate(commitTgChatDraft(tgForm))}
                 disabled={saveTgMutation.isPending}
               >
                 {t.settings.saveSettings}
               </Button>
             </div>
           </Card>
+          </SettingsSection>
 
+          <SettingsSection
+            title={t.settings.notifLogsTitle}
+            hint={isFa ? 'تاریخچه ارسال پیام‌ها و خطاها.' : 'Recent delivery status and errors.'}
+          >
           <Card className="overflow-hidden">
             <div className="border-b border-hairline bg-panel px-4 py-3 text-xs font-semibold text-ink">
               {t.settings.notifLogsTitle}
@@ -2226,100 +2396,93 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               </table>
             </div>
           </Card>
+          </SettingsSection>
         </div>
       )}
 
       {activeTab === 'backup' && isSuper && (
-        <div className="grid gap-4 lg:grid-cols-2">
-          <Card className="p-5 space-y-4">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">{t.settings.backupTitle}</h2>
-              <p className="mt-0.5 text-xs text-inkMuted">{t.settings.backupSubtitle}</p>
-            </div>
+        <div className="space-y-6">
+          <SettingsSection title={t.settings.backupTitle} hint={t.settings.backupSubtitle}>
+            <Card className="p-4 sm:p-5 space-y-4">
+              <Button onClick={handleDownloadBackup} disabled={backupBusy}>
+                <Download className="h-4 w-4" />
+                {t.settings.downloadBackupBtn}
+              </Button>
 
-            <Button onClick={handleDownloadBackup} disabled={backupBusy}>
-              <Download className="h-4 w-4" />
-              {t.settings.downloadBackupBtn}
-            </Button>
-
-            <div className="border-t border-hairline pt-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-ink">{t.settings.passphraseTitle}</h3>
-                <Badge tone={backupInfoQuery.data?.has_passphrase ? 'emerald' : 'neutral'}>
-                  {backupInfoQuery.data?.has_passphrase
-                    ? t.settings.passphraseActive
-                    : t.settings.passphraseMaster}
-                </Badge>
+              <div className="border-t border-hairline pt-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-ink">{t.settings.passphraseTitle}</h3>
+                  <Badge tone={backupInfoQuery.data?.has_passphrase ? 'emerald' : 'neutral'}>
+                    {backupInfoQuery.data?.has_passphrase
+                      ? t.settings.passphraseActive
+                      : t.settings.passphraseMaster}
+                  </Badge>
+                </div>
+                <div className="flex gap-2">
+                  <Input
+                    type="password"
+                    value={backupPassphraseDraft}
+                    onChange={(e) => setBackupPassphraseDraft(e.target.value)}
+                    placeholder={t.settings.passphraseInput}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => savePassphraseMutation.mutate(backupPassphraseDraft)}
+                    disabled={savePassphraseMutation.isPending}
+                  >
+                    {t.settings.savePassphrase}
+                  </Button>
+                </div>
               </div>
-              <p className="text-xs text-inkMuted">{t.settings.passphraseSubtitle}</p>
-              <div className="flex gap-2">
+            </Card>
+          </SettingsSection>
+
+          <SettingsSection title={t.settings.restoreTitle} hint={t.settings.restoreSubtitle}>
+            <Card className="p-4 sm:p-5 space-y-4">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.settings.selectBackupFile}
+                </label>
+                <Input
+                  type="file"
+                  accept=".mgbak,application/octet-stream"
+                  onChange={(e) => setRestoreFile(e.target.files?.[0] ?? null)}
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.settings.restorePassphraseOpt}
+                </label>
                 <Input
                   type="password"
-                  value={backupPassphraseDraft}
-                  onChange={(e) => setBackupPassphraseDraft(e.target.value)}
-                  placeholder={t.settings.passphraseInput}
+                  value={restorePassphrase}
+                  onChange={(e) => setRestorePassphrase(e.target.value)}
+                  placeholder="••••••••"
                 />
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => savePassphraseMutation.mutate(backupPassphraseDraft)}
-                  disabled={savePassphraseMutation.isPending}
-                >
-                  {t.settings.savePassphrase}
-                </Button>
               </div>
-            </div>
-          </Card>
 
-          <Card className="p-5 space-y-4">
-            <div>
-              <h2 className="text-sm font-semibold text-ink">{t.settings.restoreTitle}</h2>
-              <p className="mt-0.5 text-xs text-inkMuted">{t.settings.restoreSubtitle}</p>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                {t.settings.selectBackupFile}
-              </label>
-              <Input
-                type="file"
-                accept=".mgbak,application/octet-stream"
-                onChange={(e) => setRestoreFile(e.target.files?.[0] ?? null)}
-              />
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                {t.settings.restorePassphraseOpt}
-              </label>
-              <Input
-                type="password"
-                value={restorePassphrase}
-                onChange={(e) => setRestorePassphrase(e.target.value)}
-                placeholder="••••••••"
-              />
-            </div>
-
-            <Button
-              variant="danger"
-              disabled={!restoreFile || backupBusy}
-              onClick={() => setRestoreConfirmOpen(true)}
-            >
-              <ArchiveRestore className="h-4 w-4" />
-              {t.settings.restoreBtn}
-            </Button>
-          </Card>
+              <Button
+                variant="danger"
+                disabled={!restoreFile || backupBusy}
+                onClick={() => setRestoreConfirmOpen(true)}
+              >
+                <ArchiveRestore className="h-4 w-4" />
+                {t.settings.restoreBtn}
+              </Button>
+            </Card>
+          </SettingsSection>
         </div>
       )}
 
       {activeTab === 'security' && (
-        <div className="space-y-5">
-          <div className="grid gap-4 lg:grid-cols-2">
-            <Card className="p-5">
-              <div className="mb-4 flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-emerald-500" />
-                <h2 className="text-sm font-semibold text-ink">{t.settings.changePassword}</h2>
-              </div>
+        <div className="space-y-6">
+          <SettingsSection
+            title={t.settings.changePassword}
+            hint={isFa ? 'به‌روزرسانی رمز عبور حساب مدیریت فعلی.' : 'Update your administrator account password.'}
+          >
+            <Card className="p-4 sm:p-5">
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -2330,42 +2493,48 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 }}
                 className="space-y-3.5"
               >
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                    {t.settings.currentPassword}
-                  </label>
-                  <Input
-                    type="password"
-                    required
-                    value={currentPassword}
-                    onChange={(e) => setCurrentPassword(e.target.value)}
-                  />
+                <div className="grid gap-3.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                      {t.settings.currentPassword}
+                    </label>
+                    <Input
+                      type="password"
+                      required
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                      {t.admins.newPasswordMin}
+                    </label>
+                    <Input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                    {t.admins.newPasswordMin}
-                  </label>
-                  <Input
-                    type="password"
-                    required
-                    minLength={8}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                  />
+                <div className="flex justify-end">
+                  <Button type="submit" disabled={changePwdMutation.isPending}>
+                    {t.admins.updatePassword}
+                  </Button>
                 </div>
-                <Button type="submit" disabled={changePwdMutation.isPending}>
-                  {t.admins.updatePassword}
-                </Button>
               </form>
             </Card>
+          </SettingsSection>
 
-            <Card className="p-5">
-              <div className="mb-4 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="h-4 w-4 text-emerald-500" />
-                  <h2 className="text-sm font-semibold text-ink">{t.settings.totpTitle}</h2>
-                </div>
-                <Badge tone={currentAdmin.totp_enabled ? 'emerald' : 'neutral'}>
+          <SettingsSection
+            title={t.settings.totpTitle}
+            hint={isFa ? 'احراز هویت دومرحله‌ای با برنامه‌های استاندارد TOTP.' : 'Protect sign-in with a 6-digit TOTP authenticator.'}
+          >
+            <Card className="p-4 sm:p-5">
+              <div className="mb-3 flex items-center justify-between">
+                <span className="text-xs font-medium text-inkSecondary">2FA Status</span>
+                <Badge tone={currentAdmin.totp_enabled ? 'emerald' : 'neutral'} dot>
                   {currentAdmin.totp_enabled ? t.active : t.disabled}
                 </Badge>
               </div>
@@ -2422,9 +2591,13 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 </form>
               )}
             </Card>
-          </div>
+          </SettingsSection>
 
           {isSuper && (
+            <SettingsSection
+              title={t.settings.tabAudit}
+              hint={isFa ? 'گزارش فعالیت‌های مدیریتی و امنیتی.' : 'Recent administrative and security events.'}
+            >
             <Card className="overflow-hidden">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline bg-panel px-4 py-3">
                 <span className="text-xs font-semibold text-ink">{t.settings.tabAudit}</span>
@@ -2477,6 +2650,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 </table>
               </div>
             </Card>
+            </SettingsSection>
           )}
         </div>
       )}

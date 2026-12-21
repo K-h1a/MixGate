@@ -433,7 +433,7 @@ func (r *rawUDPReverseRunner) startForeign() error {
 				}
 			case udpLinkReq:
 				if probeID, sentNano, ok := decodeDirectProbe(r.cfg.PSK, buf[:n], udpLinkReq); ok {
-					open, errMsg := checkLocalTargetPort(localTarget, false, true)
+					open, errMsg := checkLocalTargetPort(localTarget, false, true, false, 2)
 					eb := []byte(errMsg)
 					if len(eb) > 512 {
 						eb = eb[:512]

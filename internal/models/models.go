@@ -248,8 +248,10 @@ type Tunnel struct {
 	PSK               string       `json:"-"`
 	ConfigEnc         string       `json:"-"`
 	Config            TunnelConfig `json:"config"`
-	TrafficLimitBytes int64        `json:"traffic_limit_bytes"`
-	Enabled           bool         `json:"enabled"`
+	TrafficLimitBytes    int64        `json:"traffic_limit_bytes"`
+	SendProxyProtocol    bool         `json:"send_proxy_protocol"`
+	ProxyProtocolVersion int          `json:"proxy_protocol_version"`
+	Enabled              bool         `json:"enabled"`
 	Status            string       `json:"status"`
 	LatencyMs         float64      `json:"latency_ms"`
 	PacketLoss        float64      `json:"packet_loss"`
@@ -274,8 +276,9 @@ type Inbound struct {
 	Engine       string    `json:"engine"`
 	ListenPort   int       `json:"listen_port"`
 	SettingsEnc  string    `json:"-"`
-	SettingsJSON string    `json:"settings_json"`
-	ClientCount  int64     `json:"client_count"`
+	SettingsJSON        string    `json:"settings_json"`
+	AcceptProxyProtocol bool      `json:"accept_proxy_protocol"`
+	ClientCount         int64     `json:"client_count"`
 	Enabled      bool      `json:"enabled"`
 	CreatedAt    time.Time `json:"created_at"`
 }
@@ -343,6 +346,12 @@ type ClientInbound struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
+type ClientOnlineIP struct {
+	IP       string `json:"ip"`
+	NodeID   int64  `json:"node_id"`
+	NodeName string `json:"node_name"`
+}
+
 type Client struct {
 	ID                int64           `json:"id"`
 	AdminID           int64           `json:"admin_id"`
@@ -373,9 +382,11 @@ type Client struct {
 	OnHoldDurationSec int64           `json:"on_hold_duration_sec"`
 	FirstConnectedAt  *time.Time      `json:"first_connected_at"`
 	MaxDevices        int             `json:"max_devices"`
-	Online            bool            `json:"online"`
-	LastOnlineAt      *time.Time      `json:"last_online_at"`
-	OnlineIPs         []string        `json:"online_ips,omitempty"`
+	Online            bool             `json:"online"`
+	LastOnlineAt      *time.Time       `json:"last_online_at"`
+	OnlineIPs         []string         `json:"online_ips,omitempty"`
+	OnlineDeviceCount int              `json:"online_device_count"`
+	OnlineIPNodes     []ClientOnlineIP `json:"online_ip_nodes,omitempty"`
 	LastHandshake     *time.Time      `json:"last_handshake"`
 	FlappingCount     int             `json:"flapping_count"`
 	Throttled         bool            `json:"throttled"`

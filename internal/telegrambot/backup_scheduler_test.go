@@ -109,12 +109,16 @@ func TestNightlyBackupScheduleAndSendDocumentPayload(t *testing.T) {
 	if uploads != 1 {
 		t.Fatalf("expected exactly 1 nightly backup upload at 01:00, got %d", uploads)
 	}
-	if !strings.HasSuffix(lastFilename, ".mgbak") || lastSize == 0 {
+	if lastFilename != "mixgate-backup-2026-12-18.mgbak" || lastSize == 0 {
 		t.Fatalf("unexpected document file %q size=%d", lastFilename, lastSize)
 	}
-	for _, want := range []string{"v0.3.0", "SQLite", "Active Nodes", "Total Clients", "Backup Size", "Asia/Tehran"} {
-		if !strings.Contains(lastCaption, want) {
-			t.Fatalf("backup caption missing %q:\n%s", want, lastCaption)
+	wantCaption := "MixGate Backup · v0.3.0 (SQLite)\nNodes: 0/0 · Clients: 0"
+	if lastCaption != wantCaption {
+		t.Fatalf("unexpected backup caption:\ngot:  %q\nwant: %q", lastCaption, wantCaption)
+	}
+	for _, forbidden := range []string{"Backup Size", "SHA-256", "Timestamp", "🗄", "🏷"} {
+		if strings.Contains(lastCaption, forbidden) {
+			t.Fatalf("backup caption must not contain %q:\n%s", forbidden, lastCaption)
 		}
 	}
 }

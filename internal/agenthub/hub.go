@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +81,9 @@ type Hub struct {
 	nodeMetrics map[int64]nodeLiveMetric
 	metricsRing []models.TrafficPoint
 
+	clientOnlineMu     sync.RWMutex
+	clientOnlineByNode map[int64]map[int64]clientNodeOnlineEntry
+
 	probeMu              sync.Mutex
 	probeWaiters         map[string]chan ProbeRealityResponsePayload
 	outboundWaiters      map[string]chan TestOutboundResponsePayload
@@ -113,6 +117,7 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 		conns:                make(map[int64]*agentConn),
 		nodeMetrics:          make(map[int64]nodeLiveMetric),
 		metricsRing:          make([]models.TrafficPoint, 0, 60),
+		clientOnlineByNode:   make(map[int64]map[int64]clientNodeOnlineEntry),
 		probeWaiters:         make(map[string]chan ProbeRealityResponsePayload),
 		outboundWaiters:      make(map[string]chan TestOutboundResponsePayload),
 		networkWaiters:       make(map[string]chan ProbeNetworkResponsePayload),
@@ -906,53 +911,66 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 				tlsKeyPEM = t.Config.TLSKeyPEM
 			}
 		}
+		targetAcceptProxy := t.SendProxyProtocol
+		if t.InboundID != nil && *t.InboundID > 0 {
+			if linkedInb, iErr := h.store.GetInboundByID(ctx, *t.InboundID); iErr == nil && linkedInb != nil {
+				targetAcceptProxy = linkedInb.AcceptProxyProtocol
+			}
+		}
+		ppVer := t.ProxyProtocolVersion
+		if ppVer != 1 && ppVer != 2 {
+			ppVer = 2
+		}
 		items = append(items, SyncTunnelItem{
-			TunnelID:          t.ID,
-			Name:              t.Name,
-			Role:              role,
-			Engine:            eng,
-			Mode:              t.Mode,
-			Protocol:          t.Protocol,
-			CarryTCP:          carryTCP,
-			CarryUDP:          carryUDP,
-			Preset:            t.Config.Preset,
-			ListenPort:        t.ListenPort,
-			TargetHost:        t.Config.TargetHost,
-			TargetPort:        t.TargetPort,
-			TransportPort:     t.TransportPort,
-			PeerHost:          peerHost,
-			MTU:               t.MTU,
-			KeepaliveSec:      t.KeepaliveSec,
-			HeartbeatSec:      t.Config.HeartbeatSec,
-			PSK:               t.PSK,
-			MuxConns:          muxConns,
-			ConnectionPool:    t.Config.ConnectionPool,
-			ChannelSize:       t.Config.ChannelSize,
-			NoDelay:           t.Config.NoDelay,
-			ObfsTLS:           t.Config.ObfsTLS,
-			WSPath:            t.Config.WSPath,
-			TrafficLimitBytes: t.TrafficLimitBytes,
-			FallbackMode:      t.Config.FallbackMode,
-			NoisePrivateKey:   t.Config.NoisePrivateKey,
-			NoisePublicKey:    t.Config.NoisePublicKey,
-			TLSCertPath:        t.Config.TLSCertPath,
-			TLSKeyPath:         t.Config.TLSKeyPath,
-			TLSCertPEM:         tlsCertPEM,
-			TLSKeyPEM:          tlsKeyPEM,
-			TLSCertFingerprint: tlsFingerprint,
-			PeerFingerprint:    tlsFingerprint,
-			SNI:                t.Config.SNI,
-			AggressivePool:    t.Config.AggressivePool,
-			MuxVersion:        t.Config.MuxVersion,
-			MuxFrameSize:      t.Config.MuxFrameSize,
-			MuxReceiveBuffer:  t.Config.MuxReceiveBuffer,
-			MuxStreamBuffer:   t.Config.MuxStreamBuffer,
-			MSS:               t.Config.MSS,
-			SoRcvBuf:          t.Config.SoRcvBuf,
-			SoSndBuf:          t.Config.SoSndBuf,
-			DialTimeout:       t.Config.DialTimeout,
-			RetryInterval:     t.Config.RetryInterval,
-			Enabled:           t.Enabled,
+			TunnelID:                  t.ID,
+			Name:                      t.Name,
+			Role:                      role,
+			Engine:                    eng,
+			Mode:                      t.Mode,
+			Protocol:                  t.Protocol,
+			CarryTCP:                  carryTCP,
+			CarryUDP:                  carryUDP,
+			Preset:                    t.Config.Preset,
+			ListenPort:                t.ListenPort,
+			TargetHost:                t.Config.TargetHost,
+			TargetPort:                t.TargetPort,
+			TransportPort:             t.TransportPort,
+			PeerHost:                  peerHost,
+			MTU:                       t.MTU,
+			KeepaliveSec:              t.KeepaliveSec,
+			HeartbeatSec:              t.Config.HeartbeatSec,
+			PSK:                       t.PSK,
+			MuxConns:                  muxConns,
+			ConnectionPool:            t.Config.ConnectionPool,
+			ChannelSize:               t.Config.ChannelSize,
+			NoDelay:                   t.Config.NoDelay,
+			ObfsTLS:                   t.Config.ObfsTLS,
+			WSPath:                    t.Config.WSPath,
+			TrafficLimitBytes:         t.TrafficLimitBytes,
+			FallbackMode:              t.Config.FallbackMode,
+			NoisePrivateKey:           t.Config.NoisePrivateKey,
+			NoisePublicKey:            t.Config.NoisePublicKey,
+			TLSCertPath:               t.Config.TLSCertPath,
+			TLSKeyPath:                t.Config.TLSKeyPath,
+			TLSCertPEM:                tlsCertPEM,
+			TLSKeyPEM:                 tlsKeyPEM,
+			TLSCertFingerprint:        tlsFingerprint,
+			PeerFingerprint:           tlsFingerprint,
+			SNI:                       t.Config.SNI,
+			AggressivePool:            t.Config.AggressivePool,
+			MuxVersion:                t.Config.MuxVersion,
+			MuxFrameSize:              t.Config.MuxFrameSize,
+			MuxReceiveBuffer:          t.Config.MuxReceiveBuffer,
+			MuxStreamBuffer:           t.Config.MuxStreamBuffer,
+			MSS:                       t.Config.MSS,
+			SoRcvBuf:                  t.Config.SoRcvBuf,
+			SoSndBuf:                  t.Config.SoSndBuf,
+			DialTimeout:               t.Config.DialTimeout,
+			RetryInterval:             t.Config.RetryInterval,
+			SendProxyProtocol:         t.SendProxyProtocol,
+			ProxyProtocolVersion:      ppVer,
+			TargetAcceptProxyProtocol: targetAcceptProxy,
+			Enabled:                   t.Enabled,
 		})
 	}
 	return &SyncTunnelsPayload{
@@ -1020,14 +1038,15 @@ func (h *Hub) BuildSyncState(ctx context.Context, nodeID int64) (*SyncStatePaylo
 			settingsRaw = json.RawMessage("{}")
 		}
 		syncInbounds = append(syncInbounds, SyncInbound{
-			InboundID:  inb.ID,
-			Tag:        inb.Tag,
-			Protocol:   inb.Protocol,
-			Engine:     inb.Engine,
-			ListenPort: inb.ListenPort,
-			Enabled:    inb.Enabled,
-			Settings:   settingsRaw,
-			Clients:    syncClients,
+			InboundID:           inb.ID,
+			Tag:                 inb.Tag,
+			Protocol:            inb.Protocol,
+			Engine:              inb.Engine,
+			ListenPort:          inb.ListenPort,
+			AcceptProxyProtocol: inb.AcceptProxyProtocol,
+			Enabled:             inb.Enabled,
+			Settings:            settingsRaw,
+			Clients:             syncClients,
 		})
 	}
 	outbounds, err := h.store.ListOutbounds(ctx, nodeID, "")
@@ -1406,6 +1425,114 @@ func (h *Hub) MetricsTimeline(limit int) []models.TrafficPoint {
 	return out
 }
 
+type clientNodeOnlineEntry struct {
+	NodeID      int64
+	NodeName    string
+	IPs         []string
+	DeviceCount int
+	UpdatedAt   time.Time
+}
+
+func (h *Hub) RecordClientOnline(nodeID int64, nodeName string, clientID int64, online bool, ips []string, deviceCount int) ([]string, int, []models.ClientOnlineIP) {
+	now := time.Now().UTC()
+	cleanIPs := make([]string, 0, len(ips))
+	seenLocal := make(map[string]struct{}, len(ips))
+	for _, raw := range ips {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		if _, ok := seenLocal[ip]; !ok {
+			seenLocal[ip] = struct{}{}
+			cleanIPs = append(cleanIPs, ip)
+		}
+	}
+	sort.Strings(cleanIPs)
+	cnt := deviceCount
+	if len(cleanIPs) > cnt {
+		cnt = len(cleanIPs)
+	}
+	if !online {
+		cleanIPs = nil
+		cnt = 0
+	}
+
+	h.clientOnlineMu.Lock()
+	byNode, ok := h.clientOnlineByNode[clientID]
+	if !ok {
+		byNode = make(map[int64]clientNodeOnlineEntry)
+		h.clientOnlineByNode[clientID] = byNode
+	}
+	if !online && cnt == 0 {
+		delete(byNode, nodeID)
+	} else {
+		byNode[nodeID] = clientNodeOnlineEntry{
+			NodeID:      nodeID,
+			NodeName:    nodeName,
+			IPs:         cleanIPs,
+			DeviceCount: cnt,
+			UpdatedAt:   now,
+		}
+	}
+	mergedIPs, totalCount, ipNodes := aggregateClientOnlineLocked(byNode, now)
+	if len(byNode) == 0 {
+		delete(h.clientOnlineByNode, clientID)
+	}
+	h.clientOnlineMu.Unlock()
+	return mergedIPs, totalCount, ipNodes
+}
+
+func (h *Hub) GetClientOnlineSnapshot(clientID int64) ([]string, int, []models.ClientOnlineIP) {
+	now := time.Now().UTC()
+	h.clientOnlineMu.Lock()
+	defer h.clientOnlineMu.Unlock()
+	byNode, ok := h.clientOnlineByNode[clientID]
+	if !ok || len(byNode) == 0 {
+		return nil, 0, nil
+	}
+	ips, total, ipNodes := aggregateClientOnlineLocked(byNode, now)
+	if len(byNode) == 0 {
+		delete(h.clientOnlineByNode, clientID)
+	}
+	return ips, total, ipNodes
+}
+
+func aggregateClientOnlineLocked(byNode map[int64]clientNodeOnlineEntry, now time.Time) ([]string, int, []models.ClientOnlineIP) {
+	seenIP := make(map[string]struct{})
+	mergedIPs := make([]string, 0)
+	ipNodes := make([]models.ClientOnlineIP, 0)
+	fallbackCount := 0
+	for nid, entry := range byNode {
+		if now.Sub(entry.UpdatedAt) > 90*time.Second {
+			delete(byNode, nid)
+			continue
+		}
+		if len(entry.IPs) == 0 && entry.DeviceCount > 0 {
+			fallbackCount += entry.DeviceCount
+		}
+		for _, ip := range entry.IPs {
+			ipNodes = append(ipNodes, models.ClientOnlineIP{
+				IP:       ip,
+				NodeID:   entry.NodeID,
+				NodeName: entry.NodeName,
+			})
+			if _, exists := seenIP[ip]; !exists {
+				seenIP[ip] = struct{}{}
+				mergedIPs = append(mergedIPs, ip)
+			}
+		}
+	}
+	sort.Strings(mergedIPs)
+	sort.Slice(ipNodes, func(i, j int) bool {
+		if ipNodes[i].IP != ipNodes[j].IP {
+			return ipNodes[i].IP < ipNodes[j].IP
+		}
+		return ipNodes[i].NodeID < ipNodes[j].NodeID
+	})
+	totalCount := len(mergedIPs) + fallbackCount
+	return mergedIPs, totalCount, ipNodes
+}
+
 func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPayload) {
 	if strings.TrimSpace(hb.AgentArch) != "" {
 		h.mu.Lock()
@@ -1446,6 +1573,11 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 		hb.Errors,
 	)
 
+	nodeName := ""
+	if n, nErr := h.store.GetNodeByID(ctx, nodeID); nErr == nil && n != nil {
+		nodeName = n.Name
+	}
+
 	nodesToResync := make(map[int64]bool)
 	for _, stat := range hb.PeerStats {
 		var hs *time.Time
@@ -1453,21 +1585,39 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 			t := time.Unix(stat.LastHandshakeUnix, 0).UTC()
 			hs = &t
 		}
+		mergedIPs, deviceCount, _ := h.RecordClientOnline(nodeID, nodeName, stat.ClientID, stat.Online, stat.OnlineIPs, stat.OnlineDeviceCount)
+		effectiveOnline := stat.Online || deviceCount > 0
+
 		var autoDisabled bool
 		var reason, clientName string
 		var err error
 		if stat.IsDelta {
 			_, autoDisabled, reason, clientName, err = h.store.ApplyClientInboundDeltaTelemetry(
-				ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, stat.Online, stat.OnlineIPs, hs,
+				ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, effectiveOnline, mergedIPs, hs,
 			)
 		} else {
 			_, autoDisabled, reason, clientName, err = h.store.ApplyClientInboundTelemetryDetailed(
-				ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, stat.Online, hs,
+				ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, effectiveOnline, hs,
 			)
 		}
 		if err != nil && !errors.Is(err, database.ErrNotFound) {
 			log.Printf("telemetry apply error for client %d: %v", stat.ClientID, err)
 			continue
+		}
+		if cl, cErr := h.store.GetClientByID(ctx, stat.ClientID); cErr == nil && cl != nil {
+			if cl.MaxDevices > 0 && deviceCount > cl.MaxDevices {
+				if !cl.Throttled {
+					_ = h.store.SetClientThrottled(ctx, cl.ID, true)
+					_ = h.store.InsertAuditLog(ctx, nil, "client.device_limit_exceeded", "client", fmt.Sprintf("%d", cl.ID), "", map[string]any{
+						"node_id":             nodeID,
+						"online_device_count": deviceCount,
+						"max_devices":         cl.MaxDevices,
+						"online_ips":          mergedIPs,
+					})
+				}
+			} else if cl.Throttled && (cl.MaxDevices <= 0 || deviceCount <= cl.MaxDevices) {
+				_ = h.store.SetClientThrottled(ctx, cl.ID, false)
+			}
 		}
 		if autoDisabled {
 			nodesToResync[nodeID] = true

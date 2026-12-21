@@ -41,13 +41,17 @@ type ProcessRunner struct {
 	binPath    string
 	configPath string
 	statsPort  int
+	ppShim     *ProxyProtoShim
 
-	mu         sync.RWMutex
-	running    bool
-	lastLog    string
-	startErr   string
-	activeCmd  *exec.Cmd
-	restartCnt atomic.Int64
+	mu          sync.RWMutex
+	running     bool
+	lastLog     string
+	startErr    string
+	activeCmd   *exec.Cmd
+	restartCnt  atomic.Int64
+	lastRxBytes atomic.Int64
+	lastTxBytes atomic.Int64
+	lastConns   atomic.Int64
 }
 
 func StartProcessRunner(parent context.Context, dataDir, enginesDir string, cfg agenthub.SyncTunnelItem, sink StatsSink) (*ProcessRunner, error) {
@@ -111,7 +115,23 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 			}
 			certPath, keyPath = cPath, kPath
 		}
-		cfgContent, err = GenerateRatholeTOML(cfg, certPath, keyPath)
+		tcpBindOverride := ""
+		carryTCP := cfg.CarryTCP || (!cfg.CarryTCP && !cfg.CarryUDP)
+		if cfg.Role == "iran" && cfg.SendProxyProtocol && carryTCP {
+			internalPort := allocateEphemeralLoopbackPort()
+			if internalPort <= 0 {
+				cancel()
+				return nil, fmt.Errorf("allocate rathole proxyproto internal port failed")
+			}
+			tcpBindOverride = fmt.Sprintf("127.0.0.1:%d", internalPort)
+			shim, sErr := StartProxyProtoShim(ctx, fmt.Sprintf("0.0.0.0:%d", cfg.ListenPort), tcpBindOverride, cfg.ProxyProtocolVersion)
+			if sErr != nil {
+				cancel()
+				return nil, sErr
+			}
+			r.ppShim = shim
+		}
+		cfgContent, err = GenerateRatholeTOMLWithBindAddr(cfg, certPath, keyPath, tcpBindOverride)
 	case "gost":
 		ext = "yaml"
 		r.statsPort = allocateEphemeralLoopbackPort()
@@ -121,6 +141,9 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 		return nil, fmt.Errorf("unsupported external engine: %s", cfg.Engine)
 	}
 	if err != nil {
+		if r.ppShim != nil {
+			r.ppShim.Stop()
+		}
 		cancel()
 		return nil, err
 	}
@@ -144,6 +167,9 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 
 func (r *ProcessRunner) Stop() {
 	r.cancel()
+	if r.ppShim != nil {
+		r.ppShim.Stop()
+	}
 	done := make(chan struct{})
 	go func() {
 		r.wg.Wait()
@@ -299,10 +325,13 @@ func (r *ProcessRunner) recordLogLine(line string) {
 	}
 	r.mu.Lock()
 	r.lastLog = line
+	running := r.running
 	r.mu.Unlock()
-	lower := strings.ToLower(line)
-	if r.sink != nil && (strings.Contains(lower, "error") || strings.Contains(lower, "failed") || strings.Contains(lower, "refused") || strings.Contains(lower, "timeout")) {
-		r.sink.SetError(fmt.Sprintf("%s: %s", r.cfg.Engine, line))
+	if !running && r.sink != nil {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "error") || strings.Contains(lower, "failed") || strings.Contains(lower, "refused") || strings.Contains(lower, "timeout") {
+			r.sink.SetError(fmt.Sprintf("%s: %s", r.cfg.Engine, line))
+		}
 	}
 }
 
@@ -345,14 +374,26 @@ func (r *ProcessRunner) scrapeOnce() {
 	case "gost":
 		rx, tx, conns, err := r.scrapeGOSTMetrics()
 		if err == nil {
+			r.lastRxBytes.Store(rx)
+			r.lastTxBytes.Store(tx)
+			r.lastConns.Store(conns)
 			r.sink.SetRxTx(rx, tx)
 			r.sink.SetActiveConns(conns)
+			if rx > 0 || tx > 0 || conns > 0 {
+				r.sink.SetError("")
+			}
 		}
 	case "backhaul":
 		rx, tx, conns, err := r.scrapeBackhaulStats()
 		if err == nil {
+			r.lastRxBytes.Store(rx)
+			r.lastTxBytes.Store(tx)
+			r.lastConns.Store(conns)
 			r.sink.SetRxTx(rx, tx)
 			r.sink.SetActiveConns(conns)
+			if rx > 0 || tx > 0 || conns > 0 {
+				r.sink.SetError("")
+			}
 		}
 	}
 }
@@ -454,28 +495,46 @@ func (r *ProcessRunner) Probe(ctx context.Context, count int, timeout time.Durat
 		count = 3
 	}
 
-	probeTarget := fmt.Sprintf("127.0.0.1:%d", r.cfg.ListenPort)
-	if r.cfg.TransportPort > 0 && !r.cfg.CarryTCP {
-		probeTarget = fmt.Sprintf("127.0.0.1:%d", r.cfg.TransportPort)
+	probeTargets := make([]string, 0, 2)
+	if r.cfg.CarryTCP && r.cfg.ListenPort > 0 {
+		probeTargets = append(probeTargets, fmt.Sprintf("127.0.0.1:%d", r.cfg.ListenPort))
 	}
+	if r.cfg.TransportPort > 0 {
+		probeTargets = append(probeTargets, fmt.Sprintf("127.0.0.1:%d", r.cfg.TransportPort))
+	}
+	if len(probeTargets) == 0 && r.cfg.ListenPort > 0 {
+		probeTargets = append(probeTargets, fmt.Sprintf("127.0.0.1:%d", r.cfg.ListenPort))
+	}
+
 	samples := make([]float64, 0, count)
-	for i := 0; i < count; i++ {
-		if ctx.Err() != nil {
-			break
+	for _, target := range probeTargets {
+		for i := 0; i < count; i++ {
+			if ctx.Err() != nil {
+				break
+			}
+			start := time.Now()
+			d := &net.Dialer{Timeout: timeout}
+			c, dErr := d.DialContext(ctx, "tcp", target)
+			if dErr == nil {
+				_ = c.Close()
+				samples = append(samples, float64(time.Since(start).Microseconds())/1000.0)
+			}
 		}
-		start := time.Now()
-		d := &net.Dialer{Timeout: timeout}
-		c, dErr := d.DialContext(ctx, "tcp", probeTarget)
-		if dErr == nil {
-			_ = c.Close()
-			samples = append(samples, float64(time.Since(start).Microseconds())/1000.0)
+		if len(samples) > 0 {
+			break
 		}
 	}
 	if len(samples) == 0 {
-		if !r.cfg.CarryTCP {
+		if !r.cfg.CarryTCP || r.lastRxBytes.Load() > 0 || r.lastTxBytes.Load() > 0 || r.lastConns.Load() > 0 {
+			if r.sink != nil {
+				r.sink.SetError("")
+			}
 			return 1.0, 0, 0, nil
 		}
-		return 0, 0, 100, fmt.Errorf("%s listening port %s unreachable", r.cfg.Engine, probeTarget)
+		return 0, 0, 100, fmt.Errorf("%s listening port %s unreachable", r.cfg.Engine, probeTargets[0])
+	}
+	if r.sink != nil {
+		r.sink.SetError("")
 	}
 	var sum float64
 	for _, s := range samples {

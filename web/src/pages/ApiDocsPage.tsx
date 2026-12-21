@@ -653,16 +653,16 @@ export function ApiDocsPage() {
                           setSelectedId(ep.id);
                         }}
                         className={cn(
-                          'flex w-full items-center gap-2 rounded-2xl border px-2.5 py-2 text-start text-xs transition-all',
+                          'flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-start text-xs transition-colors',
                           active
-                            ? 'border-accent/35 bg-accent/12 text-ink shadow-sm'
+                            ? 'border-accent/35 bg-accent/10 text-ink'
                             : 'border-transparent text-inkSecondary hover:bg-subtle hover:text-ink',
                         )}
                       >
                         <span
                           dir="ltr"
                           className={cn(
-                            'inline-flex w-12 shrink-0 justify-center rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase',
+                            'inline-flex w-12 shrink-0 justify-center rounded-md border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase',
                             METHOD_STYLES[ep.method],
                           )}
                         >
@@ -686,15 +686,15 @@ export function ApiDocsPage() {
                 type="button"
                 onClick={() => setViewMode('webhooks')}
                 className={cn(
-                  'flex w-full items-center gap-2 rounded-2xl border px-2.5 py-2 text-start text-xs transition-all',
+                  'flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-start text-xs transition-colors',
                   viewMode === 'webhooks'
-                    ? 'border-accent/35 bg-accent/12 text-ink shadow-sm'
+                    ? 'border-accent/35 bg-accent/10 text-ink'
                     : 'border-transparent text-inkSecondary hover:bg-subtle hover:text-ink',
                 )}
               >
                 <span
                   dir="ltr"
-                  className="inline-flex w-12 shrink-0 justify-center rounded-full border border-indigo-500/30 bg-indigo-500/12 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-indigo-600 dark:text-indigo-300"
+                  className="inline-flex w-12 shrink-0 justify-center rounded-md border border-hairline bg-subtle px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-inkSecondary"
                 >
                   HMAC
                 </span>
@@ -713,7 +713,7 @@ export function ApiDocsPage() {
                     <span
                       dir="ltr"
                       className={cn(
-                        'rounded-full border px-3 py-1 font-mono text-xs font-bold uppercase',
+                        'rounded-md border px-3 py-1 font-mono text-xs font-bold uppercase',
                         METHOD_STYLES[currentEndpoint.method],
                       )}
                     >
@@ -749,7 +749,7 @@ export function ApiDocsPage() {
                   {(currentEndpoint.op.parameters ?? []).length === 0 ? (
                     <p className="text-xs text-inkMuted">{t.apiDocs.noParams}</p>
                   ) : (
-                    <div className="overflow-x-auto rounded-2xl border border-hairline">
+                    <div className="overflow-x-auto rounded-xl border border-hairline">
                       <table className="w-full text-start text-xs">
                         <thead className="border-b border-hairline bg-subtle text-inkMuted">
                           <tr>
@@ -799,7 +799,7 @@ export function ApiDocsPage() {
                     <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-inkMuted">
                       {t.apiDocs.requestBody}
                     </h3>
-                    <div className="overflow-x-auto rounded-2xl border border-hairline">
+                    <div className="overflow-x-auto rounded-xl border border-hairline">
                       <table className="w-full text-start text-xs">
                         <thead className="border-b border-hairline bg-subtle text-inkMuted">
                           <tr>
@@ -858,7 +858,7 @@ export function ApiDocsPage() {
                   </div>
                   <pre
                     dir="ltr"
-                    className="max-h-56 overflow-auto rounded-2xl border border-hairline bg-panel p-3.5 font-mono text-[11px] text-accent"
+                    className="max-h-56 overflow-auto rounded-xl border border-hairline bg-panel p-3.5 font-mono text-[11px] text-accent"
                   >
                     {exampleResponseText}
                   </pre>
@@ -910,7 +910,7 @@ export function ApiDocsPage() {
                       rows={7}
                       value={bodyDraft}
                       onChange={(e) => setBodyDraft(e.target.value)}
-                      className="w-full rounded-2xl border border-hairline bg-subtle p-3.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
+                      className="w-full rounded-xl border border-hairline bg-subtle p-3.5 font-mono text-xs text-ink focus:border-accent focus:outline-none"
                     />
                   </div>
                 )}
@@ -944,7 +944,7 @@ export function ApiDocsPage() {
                 {runnerResult && (
                   <pre
                     dir="ltr"
-                    className="max-h-72 overflow-auto rounded-2xl border border-hairline bg-panel p-3.5 font-mono text-[11px] text-ink"
+                    className="max-h-72 overflow-auto rounded-xl border border-hairline bg-panel p-3.5 font-mono text-[11px] text-ink"
                   >
                     {runnerResult.body}
                   </pre>
@@ -984,7 +984,7 @@ export function ApiDocsPage() {
                 </div>
                 <pre
                   dir="ltr"
-                  className="overflow-x-auto rounded-2xl border border-hairline bg-panel p-4 font-mono text-xs text-ink"
+                  className="overflow-x-auto rounded-xl border border-hairline bg-panel p-4 font-mono text-xs text-ink"
                 >
                   {snippetText}
                 </pre>
@@ -1031,7 +1031,7 @@ export function ApiDocsPage() {
 
                 <pre
                   dir="ltr"
-                  className="overflow-x-auto rounded-2xl border border-hairline bg-panel p-4 font-mono text-xs text-ink"
+                  className="overflow-x-auto rounded-xl border border-hairline bg-panel p-4 font-mono text-xs text-ink"
                 >
                   {webhookLang === 'python' ? PYTHON_WEBHOOK_VERIFY : NODE_WEBHOOK_VERIFY}
                 </pre>
@@ -1050,7 +1050,7 @@ export function ApiDocsPage() {
                 </div>
                 <pre
                   dir="ltr"
-                  className="overflow-x-auto rounded-2xl border border-hairline bg-panel p-4 font-mono text-xs text-accent"
+                  className="overflow-x-auto rounded-xl border border-hairline bg-panel p-4 font-mono text-xs text-accent"
                 >
                   {webhookSamplePayload}
                 </pre>

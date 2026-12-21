@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"mixgate/internal/models"
@@ -84,7 +85,29 @@ func (m *Manager) VerifyToken(tokenStr string) (*Claims, error) {
 	return claims, nil
 }
 
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if idx := strings.IndexByte(proto, ','); idx >= 0 {
+		proto = strings.TrimSpace(proto[:idx])
+	}
+	return strings.EqualFold(proto, "https")
+}
+
+func (m *Manager) cookieSecure(r *http.Request) bool {
+	return m.secureCookies || isHTTPSRequest(r)
+}
+
 func (m *Manager) SetSessionCookie(w http.ResponseWriter, token string, path string) {
+	m.SetSessionCookieForRequest(w, nil, token, path)
+}
+
+func (m *Manager) SetSessionCookieForRequest(w http.ResponseWriter, r *http.Request, token string, path string) {
 	if path == "" {
 		path = "/"
 	}
@@ -93,13 +116,17 @@ func (m *Manager) SetSessionCookie(w http.ResponseWriter, token string, path str
 		Value:    token,
 		Path:     path,
 		HttpOnly: true,
-		Secure:   m.secureCookies,
+		Secure:   m.cookieSecure(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(m.ttl.Seconds()),
 	})
 }
 
 func (m *Manager) ClearSessionCookie(w http.ResponseWriter, path string) {
+	m.ClearSessionCookieForRequest(w, nil, path)
+}
+
+func (m *Manager) ClearSessionCookieForRequest(w http.ResponseWriter, r *http.Request, path string) {
 	if path == "" {
 		path = "/"
 	}
@@ -108,13 +135,17 @@ func (m *Manager) ClearSessionCookie(w http.ResponseWriter, path string) {
 		Value:    "",
 		Path:     path,
 		HttpOnly: true,
-		Secure:   m.secureCookies,
+		Secure:   m.cookieSecure(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
 }
 
 func (m *Manager) SetCSRFCookie(w http.ResponseWriter, token string, path string) {
+	m.SetCSRFCookieForRequest(w, nil, token, path)
+}
+
+func (m *Manager) SetCSRFCookieForRequest(w http.ResponseWriter, r *http.Request, token string, path string) {
 	if path == "" {
 		path = "/"
 	}
@@ -123,13 +154,17 @@ func (m *Manager) SetCSRFCookie(w http.ResponseWriter, token string, path string
 		Value:    token,
 		Path:     path,
 		HttpOnly: false,
-		Secure:   m.secureCookies,
+		Secure:   m.cookieSecure(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(m.ttl.Seconds()),
 	})
 }
 
 func (m *Manager) ClearCSRFCookie(w http.ResponseWriter, path string) {
+	m.ClearCSRFCookieForRequest(w, nil, path)
+}
+
+func (m *Manager) ClearCSRFCookieForRequest(w http.ResponseWriter, r *http.Request, path string) {
 	if path == "" {
 		path = "/"
 	}
@@ -138,7 +173,7 @@ func (m *Manager) ClearCSRFCookie(w http.ResponseWriter, path string) {
 		Value:    "",
 		Path:     path,
 		HttpOnly: false,
-		Secure:   m.secureCookies,
+		Secure:   m.cookieSecure(r),
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})

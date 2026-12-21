@@ -137,8 +137,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	basePath := middleware.BasePathFromContext(r.Context())
-	s.authMgr.SetSessionCookie(w, jwtToken, basePath)
-	s.authMgr.SetCSRFCookie(w, csrfToken, basePath)
+	s.authMgr.SetSessionCookieForRequest(w, r, jwtToken, basePath)
+	s.authMgr.SetCSRFCookieForRequest(w, r, csrfToken, basePath)
 
 	adminID := routeAdmin.ID
 	_ = s.store.InsertAuditLog(r.Context(), &adminID, "auth.login_success", "admin", fmt.Sprintf("%d", routeAdmin.ID), ip, map[string]any{
@@ -153,8 +153,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	basePath := middleware.BasePathFromContext(r.Context())
-	s.authMgr.ClearSessionCookie(w, basePath)
-	s.authMgr.ClearCSRFCookie(w, basePath)
+	s.authMgr.ClearSessionCookieForRequest(w, r, basePath)
+	s.authMgr.ClearCSRFCookieForRequest(w, r, basePath)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "logged_out"})
 }
 

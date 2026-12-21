@@ -36,6 +36,36 @@ func BuildStatsOnlineIPArgs(apiPort int, email string) []string {
 	}
 }
 
+func BuildStatsOnlineArgs(apiPort int, email string) []string {
+	return []string{
+		"api",
+		"statsonline",
+		fmt.Sprintf("--server=127.0.0.1:%d", apiPort),
+		"-name",
+		fmt.Sprintf("user>>>%s>>>online", email),
+	}
+}
+
+func ParseStatsOnlineCountJSON(raw []byte) int {
+	var parsed struct {
+		Stat struct {
+			Name  string `json:"name"`
+			Value int    `json:"value"`
+		} `json:"stat"`
+		Value int `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return 0
+	}
+	if parsed.Stat.Value > 0 {
+		return parsed.Stat.Value
+	}
+	if parsed.Value > 0 {
+		return parsed.Value
+	}
+	return 0
+}
+
 func ParseStatsQueryJSON(raw []byte, index map[string]clientMeta) map[int64]*agenthub.PeerTrafficStat {
 	var parsed struct {
 		Stat []struct {
@@ -138,11 +168,21 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 		ipCtx, ipCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		ipOut, ipErr := exec.CommandContext(ipCtx, binPath, BuildStatsOnlineIPArgs(apiPort, email)...).Output()
 		ipCancel()
-		if ipErr != nil {
-			continue
+		var ips []string
+		onlineCount := 0
+		if ipErr == nil {
+			ips = ParseOnlineIPListJSON(ipOut)
+			onlineCount = len(ips)
 		}
-		ips := ParseOnlineIPListJSON(ipOut)
-		if len(ips) == 0 {
+		if onlineCount == 0 {
+			cntCtx, cntCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+			cntOut, cntErr := exec.CommandContext(cntCtx, binPath, BuildStatsOnlineArgs(apiPort, email)...).Output()
+			cntCancel()
+			if cntErr == nil {
+				onlineCount = ParseStatsOnlineCountJSON(cntOut)
+			}
+		}
+		if len(ips) == 0 && onlineCount == 0 {
 			continue
 		}
 		st, exists := agg[meta.ClientID]
@@ -156,7 +196,15 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 			agg[meta.ClientID] = st
 		}
 		st.Online = true
-		st.OnlineIPs = mergeUniqueStrings(st.OnlineIPs, ips)
+		if len(ips) > 0 {
+			st.OnlineIPs = mergeUniqueStrings(st.OnlineIPs, ips)
+		}
+		if len(st.OnlineIPs) > st.OnlineDeviceCount {
+			st.OnlineDeviceCount = len(st.OnlineIPs)
+		}
+		if onlineCount > st.OnlineDeviceCount {
+			st.OnlineDeviceCount = onlineCount
+		}
 		if st.EndpointIP == "" && len(st.OnlineIPs) > 0 {
 			st.EndpointIP = st.OnlineIPs[0]
 		}

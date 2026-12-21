@@ -70,6 +70,7 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 	filter := database.ClientFilter{
 		Status: r.URL.Query().Get("status"),
 		Search: searchQuery,
+		Sort:   r.URL.Query().Get("sort"),
 	}
 	if raw := r.URL.Query().Get("node_id"); raw != "" {
 		filter.NodeID, _ = strconv.ParseInt(raw, 10, 64)
@@ -89,7 +90,63 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load clients")
 		return
 	}
+	if s.hub != nil {
+		for i := range clients {
+			s.enrichClientOnlineState(&clients[i])
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"clients": clients})
+}
+
+func (s *Server) enrichClientOnlineState(c *models.Client) {
+	if c == nil || s.hub == nil {
+		return
+	}
+	ips, cnt, ipNodes := s.hub.GetClientOnlineSnapshot(c.ID)
+	if cnt > 0 || len(ips) > 0 {
+		c.Online = true
+		c.OnlineIPs = ips
+		c.OnlineDeviceCount = cnt
+		c.OnlineIPNodes = ipNodes
+	} else if c.Online && c.OnlineDeviceCount == 0 && len(c.OnlineIPs) > 0 {
+		c.OnlineDeviceCount = len(c.OnlineIPs)
+	}
+}
+
+func (s *Server) handleGetClient(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid client id")
+		return
+	}
+	client, err := s.store.GetClientByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "client not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load client")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin && client.AdminID != admin.ID {
+		writeError(w, http.StatusForbidden, "access denied")
+		return
+	}
+	if attached, aErr := s.store.ListClientInboundsByClient(r.Context(), client.ID); aErr == nil {
+		client.AttachedInbounds = attached
+		ids := make([]int64, 0, len(attached))
+		for _, ci := range attached {
+			ids = append(ids, ci.InboundID)
+		}
+		client.InboundIDs = ids
+	}
+	s.enrichClientOnlineState(client)
+	writeJSON(w, http.StatusOK, map[string]any{"client": client})
 }
 
 func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +210,10 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.TrafficLimitBytes < 0 || req.OnHoldDurationSec < 0 {
+		writeError(w, http.StatusBadRequest, "traffic_limit_bytes and on_hold_duration_sec cannot be negative")
+		return
+	}
 	maxDevices := req.MaxDevices
 	if maxDevices <= 0 {
 		maxDevices = 1
@@ -312,12 +373,20 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		existing.Note = strings.TrimSpace(*req.Note)
 	}
 	if req.TrafficLimitBytes != nil {
+		if *req.TrafficLimitBytes < 0 {
+			writeError(w, http.StatusBadRequest, "traffic_limit_bytes cannot be negative")
+			return
+		}
 		existing.TrafficLimitBytes = *req.TrafficLimitBytes
 	}
 	if req.OnHold != nil {
 		existing.OnHold = *req.OnHold
 	}
 	if req.OnHoldDurationSec != nil {
+		if *req.OnHoldDurationSec < 0 {
+			writeError(w, http.StatusBadRequest, "on_hold_duration_sec cannot be negative")
+			return
+		}
 		existing.OnHoldDurationSec = *req.OnHoldDurationSec
 	}
 	if req.ExpiryTime != nil {
@@ -335,7 +404,11 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.MaxDevices != nil && *req.MaxDevices > 0 {
-		existing.MaxDevices = *req.MaxDevices
+		if *req.MaxDevices > 10 {
+			existing.MaxDevices = 10
+		} else {
+			existing.MaxDevices = *req.MaxDevices
+		}
 	}
 	if req.Enabled != nil {
 		if *req.Enabled && admin.Role != models.RoleSuperAdmin {

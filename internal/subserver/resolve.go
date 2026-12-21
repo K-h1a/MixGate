@@ -11,37 +11,58 @@ import (
 )
 
 const (
-	ThemeLiquidGlass  = "liquid-glass"
-	ThemeAuroraNeon   = "aurora-neon"
-	ThemeCyberGrid    = "cyber-grid"
-	ThemeMinimalPearl = "minimal-pearl"
-	ThemeObsidianGold = "obsidian-gold"
-	ThemeSunsetWave   = "sunset-wave"
+	ThemeLinearDark   = "linear-dark"
+	ThemeSwissLight   = "swiss-light"
+	ThemeIOSCard      = "ios-card"
+	ThemeSlateEmerald = "slate-emerald"
+	ThemeTerminalMono = "terminal-mono"
+	ThemeObsidianWarm = "obsidian-warm"
 
-	ThemeCarbonDark   = ThemeObsidianGold
-	ThemeEmeraldGlass = ThemeLiquidGlass
-	ThemeMinimalLight = ThemeMinimalPearl
+	ThemeLiquidGlass  = ThemeLinearDark
+	ThemeAuroraNeon   = ThemeSlateEmerald
+	ThemeCyberGrid    = ThemeTerminalMono
+	ThemeMinimalPearl = ThemeSwissLight
+	ThemeObsidianGold = ThemeObsidianWarm
+	ThemeSunsetWave   = ThemeIOSCard
+	ThemeCarbonDark   = ThemeObsidianWarm
+	ThemeEmeraldGlass = ThemeLinearDark
+	ThemeMinimalLight = ThemeSwissLight
 
 	SettingCustomTemplateEnabled = "sub_custom_template_enabled"
 	SettingCustomTemplateHTML    = "sub_custom_template_html"
 )
 
 var BuiltinThemes = []string{
-	ThemeLiquidGlass,
-	ThemeAuroraNeon,
-	ThemeCyberGrid,
-	ThemeMinimalPearl,
-	ThemeObsidianGold,
-	ThemeSunsetWave,
+	ThemeLinearDark,
+	ThemeSwissLight,
+	ThemeIOSCard,
+	ThemeSlateEmerald,
+	ThemeTerminalMono,
+	ThemeObsidianWarm,
 }
 
 var validThemes = map[string]bool{
-	ThemeLiquidGlass:  true,
-	ThemeAuroraNeon:   true,
-	ThemeCyberGrid:    true,
-	ThemeMinimalPearl: true,
-	ThemeObsidianGold: true,
-	ThemeSunsetWave:   true,
+	ThemeLinearDark:   true,
+	ThemeSwissLight:   true,
+	ThemeIOSCard:      true,
+	ThemeSlateEmerald: true,
+	ThemeTerminalMono: true,
+	ThemeObsidianWarm: true,
+}
+
+var legacyThemes = map[string]string{
+	"liquid-glass":  ThemeLinearDark,
+	"aurora-neon":   ThemeSlateEmerald,
+	"cyber-grid":    ThemeTerminalMono,
+	"minimal-pearl": ThemeSwissLight,
+	"obsidian-gold": ThemeObsidianWarm,
+	"sunset-wave":   ThemeIOSCard,
+	"carbon_dark":   ThemeObsidianWarm,
+	"carbon-dark":   ThemeObsidianWarm,
+	"emerald_glass": ThemeLinearDark,
+	"emerald-glass": ThemeLinearDark,
+	"minimal_light": ThemeSwissLight,
+	"minimal-light": ThemeSwissLight,
 }
 
 func IsValidTheme(theme string) bool {
@@ -50,20 +71,14 @@ func IsValidTheme(theme string) bool {
 
 func NormalizeTheme(theme string) string {
 	t := strings.ToLower(strings.TrimSpace(theme))
-	switch t {
-	case "carbon_dark", "carbon-dark":
-		return ThemeObsidianGold
-	case "emerald_glass", "emerald-glass":
-		return ThemeLiquidGlass
-	case "minimal_light", "minimal-light":
-		return ThemeMinimalPearl
-	}
 	if validThemes[t] {
 		return t
 	}
-	return ThemeLiquidGlass
+	if mapped, ok := legacyThemes[t]; ok {
+		return mapped
+	}
+	return ThemeLinearDark
 }
-
 type ViewSettings struct {
 	Theme                 string
 	BrandTitle            string
@@ -77,7 +92,7 @@ func LoadViewSettings(ctx context.Context, store *database.Store) ViewSettings {
 	customEnabled := strings.EqualFold(strings.TrimSpace(store.GetSettingOrDefault(ctx, SettingCustomTemplateEnabled, "false")), "true")
 	customHTML := store.GetSettingOrDefault(ctx, SettingCustomTemplateHTML, "")
 	return ViewSettings{
-		Theme:                 NormalizeTheme(store.GetSettingOrDefault(ctx, "sub_theme", ThemeLiquidGlass)),
+		Theme:                 NormalizeTheme(store.GetSettingOrDefault(ctx, "sub_theme", ThemeLinearDark)),
 		BrandTitle:            strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_brand_title", "")),
 		SupportURL:            strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_support_url", "")),
 		Announcement:          strings.TrimSpace(store.GetSettingOrDefault(ctx, "sub_announcement", "")),

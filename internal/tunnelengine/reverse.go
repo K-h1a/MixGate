@@ -454,6 +454,7 @@ func (r *reverseRunner) acceptIranCarrier(conn net.Conn, mode string, useMux boo
 		r.sessions = append(r.sessions, sess)
 		r.stats.activeConns.Store(int64(len(r.sessions) + len(r.poolCh)))
 		r.muxMu.Unlock()
+		r.stats.setError("")
 
 		select {
 		case <-r.ctx.Done():
@@ -477,6 +478,7 @@ func (r *reverseRunner) acceptIranCarrier(conn net.Conn, mode string, useMux boo
 	select {
 	case r.poolCh <- conn:
 		r.stats.activeConns.Store(int64(len(r.poolCh)))
+		r.stats.setError("")
 	case <-r.ctx.Done():
 		_ = conn.Close()
 	default:
@@ -579,6 +581,12 @@ func (r *reverseRunner) startIranTCPListener() error {
 					return
 				}
 				defer stream.Close()
+				if r.cfg.SendProxyProtocol {
+					if wErr := WriteProxyProtoHeader(stream, uc.RemoteAddr(), uc.LocalAddr(), r.cfg.ProxyProtocolVersion); wErr != nil {
+						r.stats.setError("proxy protocol header write: " + wErr.Error())
+						return
+					}
+				}
 				bridgeTCPWithStats(r.ctx, uc, stream, r.stats)
 			}(userConn)
 		}
@@ -592,6 +600,7 @@ func bridgeTCPWithStats(ctx context.Context, userConn, stream net.Conn, stats *t
 		n, _ := io.Copy(stream, userConn)
 		if n > 0 {
 			stats.rxBytes.Add(n)
+			stats.setError("")
 		}
 		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
@@ -602,6 +611,7 @@ func bridgeTCPWithStats(ctx context.Context, userConn, stream net.Conn, stats *t
 		n, _ := io.Copy(userConn, stream)
 		if n > 0 {
 			stats.txBytes.Add(n)
+			stats.setError("")
 		}
 		if cw, ok := userConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
@@ -1068,7 +1078,7 @@ func dispatchForeignCommandCommon(ctx context.Context, cfg agenthub.SyncTunnelIt
 		if _, err := io.ReadFull(stream, pkt[:]); err != nil {
 			return
 		}
-		open, errMsg := checkLocalTargetPort(targetAddr, carryTCP, carryUDP)
+		open, errMsg := checkLocalTargetPort(targetAddr, carryTCP, carryUDP, cfg.TargetAcceptProxyProtocol || cfg.SendProxyProtocol, cfg.ProxyProtocolVersion)
 		errBytes := []byte(errMsg)
 		if len(errBytes) > 512 {
 			errBytes = errBytes[:512]
@@ -1084,11 +1094,15 @@ func dispatchForeignCommandCommon(ctx context.Context, cfg agenthub.SyncTunnelIt
 	}
 }
 
-func checkLocalTargetPort(targetAddr string, carryTCP, carryUDP bool) (bool, string) {
+func checkLocalTargetPort(targetAddr string, carryTCP, carryUDP bool, useProxyProto bool, ppVersion int) (bool, string) {
 	if carryTCP {
 		c, err := net.DialTimeout("tcp", targetAddr, 1500*time.Millisecond)
 		if err != nil {
 			return false, fmt.Sprintf("kharej target %s unreachable: %v", targetAddr, err)
+		}
+		if useProxyProto {
+			_ = c.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+			_ = WriteProxyProtoHeader(c, c.LocalAddr(), c.RemoteAddr(), ppVersion)
 		}
 		_ = c.Close()
 		return true, ""

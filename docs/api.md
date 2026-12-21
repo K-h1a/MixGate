@@ -51,12 +51,15 @@ curl -X POST "https://panel.example.com/api/v1/clients" \
 
 Configure outgoing webhooks in **Settings -> Webhooks** to receive HTTP `POST` notifications for client lifecycle events, node online/offline transitions, tunnel status changes, and security bans.
 
-Each request includes two headers:
+Each request includes the following headers:
 
 - `X-MixGate-Event`: Event name (for example `client.depleted`, `tunnel.down`, `node.offline`).
-- `X-MixGate-Signature`: `sha256=<hex>`, computed as HMAC-SHA256 over the raw request body using the webhook's signing secret (`whsec_...`).
+- `X-MixGate-Event-ID`: Unique UUIDv4 delivery identifier for replay deduplication.
+- `X-MixGate-Timestamp`: Unix timestamp (seconds, UTC) when the delivery was signed.
+- `X-MixGate-Signature-256`: `sha256=<hex>`, computed as HMAC-SHA256 over the canonical string `<timestamp>.<event_id>.<raw_body>` using the webhook's signing secret (`whsec_...`).
+- `X-MixGate-Signature`: Legacy `sha256=<hex>` HMAC-SHA256 over `<raw_body>` retained for backwards compatibility.
 
-Always verify the signature against the raw body bytes using a constant-time comparison before parsing JSON.
+Always verify `X-MixGate-Signature-256` against `<timestamp>.<event_id>.<raw_body>` using a constant-time comparison, reject timestamps outside a `±5 minute` window, and reject replayed `X-MixGate-Event-ID` values before parsing JSON.
 
 ### Python (FastAPI)
 

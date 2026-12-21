@@ -441,6 +441,12 @@ func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.Flappin
 						stat.OnlineIPs = append(stat.OnlineIPs, obs.EndpointIP)
 					}
 				}
+				if len(stat.OnlineIPs) > stat.OnlineDeviceCount {
+					stat.OnlineDeviceCount = len(stat.OnlineIPs)
+				}
+				if stat.OnlineDeviceCount == 0 {
+					stat.OnlineDeviceCount = 1
+				}
 			}
 			if distinct, flapping := m.detector.Observe(obs.PublicKey, obs.EndpointIP, now); flapping {
 				flaps = append(flaps, agenthub.FlappingEvent{

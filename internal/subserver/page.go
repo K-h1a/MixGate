@@ -411,7 +411,7 @@ const pageHTML = `<!doctype html>
 <span class="badge {{.Status}}"><i></i><span data-i18n="status.{{.Status}}">{{.StatusLabel}}</span></span>
 </div>
 {{if .ExpiryUnix}}<div class="countdown-pill" id="mg-countdown" data-expire-unix="{{.ExpiryUnix}}">{{.ExpiryLabel}}</div>{{end}}
-{{if .OnHold}}<p data-i18n="onhold.note" class="kpi l">Subscription time starts on your first connection.</p>{{end}}
+{{if .OnHold}}<p data-i18n="onhold.note" class="note">Subscription time starts on your first connection.</p>{{end}}
 {{if not .Serveable}}<p data-i18n="inactive">This subscription is not active, so configs are hidden.</p>{{end}}
 <div class="meter"><div class="meter-track"><div class="meter-bar{{if .BarHot}} hot{{end}}"></div></div></div>
 </div>
@@ -435,7 +435,7 @@ const pageHTML = `<!doctype html>
 <div class="row">
 {{if .HasSubQR}}<div class="qr" id="qr-master" data-qr-open="qr-master" data-qr-title="{{.Brand}}">{{.SubQR}}</div>{{end}}
 <div class="linkbox">
-<p class="kpi l" data-i18n="sub.hint">Import this link into your VPN app or scan the QR code.</p>
+<p class="note" data-i18n="sub.hint">Import this link into your VPN app or scan the QR code.</p>
 <div class="mono" id="sub-url">{{.SubURL}}</div>
 <div class="imports">
 <button class="btn primary" type="button" data-copy="sub-url"><svg class="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="ic-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg><span data-i18n="copy">Copy</span></button>

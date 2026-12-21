@@ -1,16 +1,19 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
@@ -73,7 +76,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	subPortStr := s.store.GetSettingOrDefault(ctx, "sub_port", strconv.Itoa(s.cfg.SubPort))
 	globalDNS := s.store.GetSettingOrDefault(ctx, "global_dns", "1.1.1.1, 8.8.8.8")
 	panelEnabledStr := s.store.GetSettingOrDefault(ctx, "panel_enabled", "true")
-	subTheme := subserver.NormalizeTheme(s.store.GetSettingOrDefault(ctx, "sub_theme", subserver.ThemeLiquidGlass))
+	subTheme := subserver.NormalizeTheme(s.store.GetSettingOrDefault(ctx, "sub_theme", subserver.ThemeLinearDark))
 	subBrand := s.store.GetSettingOrDefault(ctx, "sub_brand_title", "MixGate")
 	subSupport := s.store.GetSettingOrDefault(ctx, "sub_support_url", "")
 	subAnnouncement := s.store.GetSettingOrDefault(ctx, "sub_announcement", "")
@@ -253,15 +256,25 @@ func (s *Server) handleGetSubTemplate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUploadSubTemplate(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	r.Body = http.MaxBytesReader(w, r.Body, subserver.MaxCustomTemplateBytes)
 
 	var rawHTML string
 	enableAfterSave := true
 
 	if strings.HasPrefix(contentType, "multipart/form-data") {
-		if err := r.ParseMultipartForm(subserver.MaxCustomTemplateBytes + (64 << 10)); err != nil {
-			writeError(w, http.StatusBadRequest, "failed to parse multipart upload: "+err.Error())
+		if err := r.ParseMultipartForm(subserver.MaxCustomTemplateBytes); err != nil {
+			if isMaxBytesError(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("template upload exceeds maximum size of %d KB", subserver.MaxCustomTemplateBytes/1024))
+				return
+			}
+			writeError(w, http.StatusBadRequest, "failed to parse multipart upload")
 			return
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		file, header, err := r.FormFile("file")
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "template file field 'file' is required")
@@ -269,7 +282,8 @@ func (s *Server) handleUploadSubTemplate(w http.ResponseWriter, r *http.Request)
 		}
 		defer file.Close()
 		if header != nil && header.Filename != "" {
-			lowerName := strings.ToLower(strings.TrimSpace(header.Filename))
+			safeName := filepath.Base(strings.TrimSpace(header.Filename))
+			lowerName := strings.ToLower(safeName)
 			if !strings.HasSuffix(lowerName, ".html") && !strings.HasSuffix(lowerName, ".htm") && !strings.HasSuffix(lowerName, ".tmpl") {
 				writeError(w, http.StatusBadRequest, "only .html, .htm, or .tmpl files are supported")
 				return
@@ -277,11 +291,19 @@ func (s *Server) handleUploadSubTemplate(w http.ResponseWriter, r *http.Request)
 		}
 		data, err := io.ReadAll(io.LimitReader(file, subserver.MaxCustomTemplateBytes+1))
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "failed to read uploaded file: "+err.Error())
+			if isMaxBytesError(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("template upload exceeds maximum size of %d KB", subserver.MaxCustomTemplateBytes/1024))
+				return
+			}
+			writeError(w, http.StatusBadRequest, "failed to read uploaded file")
 			return
 		}
 		if len(data) > subserver.MaxCustomTemplateBytes {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("template file exceeds maximum size of %d KB", subserver.MaxCustomTemplateBytes/1024))
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("template file exceeds maximum size of %d KB", subserver.MaxCustomTemplateBytes/1024))
+			return
+		}
+		if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+			writeError(w, http.StatusBadRequest, "template file must be valid UTF-8 HTML text")
 			return
 		}
 		rawHTML = string(data)
@@ -293,10 +315,14 @@ func (s *Server) handleUploadSubTemplate(w http.ResponseWriter, r *http.Request)
 			HTML    string `json:"html"`
 			Enabled *bool  `json:"enabled"`
 		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, subserver.MaxCustomTemplateBytes+(64<<10)))
+		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid custom template payload: "+err.Error())
+			writeDecodeError(w, err, "invalid custom template payload")
+			return
+		}
+		if len(req.HTML) > subserver.MaxCustomTemplateBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("template exceeds maximum size of %d KB", subserver.MaxCustomTemplateBytes/1024))
 			return
 		}
 		rawHTML = req.HTML
@@ -337,7 +363,7 @@ func (s *Server) handleDeleteSubTemplate(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "failed to clear custom template")
 		return
 	}
-	curTheme := subserver.NormalizeTheme(s.store.GetSettingOrDefault(ctx, "sub_theme", subserver.ThemeLiquidGlass))
+	curTheme := subserver.NormalizeTheme(s.store.GetSettingOrDefault(ctx, "sub_theme", subserver.ThemeLinearDark))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":                      "reset",
 		"sub_theme":                   curTheme,
@@ -428,14 +454,23 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	limit := 50
 	offset := 0
 	if raw := r.URL.Query().Get("limit"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil {
-			limit = v
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
 		}
+		limit = v
+	}
+	if limit > 500 {
+		limit = 500
 	}
 	if raw := r.URL.Query().Get("offset"); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil {
-			offset = v
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "offset must be a non-negative integer")
+			return
 		}
+		offset = v
 	}
 	search := r.URL.Query().Get("search")
 
@@ -494,11 +529,14 @@ func (s *Server) handleApplyNginxSettings(w http.ResponseWriter, r *http.Request
 		PanelPort:        panelPort,
 		SubPort:          subPort,
 		StrictDomainLock: strictLock,
+		CertsDir:         s.tlsMgr.CertsDir(),
+		ACMEWebroot:      s.tlsMgr.WebrootDir(),
 	}, s.cfg.PublicIP, req.DryRun)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error":  err.Error(),
-			"result": res,
+			"error":           err.Error(),
+			"installed_nginx": res.InstalledNginx,
+			"result":          res,
 		})
 		return
 	}
@@ -510,7 +548,8 @@ func (s *Server) handleApplyNginxSettings(w http.ResponseWriter, r *http.Request
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"result": res,
+		"installed_nginx": res.InstalledNginx,
+		"result":          res,
 	})
 }
 
@@ -563,12 +602,12 @@ func (s *Server) handleUpdatePanelPath(w http.ResponseWriter, r *http.Request) {
 
 	if token, err := s.authMgr.IssueToken(admin); err == nil {
 		if oldPath != "" && oldPath != newPath {
-			s.authMgr.ClearSessionCookie(w, oldPath)
-			s.authMgr.ClearCSRFCookie(w, oldPath)
+			s.authMgr.ClearSessionCookieForRequest(w, r, oldPath)
+			s.authMgr.ClearCSRFCookieForRequest(w, r, oldPath)
 		}
-		s.authMgr.SetSessionCookie(w, token, newPath)
+		s.authMgr.SetSessionCookieForRequest(w, r, token, newPath)
 		if csrfTok, cErr := crypto.RandomTokenHex(24); cErr == nil {
-			s.authMgr.SetCSRFCookie(w, csrfTok, newPath)
+			s.authMgr.SetCSRFCookieForRequest(w, r, csrfTok, newPath)
 		}
 	}
 

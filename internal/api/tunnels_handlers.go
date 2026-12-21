@@ -59,10 +59,13 @@ type tunnelPayload struct {
 	MSS               int        `json:"mss"`
 	SoRcvBuf          int        `json:"so_rcvbuf"`
 	SoSndBuf          int        `json:"so_sndbuf"`
-	DialTimeout       int        `json:"dial_timeout"`
-	RetryInterval     int        `json:"retry_interval"`
-	Enabled           *bool      `json:"enabled"`
-	AutoCreateHost    bool       `json:"auto_create_host"`
+	DialTimeout              int        `json:"dial_timeout"`
+	RetryInterval            int        `json:"retry_interval"`
+	SendProxyProtocol        *bool      `json:"send_proxy_protocol"`
+	ProxyProtocolVersion     int        `json:"proxy_protocol_version"`
+	SyncInboundProxyProtocol bool       `json:"sync_inbound_proxy_protocol"`
+	Enabled                  *bool      `json:"enabled"`
+	AutoCreateHost           bool       `json:"auto_create_host"`
 }
 
 func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
@@ -158,6 +161,15 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.SyncInboundProxyProtocol && inb != nil && inb.Engine == "xray" {
+		if inb.AcceptProxyProtocol != saved.SendProxyProtocol {
+			inb.AcceptProxyProtocol = saved.SendProxyProtocol
+			if uErr := s.store.UpdateInbound(r.Context(), inb); uErr == nil && s.hub != nil {
+				_ = s.hub.PushSyncState(r.Context(), inb.NodeID)
+			}
+		}
+	}
+
 	s.pushTunnelSync(r.Context(), saved.IranNodeID, saved.ForeignNodeID)
 	normalizeLoadedTunnelConfig(saved)
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -238,6 +250,15 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "failed to update tunnel")
 		return
+	}
+
+	if req.SyncInboundProxyProtocol && inb != nil && inb.Engine == "xray" {
+		if inb.AcceptProxyProtocol != saved.SendProxyProtocol {
+			inb.AcceptProxyProtocol = saved.SendProxyProtocol
+			if uErr := s.store.UpdateInbound(r.Context(), inb); uErr == nil && s.hub != nil {
+				_ = s.hub.PushSyncState(r.Context(), inb.NodeID)
+			}
+		}
 	}
 
 	s.pushTunnelSync(r.Context(), existing.IranNodeID, existing.ForeignNodeID, saved.IranNodeID, saved.ForeignNodeID)
@@ -341,13 +362,20 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 
 	status := tunnelengine.ClassifyHealth(res.PacketLoss, res.Reachable)
 	errText := res.Error
-	if res.Reachable && !res.TargetPortOpen && errText == "" {
+	if res.Reachable && res.TargetPortOpen && status == "up" {
+		errText = ""
+	} else if res.Reachable && !res.TargetPortOpen && errText == "" {
 		errText = fmt.Sprintf("target port %d is not open on Kharej", tun.TargetPort)
 	}
 	_ = s.store.UpdateTunnelRoleTelemetry(r.Context(), tun.ID, "iran", status, res.LatencyMs, res.PacketLoss, tun.RxBytes, tun.TxBytes, tun.ActiveConns, errText)
 	updated, _ := s.store.GetTunnelByID(r.Context(), tun.ID)
 	if updated != nil {
 		normalizeLoadedTunnelConfig(updated)
+	}
+
+	foreignErr := tun.ForeignError
+	if status == "up" && errText == "" {
+		foreignErr = ""
 	}
 
 	portsOut := res.RequiredPorts
@@ -364,7 +392,7 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 		"error":            errText,
 		"detail":           res.Detail,
 		"iran_error":       errText,
-		"foreign_error":    tun.ForeignError,
+		"foreign_error":    foreignErr,
 		"required_ports":   portsOut,
 		"tunnel":           updated,
 	})
@@ -880,6 +908,21 @@ func (s *Server) validateAndBuildTunnel(
 		aggPool = existing.Config.AggressivePool
 	}
 
+	sendProxy := false
+	if req.SendProxyProtocol != nil {
+		sendProxy = *req.SendProxyProtocol
+	} else if existing != nil {
+		sendProxy = existing.SendProxyProtocol
+	}
+	ppVer := req.ProxyProtocolVersion
+	if ppVer != 1 && ppVer != 2 {
+		if existing != nil && (existing.ProxyProtocolVersion == 1 || existing.ProxyProtocolVersion == 2) {
+			ppVer = existing.ProxyProtocolVersion
+		} else {
+			ppVer = 2
+		}
+	}
+
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -888,19 +931,21 @@ func (s *Server) validateAndBuildTunnel(
 	}
 
 	tun := &models.Tunnel{
-		Name:              name,
-		IranNodeID:        iranNodeID,
-		ForeignNodeID:     foreignNodeID,
-		InboundID:         inboundID,
-		Engine:            engine,
-		Mode:              mode,
-		Protocol:          protocol,
-		ListenPort:        listenPort,
-		TargetPort:        targetPort,
-		TransportPort:     transportPort,
-		MTU:               mtu,
-		KeepaliveSec:      keepalive,
-		TrafficLimitBytes: trafficLimit,
+		Name:                 name,
+		IranNodeID:           iranNodeID,
+		ForeignNodeID:        foreignNodeID,
+		InboundID:            inboundID,
+		Engine:               engine,
+		Mode:                 mode,
+		Protocol:             protocol,
+		ListenPort:           listenPort,
+		TargetPort:           targetPort,
+		TransportPort:        transportPort,
+		MTU:                  mtu,
+		KeepaliveSec:         keepalive,
+		TrafficLimitBytes:    trafficLimit,
+		SendProxyProtocol:    sendProxy,
+		ProxyProtocolVersion: ppVer,
 		Config: models.TunnelConfig{
 			MuxConns:         muxConns,
 			ObfsTLS:          obfsTLS,
