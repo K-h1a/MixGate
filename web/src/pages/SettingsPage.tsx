@@ -133,6 +133,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [antiBanPrivate, setAntiBanPrivate] = useState(true);
   const [antiBanTorrent, setAntiBanTorrent] = useState(true);
   const [antiBanPorts, setAntiBanPorts] = useState(true);
+  const [remarkModel, setRemarkModel] = useState('-ie');
+  const [remarkPreset, setRemarkPreset] = useState('-ie');
 
   const [subTheme, setSubTheme] = useState<SubTheme>('linear-dark');
   const [subBrandTitle, setSubBrandTitle] = useState('MixGate');
@@ -313,6 +315,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     setAntiBanPrivate(s.antiban_block_private ?? true);
     setAntiBanTorrent(s.antiban_block_bittorrent ?? true);
     setAntiBanPorts(s.antiban_block_abuse_ports ?? true);
+    setRemarkModel(s.remark_model || '-ie');
+    setRemarkPreset(s.remark_preset || s.remark_model || '-ie');
   }, [settingsQuery.data]);
 
   useEffect(() => {
@@ -392,6 +396,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       antiban_block_private: antiBanPrivate,
       antiban_block_bittorrent: antiBanTorrent,
       antiban_block_abuse_ports: antiBanPorts,
+      remark_model: remarkModel,
+      remark_preset: remarkPreset,
     });
   };
 
@@ -1374,6 +1380,159 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   placeholder=""
                 />
               </div>
+            </Card>
+          </SettingsSection>
+
+          <SettingsSection
+            title={isFa ? 'الگوی نام کانفیگ (سبک 3x-ui / سنایی)' : 'Config Name / Remark Model (3x-ui Style)'}
+            hint={
+              isFa
+                ? 'نحوه نمایش نام کانفیگ‌ها در لینک اشتراک، QR کد و کلاینت‌های VPN (با پشتیبانی کامل ایموجی).'
+                : 'Control how config names appear in subscription links, QR codes, and VPN apps (full UTF-8 & emoji support).'
+            }
+          >
+            <Card className="p-4 sm:p-5 space-y-4">
+              {(() => {
+                const knownPresets = ['i', '-ie', '-ei', '-io', '-iet'];
+                const effectivePreset = knownPresets.includes(remarkPreset) ? remarkPreset : 'custom';
+                const currentSep = /^[^ieotd]/i.test(remarkModel) ? remarkModel[0] : '-';
+                const currentTokens = remarkModel.replace(/^[^ieotd]/i, '').toLowerCase();
+                const joiner = currentSep === ' ' ? ' ' : ` ${currentSep} `;
+                const sampleMap: Record<string, string> = {
+                  i: '🇩🇪 Germany Reality',
+                  e: 'ali',
+                  o: 'CDN',
+                  t: '4.2GB',
+                  d: '12d',
+                };
+                const previewText = currentTokens
+                  .split('')
+                  .map((ch) => sampleMap[ch])
+                  .filter(Boolean)
+                  .join(joiner) || '🇩🇪 Germany Reality - ali';
+                const toggleToken = (tok: string) => {
+                  const nextTokens = currentTokens.includes(tok)
+                    ? currentTokens.replace(tok, '')
+                    : currentTokens + tok;
+                  const finalTokens = nextTokens || 'i';
+                  setRemarkPreset('custom');
+                  setRemarkModel(finalTokens.length === 1 ? finalTokens : `${currentSep}${finalTokens}`);
+                };
+                const setSep = (sep: string) => {
+                  const toks = currentTokens || 'ie';
+                  setRemarkPreset('custom');
+                  setRemarkModel(`${sep}${toks}`);
+                };
+                return (
+                  <>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                          {isFa ? 'قالب آماده' : 'Remark Preset'}
+                        </label>
+                        <Select
+                          value={effectivePreset}
+                          onChange={(val) => {
+                            setRemarkPreset(val);
+                            if (val !== 'custom') {
+                              setRemarkModel(val);
+                            }
+                          }}
+                          options={[
+                            { value: 'i', label: isFa ? 'فقط نام اینباند (🇩🇪 Germany Reality)' : 'Inbound Name Only (🇩🇪 Germany Reality)' },
+                            { value: '-ie', label: isFa ? 'اینباند + کاربر (🇩🇪 Germany Reality - ali)' : 'Inbound + Client (🇩🇪 Germany Reality - ali)' },
+                            { value: '-ei', label: isFa ? 'کاربر + اینباند (ali - 🇩🇪 Germany Reality)' : 'Client + Inbound (ali - 🇩🇪 Germany Reality)' },
+                            { value: '-io', label: isFa ? 'اینباند + هاست (🇩🇪 Germany Reality - CDN)' : 'Inbound + Host (🇩🇪 Germany Reality - CDN)' },
+                            { value: '-iet', label: isFa ? 'اینباند + کاربر + حجم باقی‌مانده' : 'Inbound + Client + Remaining Traffic' },
+                            { value: 'custom', label: isFa ? 'قالب سفارشی' : 'Custom Template' },
+                          ]}
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                          {isFa ? 'کد الگو' : 'Template Code'}
+                        </label>
+                        <Input
+                          dir="ltr"
+                          className="font-mono"
+                          value={remarkModel}
+                          onChange={(e) => {
+                            setRemarkModel(e.target.value);
+                            setRemarkPreset('custom');
+                          }}
+                          placeholder="-ie"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-4">
+                      <div>
+                        <div className="mb-1 text-[11px] font-medium text-inkMuted">
+                          {isFa ? 'جداکننده' : 'Separator'}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {[
+                            { v: '-', l: '-' },
+                            { v: '|', l: '|' },
+                            { v: '·', l: '·' },
+                            { v: ' ', l: isFa ? 'فاصله' : 'Space' },
+                          ].map((s) => (
+                            <button
+                              key={s.v}
+                              type="button"
+                              onClick={() => setSep(s.v)}
+                              className={cn(
+                                'rounded-md border px-2.5 py-1 font-mono text-xs transition-colors',
+                                currentSep === s.v
+                                  ? 'border-accent bg-accent/10 text-ink font-semibold'
+                                  : 'border-hairline bg-subtle text-inkSecondary hover:text-ink',
+                              )}
+                            >
+                              {s.l}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="mb-1 text-[11px] font-medium text-inkMuted">
+                          {isFa ? 'فیلدها (کلیک برای فعال/غیرفعال)' : 'Tokens (click to toggle)'}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {[
+                            { k: 'i', l: isFa ? 'i اینباند' : 'i Inbound' },
+                            { k: 'e', l: isFa ? 'e کاربر' : 'e Client' },
+                            { k: 'o', l: isFa ? 'o هاست' : 'o Host' },
+                            { k: 't', l: isFa ? 't حجم' : 't Traffic' },
+                            { k: 'd', l: isFa ? 'd روز' : 'd Days' },
+                          ].map((tok) => (
+                            <button
+                              key={tok.k}
+                              type="button"
+                              onClick={() => toggleToken(tok.k)}
+                              className={cn(
+                                'rounded-md border px-2.5 py-1 text-xs transition-colors',
+                                currentTokens.includes(tok.k)
+                                  ? 'border-accent bg-accent/10 text-ink font-semibold'
+                                  : 'border-hairline bg-subtle text-inkSecondary hover:text-ink',
+                              )}
+                            >
+                              {tok.l}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-hairline bg-inset px-3.5 py-2.5">
+                      <div className="text-[11px] font-medium text-inkMuted">
+                        {isFa ? 'پیش‌نمایش زنده نام کانفیگ' : 'Live Config Name Preview'}
+                      </div>
+                      <div className="mt-1 text-sm font-semibold text-ink">{previewText}</div>
+                    </div>
+                  </>
+                );
+              })()}
             </Card>
           </SettingsSection>
 

@@ -686,11 +686,17 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	allStats := append(append(wgStats, xrayStats...), mtStats...)
 
 	activeConns := a.mtMgr.ActiveConnections()
+	onlineClients := make(map[int64]struct{})
 	for _, s := range allStats {
 		if s.Online {
-			activeConns++
+			if s.ClientID > 0 {
+				onlineClients[s.ClientID] = struct{}{}
+			} else {
+				activeConns++
+			}
 		}
 	}
+	activeConns += len(onlineClients)
 
 	xraySt := a.xrayMgr.Status()
 	xrayVer := a.xrayMgr.BinaryVersion()

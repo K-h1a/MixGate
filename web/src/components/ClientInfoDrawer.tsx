@@ -272,6 +272,10 @@ export function ClientInfoDrawer({
                       </span>
                     ))}
                   </div>
+                ) : client.online && onlineDeviceCount > 0 ? (
+                  <span className="text-[11px] text-inkMuted">
+                    {isFa ? 'آی‌پی در دسترس نیست (PROXY Protocol را فعال کنید)' : 'IP unavailable (enable PROXY Protocol)'}
+                  </span>
                 ) : (
                   <span dir="ltr" className="font-mono text-inkMuted">
                     -

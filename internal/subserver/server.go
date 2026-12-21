@@ -19,6 +19,7 @@ import (
 	"mixgate/internal/config"
 	"mixgate/internal/database"
 	"mixgate/internal/models"
+	"mixgate/internal/tlsmgr"
 )
 
 type Exporter interface {
@@ -239,7 +240,7 @@ func (s *Server) Start() error {
 		if err != nil {
 			return err
 		}
-		return s.httpServer.Serve(tls.NewListener(ln, s.tlsConfig))
+		return s.httpServer.Serve(tlsmgr.NewHTTPSRedirectListener(ln, s.tlsConfig))
 	}
 	return s.httpServer.ListenAndServe()
 }

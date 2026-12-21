@@ -194,6 +194,54 @@ atomic_upgrade_tag() {
   log_info "Connected node_mix and mixel agents will automatically sync to the new version when Auto-Update is enabled."
 }
 
+option_show_info() {
+  printf "\n${BOLD}${CYAN}--- MixGate Panel URL & Access Info ---${RESET}\n"
+  if [[ -x "${BIN_PATH}" ]] && run_master_cli show-info; then
+    printf "\n"
+    return 0
+  fi
+
+  log_warn "mixgate-master show-info unavailable; reading fallback config from ${CONFIG_ENV_FILE}"
+  local panel_domain="" panel_port="2053" sub_port="2096" panel_path="" db_type="sqlite" host="" scheme="http" svc_state="stopped"
+  if [[ -f "${CONFIG_ENV_FILE}" ]]; then
+    panel_domain="$(grep -E '^MIXGATE_PANEL_DOMAIN=' "${CONFIG_ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    panel_port="$(grep -E '^MIXGATE_PANEL_PORT=' "${CONFIG_ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    sub_port="$(grep -E '^MIXGATE_SUB_PORT=' "${CONFIG_ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    panel_path="$(grep -E '^MIXGATE_PANEL_PATH=' "${CONFIG_ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    db_type="$(grep -E '^DB_TYPE=' "${CONFIG_ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+  fi
+  if [[ -f "${ENV_FILE}" ]]; then
+    [[ -z "${panel_port}" ]] && panel_port="$(grep -E '^MIXGATE_PANEL_PORT=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    [[ -z "${sub_port}" ]] && sub_port="$(grep -E '^MIXGATE_SUB_PORT=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    [[ -z "${panel_domain}" ]] && panel_domain="$(grep -E '^MIXGATE_PANEL_DOMAIN=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+  fi
+  panel_port="${panel_port:-2053}"
+  sub_port="${sub_port:-2096}"
+  db_type="${db_type:-sqlite}"
+  if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+    svc_state="running"
+  fi
+  if [[ -n "${panel_domain}" ]]; then
+    host="${panel_domain}"
+    if [[ -f /etc/nginx/sites-enabled/mixgate.conf ]] && grep -q "listen 443 ssl" /etc/nginx/sites-enabled/mixgate.conf 2>/dev/null; then
+      scheme="https"
+      panel_port="443"
+    fi
+  else
+    host="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
+  fi
+  local panel_url="${scheme}://${host}:${panel_port}${panel_path}"
+  if [[ ( "${scheme}" == "https" && "${panel_port}" == "443" ) || ( "${scheme}" == "http" && "${panel_port}" == "80" ) ]]; then
+    panel_url="${scheme}://${host}${panel_path}"
+  fi
+  printf "Panel URL     : %s\n" "${panel_url}"
+  printf "Secret Path   : %s\n" "${panel_path:-unknown}"
+  printf "Panel Port    : %s\n" "${panel_port}"
+  printf "Sub Port      : %s\n" "${sub_port}"
+  printf "DB Engine     : %s\n" "${db_type}"
+  printf "Service Status: %s\n\n" "${svc_state}"
+}
+
 option_install_update() {
   if [[ ! -x "${BIN_PATH}" ]]; then
     bash <(curl -fsSL "https://raw.githubusercontent.com/${REPO_SLUG}/main/scripts/install.sh")
@@ -473,20 +521,21 @@ show_menu() {
   printf " Version   : %s\n" "${ver_str}"
   printf " DB Engine : %s\n" "${db_eng}"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
-  printf "  1) Install / Update\n"
-  printf "  2) Change Installed Version\n"
-  printf "  3) Change Panel Port\n"
-  printf "  4) Change Sub Link Port\n"
-  printf "  5) Obtain SSL Certificate for Panel Domain\n"
-  printf "  6) Set Panel Domain\n"
-  printf "  7) Set Sub Link Domain\n"
-  printf "  8) Change Admin Username & Password\n"
-  printf "  9) Change Database Engine (SQLite <-> PostgreSQL)\n"
-  printf " 10) Start / Stop Panel\n"
-  printf " 11) Restart Panel\n"
-  printf " 12) Debugger\n"
-  printf " 13) Uninstall Panel\n"
-  printf " 14) Disable Domain Lock / Reset to IP Access\n"
+  printf "  1) Show Panel URL & Access Info\n"
+  printf "  2) Install / Update\n"
+  printf "  3) Change Installed Version\n"
+  printf "  4) Change Panel Port\n"
+  printf "  5) Change Sub Link Port\n"
+  printf "  6) Obtain SSL Certificate for Panel Domain\n"
+  printf "  7) Set Panel Domain\n"
+  printf "  8) Set Sub Link Domain\n"
+  printf "  9) Change Admin Username & Password\n"
+  printf " 10) Change Database Engine (SQLite <-> PostgreSQL)\n"
+  printf " 11) Start / Stop Panel\n"
+  printf " 12) Restart Panel\n"
+  printf " 13) Debugger\n"
+  printf " 14) Uninstall Panel\n"
+  printf " 15) Disable Domain Lock / Reset to IP Access\n"
   printf "  0) Exit\n"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
 }
@@ -495,22 +544,23 @@ main() {
   require_root
   while true; do
     show_menu
-    read -r -p "Select an option [0-14]: " choice || exit 0
+    read -r -p "Select an option [0-15]: " choice || exit 0
     case "${choice}" in
-      1) option_install_update ;;
-      2) option_change_version ;;
-      3) option_change_panel_port ;;
-      4) option_change_sub_port ;;
-      5) option_obtain_ssl ;;
-      6) option_set_panel_domain ;;
-      7) option_set_sub_domain ;;
-      8) option_reset_admin ;;
-      9) option_change_database ;;
-      10) option_toggle_service ;;
-      11) option_restart_service ;;
-      12) option_debugger ;;
-      13) option_uninstall ;;
-      14) option_disable_domain_lock ;;
+      1) option_show_info ;;
+      2) option_install_update ;;
+      3) option_change_version ;;
+      4) option_change_panel_port ;;
+      5) option_change_sub_port ;;
+      6) option_obtain_ssl ;;
+      7) option_set_panel_domain ;;
+      8) option_set_sub_domain ;;
+      9) option_reset_admin ;;
+      10) option_change_database ;;
+      11) option_toggle_service ;;
+      12) option_restart_service ;;
+      13) option_debugger ;;
+      14) option_uninstall ;;
+      15) option_disable_domain_lock ;;
       0) exit 0 ;;
       *) log_warn "Invalid choice." ;;
     esac

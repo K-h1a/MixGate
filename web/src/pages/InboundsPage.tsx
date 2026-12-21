@@ -14,6 +14,7 @@ import {
   Pencil,
   Plus,
   Radio,
+  RefreshCw,
   Send,
   Shield,
   Shuffle,
@@ -28,7 +29,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
-import { cn } from '../lib/utils';
+import { cn, formatBytes } from '../lib/utils';
 import {
   canAcceptProxyProtocol,
   canEnableReality,
@@ -212,11 +213,13 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
   const [category, setCategory] = useState<ProtoCategory>('xray');
   const [nodeId, setNodeId] = useState('');
   const [tag, setTag] = useState('');
+  const [remark, setRemark] = useState('');
   const [protocol, setProtocol] = useState<InboundProtocol>('vless');
   const [listenIp, setListenIp] = useState('');
   const [listenPort, setListenPort] = useState('443');
   const [totalFlowGB, setTotalFlowGB] = useState('0');
   const [expiryDate, setExpiryDate] = useState('');
+  const [trafficReset, setTrafficReset] = useState('never');
   const [enabled, setEnabled] = useState(true);
 
   const [wgIface, setWgIface] = useState('wg0');
@@ -353,6 +356,11 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
 
   const deleteMutation = useMutation({
     mutationFn: api.deleteInbound,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['inbounds'] }),
+  });
+
+  const resetTrafficMutation = useMutation({
+    mutationFn: api.resetInboundTraffic,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['inbounds'] }),
   });
 
@@ -593,12 +601,14 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
     const firstNode = (nodesQuery.data?.nodes ?? []).find((n) => n.node_role !== 'mixel');
     setNodeId(firstNode ? String(firstNode.id) : '');
     setTag('');
+    setRemark('');
     setCategory('xray');
     setProtocol('vless');
     setListenIp('');
     setListenPort('443');
     setTotalFlowGB('0');
     setExpiryDate('');
+    setTrafficReset('never');
     setEnabled(true);
     setNetwork('raw');
     setSecurity('reality');
@@ -641,9 +651,11 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
     setActiveTab('basic');
     setNodeId(String(inb.node_id));
     setTag(inb.tag);
+    setRemark(inb.remark ?? '');
     setProtocol(inb.protocol);
     setCategory(categoryForProtocol(inb.protocol));
     setListenPort(String(inb.listen_port));
+    setTrafficReset(inb.traffic_reset || 'never');
     setEnabled(inb.enabled);
 
     let p: Record<string, any> = {};
@@ -654,8 +666,13 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
     }
 
     setListenIp(String(p.listen_ip ?? ''));
-    setTotalFlowGB(String(p.total_flow_gb ?? 0));
-    setExpiryDate(String(p.expiry_date ?? ''));
+    const gbFromCol = inb.total_bytes && inb.total_bytes > 0 ? Number((inb.total_bytes / (1024 * 1024 * 1024)).toFixed(2)) : Number(p.total_flow_gb ?? 0);
+    setTotalFlowGB(String(gbFromCol));
+    if (inb.expiry_time && inb.expiry_time > 0) {
+      setExpiryDate(new Date(inb.expiry_time * 1000).toISOString().slice(0, 10));
+    } else {
+      setExpiryDate(String(p.expiry_date ?? ''));
+    }
 
     setWgIface(String(p.interface_name ?? 'wg0'));
     setWgCidr(String(p.address_cidr ?? '10.66.66.1/24'));
@@ -1009,15 +1026,28 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       return;
     }
     const settings = buildSettingsObject();
+    const gbNum = Number(totalFlowGB);
+    const totalBytesVal = Number.isFinite(gbNum) && gbNum > 0 ? Math.round(gbNum * 1024 * 1024 * 1024) : 0;
+    let expiryUnix = 0;
+    if (expiryDate.trim()) {
+      const parsed = Date.parse(expiryDate.trim() + 'T23:59:59Z');
+      if (!Number.isNaN(parsed) && parsed > 0) {
+        expiryUnix = Math.floor(parsed / 1000);
+      }
+    }
     if (editing) {
       updateMutation.mutate({
         id: editing.id,
         payload: {
           tag: tag.trim(),
+          remark: remark.trim(),
           protocol,
           listen_port: Number(listenPort),
           settings,
           accept_proxy_protocol: acceptProxyProto,
+          total_bytes: totalBytesVal,
+          expiry_time: expiryUnix,
+          traffic_reset: trafficReset,
           enabled,
         },
       });
@@ -1025,10 +1055,14 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       createMutation.mutate({
         node_id: Number(nodeId),
         tag: tag.trim(),
+        remark: remark.trim(),
         protocol,
         listen_port: Number(listenPort),
         settings,
         accept_proxy_protocol: acceptProxyProto,
+        total_bytes: totalBytesVal,
+        expiry_time: expiryUnix,
+        traffic_reset: trafficReset,
         enabled,
       });
     }
@@ -1137,19 +1171,31 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
           <table className="w-full text-start text-xs">
             <thead>
               <tr className="h-9 border-b border-hairline bg-inset text-[11px] font-medium uppercase tracking-wider text-inkMuted">
-                <th className="px-4 text-start">{lang === 'fa' ? 'تگ' : 'Tag'}</th>
+                <th className="px-4 text-start">{lang === 'fa' ? 'نام / تگ' : 'Name / Tag'}</th>
                 <th className="px-4 text-start">{lang === 'fa' ? 'سرور' : 'Node'}</th>
                 <th className="px-4 text-start">{lang === 'fa' ? 'پروتکل' : 'Protocol'}</th>
                 <th className="px-4 text-start">{lang === 'fa' ? 'پورت' : 'Port'}</th>
+                <th className="px-4 text-start">{lang === 'fa' ? 'ترافیک' : 'Traffic'}</th>
                 <th className="px-4 text-start">{t.inbounds.clientsCount}</th>
                 <th className="px-4 text-start">{lang === 'fa' ? 'وضعیت' : 'Status'}</th>
                 <th className="px-4 text-end">{lang === 'fa' ? 'عملیات' : 'Actions'}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-hairline">
-              {inbounds.map((inb) => (
+              {inbounds.map((inb) => {
+                const used = inb.used_bytes ?? 0;
+                const total = inb.total_bytes ?? 0;
+                const depleted = total > 0 && used >= total;
+                const expired = Boolean(inb.expiry_time && inb.expiry_time > 0 && Date.now() / 1000 >= inb.expiry_time);
+                const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+                return (
                 <tr key={inb.id} className="h-12 transition-colors hover:bg-subtle/50">
-                  <td className="px-4 font-medium text-ink">{inb.tag}</td>
+                  <td className="px-4">
+                    <div className="font-medium text-ink">{inb.remark || inb.tag}</div>
+                    {inb.remark && inb.remark !== inb.tag && (
+                      <div dir="ltr" className="font-mono text-[10px] text-inkMuted">{inb.tag}</div>
+                    )}
+                  </td>
                   <td className="px-4 text-inkSecondary">{inb.node_name}</td>
                   <td className="px-4">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -1164,10 +1210,31 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
                       :{inb.listen_port}
                     </span>
                   </td>
+                  <td className="px-4">
+                    <div className="min-w-[110px] space-y-1">
+                      <div dir="ltr" className="font-mono text-[11px] text-inkSecondary">
+                        {formatBytes(used)} / {total > 0 ? formatBytes(total) : '∞'}
+                      </div>
+                      {total > 0 && (
+                        <div className="h-1.5 w-24 overflow-hidden rounded-full bg-hairline">
+                          <div
+                            className={`h-full rounded-full ${depleted ? 'bg-bad' : pct >= 80 ? 'bg-warn' : 'bg-accent'}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </td>
                   <td className="px-4 font-mono text-inkSecondary">{inb.client_count}</td>
                   <td className="px-4">
-                    <Badge tone={inb.enabled ? 'emerald' : 'neutral'} dot>
-                      {inb.enabled ? t.active : t.disabled}
+                    <Badge tone={!inb.enabled ? 'neutral' : depleted || expired ? 'rose' : 'emerald'} dot>
+                      {!inb.enabled
+                        ? t.disabled
+                        : depleted
+                          ? lang === 'fa' ? 'تمام‌شده' : 'Depleted'
+                          : expired
+                            ? lang === 'fa' ? 'منقضی' : 'Expired'
+                            : t.active}
                     </Badge>
                   </td>
                   <td className="px-4">
@@ -1185,6 +1252,19 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
                       )}
                       {canManage && (
                         <>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 w-7 p-0"
+                            title={lang === 'fa' ? 'صفر کردن ترافیک' : 'Reset Traffic'}
+                            onClick={() => {
+                              if (window.confirm(lang === 'fa' ? `ترافیک اینباند (${inb.remark || inb.tag}) صفر شود؟` : `Reset traffic for inbound (${inb.remark || inb.tag})?`)) {
+                                resetTrafficMutation.mutate(inb.id);
+                              }
+                            }}
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          </Button>
                           <Button
                             size="sm"
                             variant="ghost"
@@ -1212,7 +1292,8 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
               {inbounds.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-4 py-10 text-center text-xs text-inkMuted">
@@ -1443,6 +1524,28 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {lang === 'fa' ? 'نام نمایشی / ریمارک (با پشتیبانی ایموجی)' : 'Display Remark (Emoji Supported)'}
+                  </label>
+                  <Input
+                    value={remark}
+                    onChange={(e) => setRemark(e.target.value)}
+                    placeholder={lang === 'fa' ? '🇩🇪 آلمان ریلتی' : '🇩🇪 Germany Reality'}
+                  />
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {['🇩🇪', '🇳🇱', '🇺🇸', '🇫🇷', '🇫🇮', '🇹🇷', '🇬🇧', '🇸🇬', '⚡', '🚀', '🛡️', '🔥'].map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => setRemark((prev) => (prev ? `${em} ${prev}` : `${em} `))}
+                        className="rounded border border-hairline bg-subtle px-1.5 py-0.5 text-xs hover:border-hairlineHover"
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
                     {t.inbounds.listenIp}
                   </label>
                   <Input
@@ -1479,29 +1582,40 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
                     </Button>
                   </div>
                 </div>
-                {isXrayProto && (
-                  <>
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                        {t.inbounds.totalFlow}
-                      </label>
-                      <UnitInput
-                        unit="GB"
-                        type="number"
-                        min={0}
-                        step="0.5"
-                        value={totalFlowGB}
-                        onChange={(e) => setTotalFlowGB(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-xs font-medium text-inkSecondary">
-                        {t.inbounds.expiryDate}
-                      </label>
-                      <DateDurationPicker value={expiryDate} onChange={setExpiryDate} />
-                    </div>
-                  </>
-                )}
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.inbounds.totalFlow}
+                  </label>
+                  <UnitInput
+                    unit="GB"
+                    type="number"
+                    min={0}
+                    step="0.5"
+                    value={totalFlowGB}
+                    onChange={(e) => setTotalFlowGB(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.inbounds.expiryDate}
+                  </label>
+                  <DateDurationPicker value={expiryDate} onChange={setExpiryDate} />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {lang === 'fa' ? 'زمان‌بندی ریست ترافیک' : 'Traffic Reset Schedule'}
+                  </label>
+                  <Select
+                    value={trafficReset}
+                    onChange={setTrafficReset}
+                    options={[
+                      { value: 'never', label: lang === 'fa' ? 'هرگز' : 'Never' },
+                      { value: 'daily', label: lang === 'fa' ? 'روزانه' : 'Daily' },
+                      { value: 'weekly', label: lang === 'fa' ? 'هفتگی' : 'Weekly' },
+                      { value: 'monthly', label: lang === 'fa' ? 'ماهانه' : 'Monthly' },
+                    ]}
+                  />
+                </div>
               </div>
 
               <div className="pt-1">

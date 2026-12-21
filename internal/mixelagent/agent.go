@@ -488,14 +488,38 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			go a.handleSelfUpdate(ctx, upReq, sendEnvelope)
 
 		case agenthub.TypeRestartEngine:
-			go func(seq int64) {
+			var restReq agenthub.RestartEnginePayload
+			_ = json.Unmarshal(env.Payload, &restReq)
+			engineTarget := strings.ToLower(strings.TrimSpace(restReq.Engine))
+			go func(seq int64, target string) {
 				defer func() {
 					if rec := recover(); rec != nil {
 						a.recordError(fmt.Sprintf("restart engine panic recovered: %v", rec))
 					}
 				}()
+				if target == "agent" {
+					ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
+						Version: seq,
+						Success: true,
+						Message: "mixel agent restarting",
+					})
+					_ = sendEnvelope(agenthub.Envelope{
+						Type:    agenthub.TypeSyncAck,
+						Seq:     seq,
+						Payload: ackRaw,
+					})
+					time.Sleep(200 * time.Millisecond)
+					a.Stop()
+					if a.exitFn != nil {
+						a.exitFn(0)
+					}
+					return
+				}
 				a.tunnelMgr.StopAll()
-				_ = a.tunnelMgr.LoadPersistedState()
+				if err := a.tunnelMgr.LoadPersistedState(); err != nil {
+					a.recordError("restart tunnel reload: " + err.Error())
+				}
+				a.tunnelMgr.ProbeNow(ctx)
 				ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
 					Version: seq,
 					Success: true,
@@ -506,7 +530,8 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 					Seq:     seq,
 					Payload: ackRaw,
 				})
-			}(env.Seq)
+				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+			}(env.Seq, engineTarget)
 		}
 	}
 }

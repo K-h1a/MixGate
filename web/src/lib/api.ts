@@ -241,6 +241,8 @@ export const api = {
     antiban_block_private?: boolean;
     antiban_block_bittorrent?: boolean;
     antiban_block_abuse_ports?: boolean;
+    remark_model?: string;
+    remark_preset?: string;
   }) =>
     request<{ settings: PanelSettings; public_ip?: string }>('/api/settings', {
       method: 'PUT',
@@ -395,10 +397,14 @@ export const api = {
   createInbound: (payload: {
     node_id: number;
     tag: string;
+    remark?: string;
     protocol: InboundProtocol;
     listen_port: number;
     settings: Record<string, unknown>;
     accept_proxy_protocol?: boolean;
+    total_bytes?: number;
+    expiry_time?: number;
+    traffic_reset?: string;
     enabled: boolean;
   }) =>
     request<{ inbound: Inbound }>('/api/inbounds', {
@@ -410,16 +416,25 @@ export const api = {
     id: number,
     payload: {
       tag?: string;
+      remark?: string;
       protocol?: InboundProtocol;
       listen_port?: number;
       settings?: Record<string, unknown>;
       accept_proxy_protocol?: boolean;
+      total_bytes?: number;
+      expiry_time?: number;
+      traffic_reset?: string;
       enabled?: boolean;
     },
   ) =>
     request<{ inbound: Inbound }>(`/api/inbounds/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+
+  resetInboundTraffic: (id: number) =>
+    request<{ inbound: Inbound }>(`/api/inbounds/${id}/reset-traffic`, {
+      method: 'POST',
     }),
 
   deleteInbound: (id: number) =>

@@ -1,6 +1,9 @@
 ﻿package models
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 const (
 	RoleSuperAdmin = "super_admin"
@@ -267,20 +270,48 @@ type Tunnel struct {
 }
 
 type Inbound struct {
-	ID           int64     `json:"id"`
-	NodeID       int64     `json:"node_id"`
-	NodeName     string    `json:"node_name,omitempty"`
-	NodeHost     string    `json:"node_host,omitempty"`
-	Tag          string    `json:"tag"`
-	Protocol     string    `json:"protocol"`
-	Engine       string    `json:"engine"`
-	ListenPort   int       `json:"listen_port"`
-	SettingsEnc  string    `json:"-"`
+	ID                  int64     `json:"id"`
+	NodeID              int64     `json:"node_id"`
+	NodeName            string    `json:"node_name,omitempty"`
+	NodeHost            string    `json:"node_host,omitempty"`
+	Tag                 string    `json:"tag"`
+	Remark              string    `json:"remark"`
+	Protocol            string    `json:"protocol"`
+	Engine              string    `json:"engine"`
+	ListenPort          int       `json:"listen_port"`
+	SettingsEnc         string    `json:"-"`
 	SettingsJSON        string    `json:"settings_json"`
 	AcceptProxyProtocol bool      `json:"accept_proxy_protocol"`
+	TotalBytes          int64     `json:"total_bytes"`
+	UsedBytes           int64     `json:"used_bytes"`
+	ExpiryTime          int64     `json:"expiry_time"`
+	TrafficReset        string    `json:"traffic_reset"`
+	LastResetAt         int64     `json:"last_reset_at"`
 	ClientCount         int64     `json:"client_count"`
-	Enabled      bool      `json:"enabled"`
-	CreatedAt    time.Time `json:"created_at"`
+	Enabled             bool      `json:"enabled"`
+	CreatedAt           time.Time `json:"created_at"`
+}
+
+func (inb *Inbound) DisplayRemark() string {
+	if inb == nil {
+		return ""
+	}
+	if r := strings.TrimSpace(inb.Remark); r != "" {
+		return r
+	}
+	return strings.TrimSpace(inb.Tag)
+}
+
+func (inb *Inbound) IsDepleted() bool {
+	return inb != nil && inb.TotalBytes > 0 && inb.UsedBytes >= inb.TotalBytes
+}
+
+func (inb *Inbound) IsExpired(now time.Time) bool {
+	return inb != nil && inb.ExpiryTime > 0 && now.Unix() >= inb.ExpiryTime
+}
+
+func (inb *Inbound) QuotaActive(now time.Time) bool {
+	return inb != nil && inb.Enabled && !inb.IsDepleted() && !inb.IsExpired(now)
 }
 
 type InboundHost struct {
@@ -509,6 +540,8 @@ type PanelSettings struct {
 	AntiBanBlockPrivate      bool   `json:"antiban_block_private"`
 	AntiBanBlockBitTorrent   bool   `json:"antiban_block_bittorrent"`
 	AntiBanBlockAbusePorts   bool   `json:"antiban_block_abuse_ports"`
+	RemarkModel              string `json:"remark_model"`
+	RemarkPreset             string `json:"remark_preset"`
 }
 
 const (

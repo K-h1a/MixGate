@@ -25,6 +25,7 @@ import (
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
 	"mixgate/internal/models"
+	"mixgate/internal/nginxmgr"
 	"mixgate/internal/nodeagent"
 	"mixgate/internal/pki"
 	"mixgate/internal/subserver"
@@ -273,9 +274,14 @@ func findSuperAdmin(ctx context.Context, store *database.Store) (*models.Admin, 
 func resolvePanelDisplayURL(ctx context.Context, store *database.Store, cfg *config.Config, customPath string) string {
 	useTLS := subserver.TLSEnabled(ctx, store, cfg)
 	panelDomain := strings.TrimSpace(store.GetSettingOrDefault(ctx, "panel_domain", cfg.PanelDomain))
+	nginxHTTPS := nginxmgr.HasActiveHTTPSForDomain(panelDomain)
 	host := panelDomain
 	scheme := "http"
-	if useTLS && panelDomain != "" {
+	port := cfg.PanelPort
+	if nginxHTTPS {
+		scheme = "https"
+		port = 443
+	} else if useTLS {
 		scheme = "https"
 	}
 	if host == "" {
@@ -287,10 +293,10 @@ func resolvePanelDisplayURL(ctx context.Context, store *database.Store, cfg *con
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		host = "[" + host + "]"
 	}
-	if (scheme == "http" && cfg.PanelPort == 80) || (scheme == "https" && cfg.PanelPort == 443) {
+	if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
 		return fmt.Sprintf("%s://%s%s", scheme, host, customPath)
 	}
-	return fmt.Sprintf("%s://%s:%d%s", scheme, host, cfg.PanelPort, customPath)
+	return fmt.Sprintf("%s://%s:%d%s", scheme, host, port, customPath)
 }
 
 func cliResetAdmin(cfg *config.Config, args []string, stdout io.Writer) error {
@@ -393,18 +399,38 @@ func cliShowInfo(cfg *config.Config, stdout io.Writer) error {
 	panelURL := resolvePanelDisplayURL(ctx, store, cfg, super.CustomPath)
 	subURL := subserver.BaseURL(ctx, store, cfg)
 	tlsMode := store.GetSettingOrDefault(ctx, "ssl_mode", "none")
+	serviceStatus := "stopped"
+	if probeLocalTCPPort(cfg.PanelPort) == "listening" {
+		serviceStatus = "running"
+	}
+	sslSummary := tlsMode
+	if tlsMode != "none" {
+		tlsMgr := tlsmgr.New(store, cfg.DataDir)
+		statuses := tlsMgr.Status(ctx)
+		if len(statuses) > 0 {
+			st := statuses[0]
+			if st.Active {
+				sslSummary = fmt.Sprintf("%s (active, %d days left, issuer=%s)", tlsMode, st.DaysLeft, st.Issuer)
+			} else if st.Error != "" {
+				sslSummary = fmt.Sprintf("%s (error: %s)", tlsMode, st.Error)
+			} else {
+				sslSummary = fmt.Sprintf("%s (inactive)", tlsMode)
+			}
+		}
+	}
 
-	_, _ = fmt.Fprintf(stdout, "Version     : %s\n", version.Version)
-	_, _ = fmt.Fprintf(stdout, "DB Engine   : %s\n", store.Engine())
-	_, _ = fmt.Fprintf(stdout, "Panel URL   : %s\n", panelURL)
-	_, _ = fmt.Fprintf(stdout, "Secret Path : %s\n", super.CustomPath)
-	_, _ = fmt.Fprintf(stdout, "Sub URL     : %s\n", subURL)
-	_, _ = fmt.Fprintf(stdout, "Panel Port  : %d\n", cfg.PanelPort)
-	_, _ = fmt.Fprintf(stdout, "Sub Port    : %d\n", cfg.SubPort)
-	_, _ = fmt.Fprintf(stdout, "Control Port: %d\n", cfg.ControlPort)
-	_, _ = fmt.Fprintf(stdout, "TLS Mode    : %s\n", tlsMode)
-	_, _ = fmt.Fprintf(stdout, "Super Admin : %s\n", super.Username)
-	_, _ = fmt.Fprintf(stdout, "2FA Enabled : %v\n", super.TOTPEnabled)
+	_, _ = fmt.Fprintf(stdout, "Version       : %s\n", version.Version)
+	_, _ = fmt.Fprintf(stdout, "Panel URL     : %s\n", panelURL)
+	_, _ = fmt.Fprintf(stdout, "Secret Path   : %s\n", super.CustomPath)
+	_, _ = fmt.Fprintf(stdout, "Sub URL       : %s\n", subURL)
+	_, _ = fmt.Fprintf(stdout, "Super Admin   : %s\n", super.Username)
+	_, _ = fmt.Fprintf(stdout, "2FA Enabled   : %v\n", super.TOTPEnabled)
+	_, _ = fmt.Fprintf(stdout, "Panel Port    : %d\n", cfg.PanelPort)
+	_, _ = fmt.Fprintf(stdout, "Sub Port      : %d\n", cfg.SubPort)
+	_, _ = fmt.Fprintf(stdout, "Control Port  : %d\n", cfg.ControlPort)
+	_, _ = fmt.Fprintf(stdout, "DB Engine     : %s\n", store.Engine())
+	_, _ = fmt.Fprintf(stdout, "Service Status: %s\n", serviceStatus)
+	_, _ = fmt.Fprintf(stdout, "SSL Status    : %s\n", sslSummary)
 	return nil
 }
 

@@ -60,6 +60,8 @@ type updateSettingsRequest struct {
 	AntiBanBlockPrivate      *bool   `json:"antiban_block_private"`
 	AntiBanBlockBitTorrent   *bool   `json:"antiban_block_bittorrent"`
 	AntiBanBlockAbusePorts   *bool   `json:"antiban_block_abuse_ports"`
+	RemarkModel              *string `json:"remark_model"`
+	RemarkPreset             *string `json:"remark_preset"`
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +91,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	antiBanPrivate := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "antiban_block_private", "true"), "false")
 	antiBanTorrent := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "antiban_block_bittorrent", "true"), "false")
 	antiBanPorts := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "antiban_block_abuse_ports", "true"), "false")
+	remarkModel := NormalizeRemarkModel(s.store.GetSettingOrDefault(ctx, "remark_model", DefaultRemarkModel))
+	remarkPreset := strings.TrimSpace(s.store.GetSettingOrDefault(ctx, "remark_preset", DefaultRemarkPreset))
+	if remarkPreset == "" {
+		remarkPreset = DefaultRemarkPreset
+	}
 
 	panelPort, err := strconv.Atoi(panelPortStr)
 	if err != nil || panelPort <= 0 {
@@ -126,6 +133,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		AntiBanBlockPrivate:      antiBanPrivate,
 		AntiBanBlockBitTorrent:   antiBanTorrent,
 		AntiBanBlockAbusePorts:   antiBanPorts,
+		RemarkModel:              remarkModel,
+		RemarkPreset:             remarkPreset,
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -223,6 +232,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if req.AntiBanBlockAbusePorts != nil {
 		updates["antiban_block_abuse_ports"] = strconv.FormatBool(*req.AntiBanBlockAbusePorts)
 		needNodeSync = true
+	}
+	if req.RemarkModel != nil {
+		updates["remark_model"] = NormalizeRemarkModel(*req.RemarkModel)
+	}
+	if req.RemarkPreset != nil {
+		preset := strings.TrimSpace(*req.RemarkPreset)
+		if preset == "" {
+			preset = DefaultRemarkPreset
+		}
+		updates["remark_preset"] = preset
 	}
 
 	for key, val := range updates {

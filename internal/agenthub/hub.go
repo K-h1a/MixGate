@@ -1005,6 +1005,8 @@ func (h *Hub) PushSyncState(ctx context.Context, nodeID int64) error {
 }
 
 func (h *Hub) BuildSyncState(ctx context.Context, nodeID int64) (*SyncStatePayload, error) {
+	now := time.Now().UTC()
+	_, _ = h.store.MaybeResetDueInbounds(ctx, now)
 	inbounds, err := h.store.ListInbounds(ctx, nodeID)
 	if err != nil {
 		return nil, err
@@ -1014,24 +1016,29 @@ func (h *Hub) BuildSyncState(ctx context.Context, nodeID int64) (*SyncStatePaylo
 		if !inb.Enabled {
 			continue
 		}
-		clients, err := h.store.ListActiveClientsByInbound(ctx, inb.ID)
-		if err != nil {
-			return nil, err
-		}
-		syncClients := make([]SyncClient, 0, len(clients))
-		for _, cl := range clients {
-			cfgRaw := json.RawMessage(cl.ConfigJSON)
-			if len(cfgRaw) == 0 {
-				cfgRaw = json.RawMessage("{}")
+		var syncClients []SyncClient
+		if inb.QuotaActive(now) {
+			clients, err := h.store.ListActiveClientsByInbound(ctx, inb.ID)
+			if err != nil {
+				return nil, err
 			}
-			syncClients = append(syncClients, SyncClient{
-				ClientID:    cl.ID,
-				AdminID:     cl.AdminID,
-				EmailOrName: cl.EmailOrName,
-				Enabled:     cl.Enabled,
-				MaxDevices:  cl.MaxDevices,
-				Config:      cfgRaw,
-			})
+			syncClients = make([]SyncClient, 0, len(clients))
+			for _, cl := range clients {
+				cfgRaw := json.RawMessage(cl.ConfigJSON)
+				if len(cfgRaw) == 0 {
+					cfgRaw = json.RawMessage("{}")
+				}
+				syncClients = append(syncClients, SyncClient{
+					ClientID:    cl.ID,
+					AdminID:     cl.AdminID,
+					EmailOrName: cl.EmailOrName,
+					Enabled:     cl.Enabled,
+					MaxDevices:  cl.MaxDevices,
+					Config:      cfgRaw,
+				})
+			}
+		} else {
+			syncClients = []SyncClient{}
 		}
 		settingsRaw := json.RawMessage(inb.SettingsJSON)
 		if len(settingsRaw) == 0 {
@@ -1369,7 +1376,7 @@ func (h *Hub) recordClusterMetrics(nodeID int64, rxRate, txRate int64, tcpConns,
 	}
 
 	var totalRx, totalTx int64
-	var totalTCP, totalUDP, totalOnline int
+	var totalTCP, totalUDP int
 	for id, m := range h.nodeMetrics {
 		if now.Sub(m.UpdatedAt) > 2*time.Minute {
 			delete(h.nodeMetrics, id)
@@ -1379,7 +1386,13 @@ func (h *Hub) recordClusterMetrics(nodeID int64, rxRate, txRate int64, tcpConns,
 		totalTx += m.TxRate
 		totalTCP += m.TCPConnections
 		totalUDP += m.UDPConnections
-		totalOnline += m.OnlineClients
+	}
+
+	totalOnline := h.TotalOnlineClients()
+	if totalOnline == 0 {
+		for _, m := range h.nodeMetrics {
+			totalOnline += m.OnlineClients
+		}
 	}
 
 	pt := models.TrafficPoint{
@@ -1455,6 +1468,8 @@ func (h *Hub) RecordClientOnline(nodeID int64, nodeName string, clientID int64, 
 	if !online {
 		cleanIPs = nil
 		cnt = 0
+	} else if cnt == 0 {
+		cnt = 1
 	}
 
 	h.clientOnlineMu.Lock()
@@ -1533,6 +1548,68 @@ func aggregateClientOnlineLocked(byNode map[int64]clientNodeOnlineEntry, now tim
 	return mergedIPs, totalCount, ipNodes
 }
 
+func (h *Hub) OnlineCountByNode() map[int64]int {
+	now := time.Now().UTC()
+	h.clientOnlineMu.Lock()
+	defer h.clientOnlineMu.Unlock()
+	counts := make(map[int64]int)
+	for cid, byNode := range h.clientOnlineByNode {
+		for nid, entry := range byNode {
+			if now.Sub(entry.UpdatedAt) > 90*time.Second {
+				delete(byNode, nid)
+				continue
+			}
+			if len(entry.IPs) > 0 || entry.DeviceCount > 0 {
+				counts[nid]++
+			}
+		}
+		if len(byNode) == 0 {
+			delete(h.clientOnlineByNode, cid)
+		}
+	}
+	return counts
+}
+
+func (h *Hub) OnlineCountForNode(nodeID int64) int {
+	return h.OnlineCountByNode()[nodeID]
+}
+
+func (h *Hub) TotalOnlineClients() int {
+	now := time.Now().UTC()
+	h.clientOnlineMu.Lock()
+	defer h.clientOnlineMu.Unlock()
+	total := 0
+	for cid, byNode := range h.clientOnlineByNode {
+		online := false
+		for nid, entry := range byNode {
+			if now.Sub(entry.UpdatedAt) > 90*time.Second {
+				delete(byNode, nid)
+				continue
+			}
+			if len(entry.IPs) > 0 || entry.DeviceCount > 0 {
+				online = true
+			}
+		}
+		if len(byNode) == 0 {
+			delete(h.clientOnlineByNode, cid)
+			continue
+		}
+		if online {
+			total++
+		}
+	}
+	return total
+}
+
+func (h *Hub) EnrichNodesWithOnlineState(nodes []models.Node) {
+	counts := h.OnlineCountByNode()
+	for i := range nodes {
+		if c, ok := counts[nodes[i].ID]; ok {
+			nodes[i].ActiveClients = c
+		}
+	}
+}
+
 func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPayload) {
 	if strings.TrimSpace(hb.AgentArch) != "" {
 		h.mu.Lock()
@@ -1556,22 +1633,6 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 		delete(h.updateTrackers, nodeID)
 		h.updateMu.Unlock()
 	}
-
-	h.recordClusterMetrics(nodeID, hb.NetRxRate, hb.NetTxRate, hb.TCPConnections, hb.UDPConnections, hb.ActiveConnections)
-
-	_ = h.store.UpdateNodeTelemetryFull(
-		ctx,
-		nodeID,
-		hb.AgentVersion,
-		hb.CPUUsage,
-		hb.RAMUsage,
-		hb.DiskUsage,
-		hb.NetRxRate,
-		hb.NetTxRate,
-		hb.ActiveConnections,
-		hb.EngineStatus,
-		hb.Errors,
-	)
 
 	nodeName := ""
 	if n, nErr := h.store.GetNodeByID(ctx, nodeID); nErr == nil && n != nil {
@@ -1619,6 +1680,11 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 				_ = h.store.SetClientThrottled(ctx, cl.ID, false)
 			}
 		}
+		if stat.InboundID > 0 && (stat.RxBytes > 0 || stat.TxBytes > 0) {
+			if inb, iErr := h.store.GetInboundByID(ctx, stat.InboundID); iErr == nil && inb != nil && !inb.QuotaActive(time.Now().UTC()) {
+				nodesToResync[nodeID] = true
+			}
+		}
 		if autoDisabled {
 			nodesToResync[nodeID] = true
 			if nIDs, nErr := h.store.ListNodeIDsForClient(ctx, stat.ClientID); nErr == nil {
@@ -1648,6 +1714,27 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 			}
 		}
 	}
+
+	effectiveNodeOnline := h.OnlineCountForNode(nodeID)
+	if len(hb.PeerStats) == 0 && hb.ActiveConnections > effectiveNodeOnline {
+		effectiveNodeOnline = hb.ActiveConnections
+	}
+
+	h.recordClusterMetrics(nodeID, hb.NetRxRate, hb.NetTxRate, hb.TCPConnections, hb.UDPConnections, effectiveNodeOnline)
+
+	_ = h.store.UpdateNodeTelemetryFull(
+		ctx,
+		nodeID,
+		hb.AgentVersion,
+		hb.CPUUsage,
+		hb.RAMUsage,
+		hb.DiskUsage,
+		hb.NetRxRate,
+		hb.NetTxRate,
+		effectiveNodeOnline,
+		hb.EngineStatus,
+		hb.Errors,
+	)
 
 	for _, flap := range hb.FlappingEvents {
 		_ = h.store.RecordClientFlapping(ctx, flap.ClientID, true)

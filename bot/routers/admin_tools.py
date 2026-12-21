@@ -1,0 +1,3106 @@
+"""
+routers/admin_tools.py
+----------------------
+ابزارهای مدیریت پنل ادمین: همگام‌سازی کانفیگ‌ها، مدیریت بکاپ‌ها،
+بررسی لاگ‌ها و کاهش/ریست دستی موجودی کاربران
+"""
+
+import os
+import re
+import glob
+import json
+import time
+import html
+import shutil
+import asyncio
+import logging
+import unicodedata
+from collections import deque
+from datetime import datetime, timedelta
+from io import BytesIO
+from typing import Optional, List, Dict, Any, Tuple, Union
+
+import aiohttp
+from aiogram import Router, F, Bot
+from aiogram.types import (
+    CallbackQuery,
+    Message,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    BufferedInputFile,
+)
+from aiogram.filters import Command
+from aiogram.enums import ParseMode
+from aiogram.client.default import DefaultBotProperties
+
+from config import (
+    ADMIN_ID,
+    LOG_BOT_TOKEN,
+    LOG_CHANNEL_ID,
+    SENAI_PANEL_URL,
+    SENAI_PANEL_ENABLED,
+    is_senai_panel_enabled,
+    set_senai_panel_enabled,
+)
+from db_storage import (
+    DATA_DIR,
+    DB_FILES,
+    save_json,
+    load_json,
+    _db_cache,
+    _db_modified,
+    _storage_lock,
+)
+from logging_setup import (
+    LOGS_DIR,
+    cleanup_old_rotated_logs,
+    get_managed_log_files,
+    safe_truncate_log_file,
+)
+from database import (
+    users,
+    orders,
+    chats,
+    referrals,
+    configs_pool,
+    save_all,
+    save_all_async,
+    now_tehran,
+    now_tehran_iso,
+    BLACKLIST,
+    READY_PACKAGES,
+    SHOP_STATUS,
+    TEST_SERVICE_STATUS,
+    USER_TEST_USAGE,
+    feedbacks,
+    add_config_to_pool,
+    update_order,
+)
+from core.save_scheduler import schedule_save, schedule_file_save
+from user_manager import (
+    user_states,
+    get_user,
+    get_admin_id_int,
+    COUPONS,
+    save_coupons,
+    save_coupon_to_user_db,
+    clear_coupon_from_user_db,
+    add_balance,
+    reduce_balance,
+    reset_balance,
+)
+from core.state_stores import (
+    USER_INBOUND_SELECTION,
+)
+from strings import t
+from utils.filters import IsAdmin
+from utils.guards import admin_only
+from utils.helpers import safe_answer, safe_edit_message
+
+logger = logging.getLogger(__name__)
+
+router = Router(name="admin_tools")
+
+ADMIN_ID_INT = get_admin_id_int()
+
+_bot: Optional[Bot] = None
+
+
+def set_bot(b: Bot):
+    global _bot
+    _bot = b
+
+
+def get_bot() -> Optional[Bot]:
+    global _bot
+    if _bot is not None:
+        return _bot
+    try:
+        import main
+        return getattr(main, "bot", None)
+    except Exception:
+        return None
+
+
+class _BotProxy:
+    def __getattr__(self, name):
+        b = get_bot()
+        if b is not None:
+            return getattr(b, name)
+        raise RuntimeError("Bot instance not set")
+
+
+bot = _BotProxy()
+
+
+class _LogSystemProxy:
+    def __bool__(self):
+        try:
+            import main
+            return bool(getattr(main, "log_system", None))
+        except Exception:
+            return False
+
+    def __getattr__(self, name):
+        import main
+        ls = getattr(main, "log_system", None)
+        if ls is not None:
+            return getattr(ls, name)
+        raise AttributeError(name)
+
+
+log_system = _LogSystemProxy()
+
+
+class _UsageStoreProxy:
+    def __getattr__(self, name):
+        import main
+        return getattr(main.usage_store, name)
+
+
+usage_store = _UsageStoreProxy()
+
+
+class CustomLogger:
+    @staticmethod
+    def log_event(*args, **kwargs):
+        import main
+        if hasattr(main, "CustomLogger"):
+            main.CustomLogger.log_event(*args, **kwargs)
+
+
+def format_size(bytes_val):
+    if not isinstance(bytes_val, (int, float)):
+        return "0 B"
+    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+        if bytes_val < 1024.0:
+            return f"{bytes_val:.2f} {unit}"
+        bytes_val /= 1024.0
+    return f"{bytes_val:.2f} PB"
+
+
+def add_message(*args, **kwargs):
+    import main
+    if hasattr(main, "add_message"):
+        return main.add_message(*args, **kwargs)
+
+
+async def close_chat(*args, **kwargs):
+    import main
+    if hasattr(main, "close_chat"):
+        return await main.close_chat(*args, **kwargs)
+
+
+async def test_panel_connection(*args, **kwargs):
+    import main
+    if hasattr(main, "test_panel_connection"):
+        return await main.test_panel_connection(*args, **kwargs)
+    return {}
+
+
+def build_sub_link_from_client(*args, **kwargs):
+    import main
+    if hasattr(main, "build_sub_link_from_client"):
+        return main.build_sub_link_from_client(*args, **kwargs)
+    return ""
+
+
+def _is_support_ticket(chat) -> bool:
+    from routers.support import is_support_ticket
+    return is_support_ticket(chat)
+
+
+def _clear_admin_chat_reply_state(admin_id: int, chat_id: Optional[int] = None) -> None:
+    """پاک‌سازی امن وضعیت پاسخ ادمین به تیکت بدون حذف سایر وضعیت‌ها"""
+    state = user_states.get(admin_id)
+    if not isinstance(state, dict):
+        return
+    if chat_id is not None and str(state.get('chat_id')) != str(chat_id):
+        return
+    state.pop('awaiting_chat_reply', None)
+    state.pop('chat_id', None)
+    if not state:
+        user_states.pop(admin_id, None)
+
+
+def get_active_chats(*args, **kwargs):
+    import main
+    if hasattr(main, "get_active_chats"):
+        items = main.get_active_chats(*args, **kwargs)
+    else:
+        from routers.support import get_active_support_tickets
+        items = get_active_support_tickets()
+    return [c for c in items if isinstance(c, dict) and c.get('status') == 'open' and _is_support_ticket(c)]
+
+
+async def relay_support_message(*args, **kwargs):
+    import main
+    if hasattr(main, "relay_support_message"):
+        return await main.relay_support_message(*args, **kwargs)
+
+
+def format_ticket_user_details(*args, **kwargs):
+    import main
+    if hasattr(main, "format_ticket_user_details"):
+        return main.format_ticket_user_details(*args, **kwargs)
+    return ""
+
+
+from services.panel_api import (
+    xui_login,
+    xui_get_inbounds,
+    xui_get_csrf_token,
+    ensure_sub_base_url,
+    get_sub_base_url,
+    xui_delete_client,
+    invalidate_client_links_cache,
+)
+
+
+def get_valid_orders(*args, **kwargs):
+    import main
+    if hasattr(main, "get_valid_orders"):
+        return main.get_valid_orders(*args, **kwargs)
+    return []
+
+
+def get_available_configs_count(*args, **kwargs):
+    import main
+    if hasattr(main, "get_available_configs_count"):
+        return main.get_available_configs_count(*args, **kwargs)
+    return 0
+
+
+def get_next_order_id(*args, **kwargs):
+    import main
+    if hasattr(main, "get_next_order_id"):
+        return main.get_next_order_id(*args, **kwargs)
+    return 1
+
+
+def get_receipt_status_metadata(*args, **kwargs):
+    import main
+    if hasattr(main, "get_receipt_status_metadata"):
+        return main.get_receipt_status_metadata(*args, **kwargs)
+    return {}
+
+
+async def get_user_info_from_telegram(*args, **kwargs):
+    import main
+    if hasattr(main, "get_user_info_from_telegram"):
+        return await main.get_user_info_from_telegram(*args, **kwargs)
+    return {}
+
+
+async def smart_ping(*args, **kwargs):
+    import main
+    if hasattr(main, "smart_ping"):
+        return await main.smart_ping(*args, **kwargs)
+    return None
+
+
+def get_admin_keyboard(*args, **kwargs):
+    import main
+    if hasattr(main, "get_admin_keyboard"):
+        return main.get_admin_keyboard(*args, **kwargs)
+    return InlineKeyboardMarkup(inline_keyboard=[])
+
+
+@router.callback_query(F.data.startswith("admin_reduce_balance_"))
+@admin_only(answer_on_denied=False)
+async def admin_reduce_balance_cmd(callback: CallbackQuery):
+    """شروع فرآیند کاهش موجودی"""
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    target_id = int(callback.data.split("_")[3])
+    target = get_user(target_id)
+    target_name_raw = target.get('name', f'کاربر_{target_id}')
+    target_name_escaped = html.escape(target_name_raw)
+    
+    user_states[callback.from_user.id] = {
+        'awaiting_manual_balance': True, 
+        'manual_balance_target': target_id,
+        'balance_action': 'reduce'
+    }
+    
+    await callback.message.answer(
+        t('current_balance_for_toman_pl_cb7d8108f9', lang, fa_parts=lambda: (f'{target_name_escaped}', f"{target.get('balance', 0):,}"), en_parts=lambda: (f'{target_name_escaped}', f"{target.get('balance', 0):,}"))
+    )
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("admin_reset_balance_"))
+@admin_only(answer_on_denied=False)
+async def admin_reset_balance_cmd(callback: CallbackQuery):
+    """صفر کردن موجودی کاربر (بدون حذف کانفیگ‌ها)"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    target_id = int(callback.data.split("_")[3])
+    target = get_user(target_id)
+    old_balance = target.get('balance', 0)
+    target_name_raw = target.get('name', f'کاربر_{target_id}')
+    target_name_escaped = html.escape(target_name_raw)
+    text = t('b_confirm_balance_reset_b_us_cd09e0b014', lang, fa_parts=lambda: (f'{target_name_escaped}', f'{target_id}', f'{old_balance:,}'), en_parts=lambda: (f'{target_name_escaped}', f'{target_id}', f'{old_balance:,}'))
+    
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=t('yes_reset_455b80801b', lang),
+                callback_data=f"confirm_reset_balance_{target_id}",
+                style="danger"
+            ),
+            InlineKeyboardButton(
+                text=t('cancel_4197bafba5', lang),
+                callback_data=f"admin_user_{target_id}"
+            )
+        ]
+    ]
+    
+    await callback.message.edit_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
+    
+    await safe_answer(callback)
+
+    
+    
+
+
+
+    
+    
+
+@router.callback_query(F.data.startswith("confirm_reset_balance_"))
+@admin_only(answer_on_denied=False)
+async def confirm_reset_balance(callback: CallbackQuery):
+    """تایید و اجرای صفر کردن موجودی (بدون حذف کانفیگ‌ها)"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    target_id = int(callback.data.split("_")[3])
+    target = get_user(target_id)
+    old_balance = target.get('balance', 0)
+    target_name_raw = target.get('name', f'کاربر_{target_id}')
+    target_name_escaped = html.escape(target_name_raw)
+    new_balance = reset_balance(target_id)
+    target_lang = get_user(target_id).get('lang', 'fa')
+    try:
+        msg = t('your_balance_has_been_reset_a4a3508202', target_lang, fa_parts=lambda: (f'{old_balance:,}', f'{new_balance:,}'), en_parts=lambda: (f'{old_balance:,}', f'{new_balance:,}'))
+        await bot.send_message(target_id, msg)
+    except Exception:
+        pass
+    
+    text = t('balance_reset_for_0_toman_us_4e863ecf06', lang, fa_parts=lambda: (f'{target_name_escaped}', f'{old_balance:,}'), en_parts=lambda: (f'{target_name_escaped}', f'{old_balance:,}'))
+    
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text=t('back_14968ad63f', lang),
+                callback_data=f"admin_user_{target_id}"
+            )]
+        ])
+    )
+    
+    logger.info(f"user balance {target_id} reached zero (configs not deleted)")
+    await callback.answer(t('done_32a21c5da0', lang), show_alert=True)
+
+
+@router.callback_query(F.data == "admin_chats")
+@admin_only(answer_on_denied=False)
+async def admin_chats_list(callback: CallbackQuery):
+    """لیست تیکت‌های پشتیبانی باز در پنل ادمین"""
+    admin_id = callback.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    _clear_admin_chat_reply_state(admin_id)
+
+    RLM = "\u200F" if lang == "fa" else ""
+    active = get_active_chats()
+
+    if not active:
+        text = f"{RLM}{t('no_active_chats_ce00e1bd0b', lang)}\n{RLM}<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=t('refresh_cda5094083', lang), callback_data="admin_chats")],
+            [InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_panel")]
+        ])
+
+        await callback.message.edit_text(text, reply_markup=keyboard)
+        await safe_answer(callback)
+        return
+
+    buttons = []
+    for chat in active:
+        uid = chat.get('user_id')
+        user_rec = users.get(str(uid)) or {}
+        raw_name = str(
+            user_rec.get('name') or (f"کاربر {uid}" if lang == "fa" else f"User {uid}")
+        ).strip()
+        msg_count = len(chat.get('messages') or [])
+        cfg_oid = chat.get('config_order_id')
+        if lang == "fa":
+            label = (
+                f"\u200F🎫 #{chat['id']} · {raw_name[:22]}"
+                + (f" · سفارش #{cfg_oid}" if cfg_oid else "")
+                + f" ({msg_count} پیام)"
+            )
+        else:
+            label = (
+                f"🎫 #{chat['id']} · {raw_name[:22]}"
+                + (f" · Order #{cfg_oid}" if cfg_oid else "")
+                + f" ({msg_count} msg)"
+            )
+        buttons.append([InlineKeyboardButton(
+            text=label[:64],
+            callback_data=f"admin_chat_{chat['id']}",
+        )])
+
+    buttons.append([InlineKeyboardButton(text=t('refresh_cda5094083', lang), callback_data="admin_chats")])
+    buttons.append([InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_panel")])
+
+    text = f"{RLM}🎫 <b>{t('active_chats_2538cb069a', lang)}</b> ({len(active)})\n{RLM}<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
+
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("admin_chat_"))
+@admin_only(answer_on_denied=False)
+async def admin_chat_view(callback: CallbackQuery):
+    """مشاهده و پاسخ به تیکت پشتیبانی - با بررسی بسته بودن"""
+
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    RLM = "\u200F" if lang == "fa" else ""
+    try:
+        chat_id = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.answer(t('active_ticket_not_found_6ed5914747', lang), show_alert=True)
+        return
+
+    chat = chats.get(str(chat_id))
+    if not chat or not _is_support_ticket(chat):
+        await callback.answer(t('active_ticket_not_found_6ed5914747', lang), show_alert=True)
+        return
+
+    if chat.get('status') != 'open':
+        _clear_admin_chat_reply_state(callback.from_user.id, chat_id)
+        user_rec = users.get(str(chat.get('user_id'))) or {}
+        uname_fa = html.escape(str(user_rec.get('name') or 'نامشخص'))
+        uname_en = html.escape(str(user_rec.get('name') or 'Unknown'))
+        closed_at_fa = html.escape(str(chat.get('closed_at') or 'نامشخص'))
+        closed_at_en = html.escape(str(chat.get('closed_at') or 'Unknown'))
+        await callback.message.edit_text(
+            t('this_chat_is_closed_chat_use_c1f021ba6f', lang, fa_parts=lambda: (f'{chat_id}', uname_fa, closed_at_fa), en_parts=lambda: (f'{chat_id}', uname_en, closed_at_en)),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_chats")]
+            ])
+        )
+        await callback.answer()
+        return
+
+    selected_order_id = chat.get('config_order_id')
+    title = "تیکت پشتیبانی" if lang == "fa" else "Support Ticket"
+    conv_header = "گفتگو:" if lang == "fa" else "Conversation:"
+    text = (
+        f"{RLM}🎫 <b>{title} #{chat_id}</b>\n"
+        f"{format_ticket_user_details(chat['user_id'], selected_order_id)}\n\n"
+        f"{RLM}━━━━━━━━━━━━━━━━━━\n{RLM}<b>{conv_header}</b>\n"
+    )
+
+    messages = chat.get('messages') or []
+    if messages:
+        for msg in messages[-8:]:
+            if lang == "fa":
+                sender = "👤 کاربر" if msg.get('sender') == 'user' else "👑 ادمین"
+            else:
+                sender = "👤 User" if msg.get('sender') == 'user' else "👑 Admin"
+            text += f"{RLM}{sender}: {html.escape(str(msg.get('text', ''))[:180])}\n"
+    else:
+        empty_note = "هنوز پیامی ثبت نشده است." if lang == "fa" else "No messages yet."
+        text += f"{RLM}<i>{empty_note}</i>\n"
+
+    user_states[callback.from_user.id] = {'awaiting_chat_reply': True, 'chat_id': chat_id}
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=t('user_profile_and_orders_03211a20d3', lang),
+            callback_data=f"admin_user_{chat['user_id']}",
+        )],
+        [InlineKeyboardButton(text=t('close_chat_8a1d3cb5a7', lang), callback_data=f"close_chat_{chat_id}")],
+        [InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_chats")]
+    ])
+
+    await callback.message.edit_text(text, reply_markup=keyboard)
+
+    await callback.message.answer(t('write_your_message_cancel_to_039426bb3a', lang))
+
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("close_chat_"))
+@admin_only(answer_on_denied=False)
+async def admin_close_chat(callback: CallbackQuery):
+    """بستن تیکت پشتیبانی توسط ادمین"""
+
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    try:
+        chat_id = int(callback.data.split("_")[2])
+    except (ValueError, IndexError):
+        await callback.answer(t('active_ticket_not_found_6ed5914747', lang), show_alert=True)
+        return
+
+    chat = chats.get(str(chat_id))
+    if not chat or not _is_support_ticket(chat) or chat.get('status') != 'open':
+        await callback.answer(t('active_ticket_not_found_6ed5914747', lang), show_alert=True)
+        return
+
+    await close_chat(chat_id, closed_by="admin")
+    _clear_admin_chat_reply_state(callback.from_user.id, chat_id)
+
+    await callback.message.edit_text(t('ticket_has_been_successfully_5a5aa318b8', lang, fa_parts=lambda: (f'{chat_id}',), en_parts=lambda: (f'{chat_id}',)), reply_markup=get_admin_keyboard(lang))
+
+    await safe_answer(callback)
+
+@router.callback_query(F.data == "admin_sync_configs")
+@admin_only(answer_on_denied=False)
+async def admin_sync_configs(callback: CallbackQuery):
+    """همگام‌سازی دستی کانفیگ‌ها (فقط ادمین)"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    await callback.message.edit_text(t('i18n_syncing', lang))
+    stats = await sync_deleted_configs()
+    text = t('b_sync_with_panel_completed_14a0d89142', lang, fa_parts=lambda: (f"{stats.get('approved', 0)}", f"{stats.get('inactive', 0)}", f"{stats.get('deleted', 0)}", f"{stats.get('errors', 0)}", f"{now_tehran().strftime('%Y-%m-%d %H:%M:%S')}"), en_parts=lambda: (f"{stats.get('approved', 0)}", f"{stats.get('inactive', 0)}", f"{stats.get('deleted', 0)}", f"{stats.get('errors', 0)}", f"{now_tehran().strftime('%Y-%m-%d %H:%M:%S')}"))
+    
+    await callback.message.edit_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=t('refresh_025e4ab936', lang), callback_data="admin_sync_configs")],
+            [InlineKeyboardButton(text=t('back_to_panel_63039f103a', lang), callback_data="admin_panel")]
+        ])
+    )
+    
+    await safe_answer(callback)
+    
+    
+@router.callback_query(F.data == "admin_clear_logs")
+@admin_only(answer_on_denied=False)
+async def admin_clear_logs_confirm(callback: CallbackQuery):
+    """تایید پاک کردن لاگ‌ها"""
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    text = t('b_clear_logs_b_this_will_del_d2d155d887', lang)
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=t('yes_clear_b88e2e9da4', lang), callback_data="confirm_clear_logs", style="success"),
+            InlineKeyboardButton(text=t('cancel_4197bafba5', lang), callback_data="admin_panel", style="danger")
+        ]
+    ])
+    
+    await callback.message.edit_text(text, reply_markup=keyboard)
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "confirm_clear_logs")
+@admin_only
+async def confirm_clear_logs(callback: CallbackQuery):
+    """اجرای پاکسازی لاگ‌ها و داده‌های موقت"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    await callback.message.edit_text(t('i18n_cleaning_up', lang))
+
+    cleared_items = []
+    errors = []
+    try:
+        def _clear_logs_sync() -> List[str]:
+            candidates = get_managed_log_files(include_legacy=True)
+            cleared = []
+            headers = [
+                f"=== Log cleared at: {now_tehran_iso()} ===\n",
+                "=== Last 100 lines before cleanup ===\n",
+            ]
+            for log_file in candidates:
+                if os.path.exists(log_file):
+                    safe_truncate_log_file(log_file, keep_lines=100, header_lines=headers)
+                    label = f"📄 {os.path.relpath(log_file, '.')}"
+                    if label not in cleared:
+                        cleared.append(label)
+            return cleared
+
+        cleared_items.extend(await asyncio.to_thread(_clear_logs_sync))
+        logger.info('✅ Log files deleted')
+    except Exception as e:
+        err_str = str(e)[:50]
+        error_msg = t('i18n_log_cleanup_error', lang, fa_parts=lambda: (err_str,), en_parts=lambda: (err_str,))
+        errors.append(error_msg)
+        logger.error(f"❌ {error_msg}")
+    global chats
+    try:
+        closed_count = 0
+        cutoff = (datetime.now() - timedelta(days=7)).isoformat()
+        
+        for cid in list(chats.keys()):
+            chat = chats[cid]
+            if chat.get('status') == 'closed':
+                closed_at = chat.get('closed_at', chat.get('updated_at', ''))
+                if closed_at and closed_at < cutoff:
+                    del chats[cid]
+                    closed_count += 1
+        
+        if closed_count > 0:
+            cleared_items.append(t('i18n_old_closed_chats', lang, fa_parts=lambda: (f'{closed_count}',), en_parts=lambda: (f'{closed_count}',)))
+            save_json(DB_FILES['chats'], chats)
+            logger.info(f"✅ {closed_count} old closed chat deleted")
+    except Exception as e:
+        err_str = str(e)[:50]
+        error_msg = t('i18n_chats_cleanup_error', lang, fa_parts=lambda: (err_str,), en_parts=lambda: (err_str,))
+        errors.append(error_msg)
+        logger.error(f"❌ {error_msg}")
+    global feedbacks
+    try:
+        if len(feedbacks) > 100:
+            sorted_feedbacks = sorted(
+                feedbacks.items(),
+                key=lambda x: x[1].get('date', ''),
+                reverse=True
+            )
+            feedbacks = dict(sorted_feedbacks[:50])
+            cleared_items.append(t('i18n_feedback_entries', lang, fa_parts=lambda: (f'{len(feedbacks)}',), en_parts=lambda: (f'{len(feedbacks)}',)))
+            save_json(DB_FILES['feedback'], feedbacks)
+            logger.info(f"✅ Old feedback entries deleted - {len(feedbacks)} entries remaining")
+    except Exception as e:
+        err_str = str(e)[:50]
+        error_msg = t('i18n_feedback_cleanup_error', lang, fa_parts=lambda: (err_str,), en_parts=lambda: (err_str,))
+        errors.append(error_msg)
+        logger.error(f"❌ {error_msg}")
+    global orders
+    try:
+        cancelled_count = 0
+        cutoff_30days = (datetime.now() - timedelta(days=30)).isoformat()
+        
+        for oid in list(orders.keys()):
+            order = orders[oid]
+            if isinstance(order, dict):
+                status = order.get('status', '')
+                if status in ['cancelled', 'awaiting_payment']:
+                    created_at = order.get('created_at', order.get('date', ''))
+                    if created_at and created_at < cutoff_30days:
+                        del orders[oid]
+                        cancelled_count += 1
+        
+        if cancelled_count > 0:
+            cleared_items.append(t('i18n_old_pending_orders', lang, fa_parts=lambda: (f'{cancelled_count}',), en_parts=lambda: (f'{cancelled_count}',)))
+            save_json(DB_FILES['orders'], orders)
+            logger.info(f"✅ {cancelled_count} old pending order deleted")
+    except Exception as e:
+        err_str = str(e)[:50]
+        error_msg = t('i18n_orders_cleanup_error', lang, fa_parts=lambda: (err_str,), en_parts=lambda: (err_str,))
+        errors.append(error_msg)
+        logger.error(f"❌ {error_msg}")
+    global _db_cache, _db_modified
+    try:
+        with _storage_lock:
+            cache_size = len(_db_cache)
+            _db_cache.clear()
+        cleared_items.append(t('i18n_db_cache_items', lang, fa_parts=lambda: (f'{cache_size}',), en_parts=lambda: (f'{cache_size}',)))
+        logger.info(f"✅ Database cache cleared - {cache_size} items")
+    except Exception as e:
+        err_str = str(e)[:50]
+        error_msg = t('i18n_cache_cleanup_error', lang, fa_parts=lambda: (err_str,), en_parts=lambda: (err_str,))
+        errors.append(error_msg)
+    global user_states
+    try:
+        states_count = len(user_states)
+        user_states.clear()
+        cleared_items.append(t('i18n_user_states_items', lang, fa_parts=lambda: (f'{states_count}',), en_parts=lambda: (f'{states_count}',)))
+        logger.info(f"✅ User states cleared - {states_count} entries")
+    except Exception as e:
+        err_str = str(e)[:50]
+        error_msg = t('i18n_states_cleanup_error', lang, fa_parts=lambda: (err_str,), en_parts=lambda: (err_str,))
+        errors.append(error_msg)
+    text = t('b_cleanup_completed_b_c64cb8b016', lang)
+    if cleared_items:
+        text += t('b_cleared_items_b_867084f98a', lang)
+        for item in cleared_items:
+            text += f"• {item}\n"
+
+    if errors:
+        text += t('b_errors_b_384fcde119', lang)
+        for error in errors:
+            text += f"• {error}\n"
+    text += "\n━━━━━━━━━━━━━━━━━━\n"
+    text += t('b_current_status_b_0501933a58', lang)
+    text += t('users_d605f5759a', lang, fa_parts=lambda: (f'{len(users)}',), en_parts=lambda: (f'{len(users)}',))
+    text += t('orders_c46a275ddd', lang, fa_parts=lambda: (f'{len(orders)}',), en_parts=lambda: (f'{len(orders)}',))
+    text += t('chats_419ad51595', lang, fa_parts=lambda: (f'{len(chats)}',), en_parts=lambda: (f'{len(chats)}',))
+    text += t('feedbacks_dcec5527a4', lang, fa_parts=lambda: (f'{len(feedbacks)}',), en_parts=lambda: (f'{len(feedbacks)}',))
+    text += t('blacklisted_246ce6ae8d', lang, fa_parts=lambda: (f'{len(BLACKLIST)}',), en_parts=lambda: (f'{len(BLACKLIST)}',))
+    text += f"\n🕐 <code>{now_tehran().strftime('%H:%M:%S')}</code>"
+
+    buttons = [
+        [InlineKeyboardButton(text=t('cleanup_again_dfa4b0053a', lang), callback_data="confirm_clear_logs")],
+        [InlineKeyboardButton(text=t('back_to_panel_63039f103a', lang), callback_data="admin_panel")]
+    ]
+    
+    await callback.message.edit_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
+    await callback.answer(t('cleanup_completed_e6a46e0634', lang), show_alert=True)
+
+admin_clear_logs_execute = confirm_clear_logs
+
+def _auto_cleanup_logs_sync():
+    """پاکسازی همگام فایل‌های لاگ با deque بدون بارگذاری کل فایل در حافظه"""
+    _, _, free_before = shutil.disk_usage(".")
+    cleaned_files = []
+    errors = []
+    total_lines_before = 0
+    total_lines_after = 0
+    total_size_freed = 0
+
+    candidates = get_managed_log_files(include_legacy=True)
+    keep_lines = 500
+    for log_file in candidates:
+        if os.path.exists(log_file):
+            try:
+                lines_before, lines_after, size_before, size_after = safe_truncate_log_file(
+                    log_file,
+                    keep_lines=keep_lines,
+                    header_lines=lambda n: [
+                        f"=== Log auto cleaned: {now_tehran_iso()} ===\n",
+                        f"=== {n} last lines kept ===\n\n",
+                    ],
+                )
+                total_lines_before += lines_before
+                total_lines_after += lines_after
+                size_freed = size_before - size_after
+                total_size_freed += size_freed
+
+                rel_name = os.path.relpath(log_file, '.')
+                cleaned_files.append({
+                    'name': rel_name,
+                    'before': lines_before,
+                    'after': lines_after,
+                    'size_before': size_before,
+                    'size_after': size_after,
+                    'size_freed': size_freed
+                })
+                logger.info(f"✅ File {rel_name} cleaned ({lines_before} → {lines_after} lines, {size_freed / 1024:.1f} KB freed)")
+            except Exception as e:
+                error_msg = f"Error cleaning {os.path.basename(log_file)}: {str(e)[:50]}"
+                errors.append(error_msg)
+                logger.error(f"❌ {error_msg}")
+
+    cleanup_old_rotated_logs(max_age_seconds=2 * 86400, directories=[LOGS_DIR])
+
+    _, _, free_after = shutil.disk_usage(".")
+    free_gained_mb = (free_after - free_before) / (1024 * 1024)
+    return cleaned_files, errors, total_lines_before, total_lines_after, total_size_freed, free_gained_mb
+
+
+async def auto_log_cleanup():
+    """پاکسازی خودکار فایل‌های لاگ با بازه پویا - ارسال گزارش به بات لاگ"""
+    from core.task_manager import (
+        consume_force_run,
+        get_task_interval,
+        is_task_enabled,
+        record_task_finish,
+        record_task_start,
+        sleep_interruptible,
+        wait_until_task_enabled,
+    )
+    
+    # از LOG_BOT_TOKEN و LOG_CHANNEL_ID استفاده کنید
+    if not LOG_BOT_TOKEN or not LOG_CHANNEL_ID:
+        logger.warning('⚠️ Log bot is not configured! Logs will be sent to the main bot.')
+        log_bot = bot
+        log_chat_id = ADMIN_ID_INT
+    else:
+        log_bot = Bot(token=LOG_BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        log_chat_id = LOG_CHANNEL_ID
+    
+    logger.info("🧹 Auto log cleanup task started (dynamic interval)")
+    
+    await sleep_interruptible("auto_log_cleanup", 300.0)
+    
+    try:
+        while True:
+            try:
+                await wait_until_task_enabled("auto_log_cleanup")
+                force = consume_force_run("auto_log_cleanup")
+                if not force:
+                    interval = get_task_interval("auto_log_cleanup")
+                    woken = await sleep_interruptible("auto_log_cleanup", interval)
+                    force = consume_force_run("auto_log_cleanup")
+                    if woken and not force:
+                        continue
+                    if not is_task_enabled("auto_log_cleanup") and not force:
+                        continue
+
+                started = record_task_start("auto_log_cleanup")
+                try:
+                    logger.info("🧹 Starting automatic log file cleanup...")
+                    
+                    (
+                        cleaned_files,
+                        errors,
+                        total_lines_before,
+                        total_lines_after,
+                        total_size_freed,
+                        free_gained_mb,
+                    ) = await asyncio.to_thread(_auto_cleanup_logs_sync)
+                    
+                    # Helper function for formatting size
+                    def format_size(size_bytes):
+                        if size_bytes >= 1024 * 1024:  # Larger than 1 MB
+                            return f"{size_bytes / (1024 * 1024):.2f} MB"
+                        elif size_bytes >= 1024:  # Larger than 1 KB
+                            return f"{size_bytes / 1024:.1f} KB"
+                        else:
+                            return f"{size_bytes} B"
+                    
+                    # Send report to log bot
+                    if cleaned_files:
+                        # Format total freed space
+                        total_freed_display = format_size(total_size_freed)
+                        
+                        report = f"""
+🧹 <b>Auto Log Cleanup Completed!</b>
+
+🕐 Time: {now_tehran().strftime('%Y-%m-%d %H:%M:%S')}
+📁 Files cleaned: {len(cleaned_files)}
+📊 Lines removed: {total_lines_before - total_lines_after:,}
+💾 Space freed: {total_freed_display}
+
+<b>File Details:</b>
+"""
+                        for f in cleaned_files:
+                            size_before_display = format_size(f['size_before'])
+                            size_after_display = format_size(f['size_after'])
+                            
+                            if f['size_freed'] > 0:
+                                freed_display = f"-{format_size(f['size_freed'])}"
+                            else:
+                                freed_display = "No change"
+                            
+                            report += f"• {f['name']}: {f['before']:,} → {f['after']:,} lines | {size_before_display} → {size_after_display} ({freed_display})\n"
+                        
+                        # Only show total freed space
+                        report += f"\n💾 Total space freed: {free_gained_mb:.2f} MB"
+                        
+                        if errors:
+                            report += "\n\n⚠️ <b>Errors:</b>\n"
+                            for err in errors:
+                                report += f"• {err}\n"
+                        
+                        try:
+                            await log_bot.send_message(log_chat_id, report, parse_mode=ParseMode.HTML)
+                            logger.info("✅ Auto cleanup report sent to log bot")
+                        except Exception as e:
+                            logger.error(f"❌ Error sending report to log bot: {e}")
+                            try:
+                                await bot.send_message(ADMIN_ID_INT, 
+                                    f"⚠️ Error sending to log bot: {e}\n\n{report[:500]}", 
+                                    parse_mode=ParseMode.HTML)
+                            except Exception:
+                                pass
+                    record_task_finish("auto_log_cleanup", started)
+                except asyncio.CancelledError:
+                    record_task_finish("auto_log_cleanup", started, "cancelled")
+                    raise
+                except Exception as inner_e:
+                    record_task_finish("auto_log_cleanup", started, str(inner_e))
+                    raise
+                
+            except asyncio.CancelledError:
+                logger.info("❌ Auto log cleanup task cancelled")
+                break
+            except Exception as e:
+                logger.error(f"❌ Error in auto log cleanup: {e}", exc_info=True)
+                await sleep_interruptible("auto_log_cleanup", 3600.0)
+    finally:
+        if LOG_BOT_TOKEN and LOG_CHANNEL_ID:
+            try:
+                await log_bot.session.close()
+            except Exception:
+                pass
+                
+@router.message(IsAdmin(), lambda m: user_states.get(m.from_user.id, {}).get('awaiting_chat_reply'))
+async def admin_chat_reply(message: Message):
+    """پاسخ ادمین به چت - با بررسی بسته بودن چت"""
+    
+    admin_id = message.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    state = user_states.get(admin_id, {})
+    chat_id = state.get('chat_id')
+    
+    if message.text and message.text.strip() == '/cancel':
+        _clear_admin_chat_reply_state(admin_id)
+        await message.reply(t('i18n_cancelled_short', lang))
+        return
+
+    if not chat_id:
+        return
+    chat = chats.get(str(chat_id))
+    if not chat or not _is_support_ticket(chat):
+        await message.reply(t('active_ticket_not_found_6ed5914747', lang))
+        _clear_admin_chat_reply_state(admin_id)
+        return
+
+    if chat.get('status') != 'open':
+        await message.reply(
+            t('i18n_admin_chat_closed', lang)
+        )
+        _clear_admin_chat_reply_state(admin_id)
+        return
+    try:
+        reply_text = await relay_support_message(
+            message,
+            chat['user_id'],
+            chat_id,
+            sender_label="admin",
+        )
+    except Exception as e:
+        logger.error(f"Error sending reply to ticket #{chat_id} to user {chat['user_id']}: {e}")
+        await message.reply(t('i18n_reply_send_failed', lang))
+        return
+    add_message(chat_id, 'admin', reply_text)
+    if log_system:
+        await log_system.log_chat_message(chat['user_id'], chat_id, reply_text, "admin")
+    await message.reply(t('i18n_message_sent_continue_or_cancel', lang))
+
+
+
+@router.message(Command("check_user_coupon"), IsAdmin())
+async def cmd_check_user_coupon(message: Message):
+    """بررسی کوپن کاربر در دیتابیس (فقط ادمین)"""
+    if not getattr(message, "from_user", None) or message.from_user.id != ADMIN_ID_INT:
+        return
+    
+    parts = message.text.split()
+    lang = get_user(message.from_user.id).get('lang', 'fa')
+    if len(parts) < 2:
+        target_id = message.from_user.id
+        target_name = t('i18n_admin_self', lang)
+    else:
+        try:
+            target_id = int(parts[1])
+            target_name = t('i18n_user_with_id', lang, fa_parts=lambda: (f'{target_id}',), en_parts=lambda: (f'{target_id}',))
+        except ValueError:
+            await message.reply(t('i18n_enter_valid_numeric_id', lang))
+            return
+    uid = str(target_id)
+
+    if uid not in users:
+        await message.reply(t('i18n_user_not_found_in_db_short', lang, fa_parts=lambda: (f'{target_id}',), en_parts=lambda: (f'{target_id}',)))
+        return
+    
+    user = users[uid]
+    coupon_code = user.get('coupon_code')
+    coupon_applied = user.get('coupon_applied', False)
+    coupon_discount = user.get('coupon_discount', 0)
+    user_state = user_states.get(target_id, {})
+    state_code = user_state.get('coupon_code')
+    state_applied = user_state.get('coupon_applied', False)
+    state_discount = user_state.get('coupon_discount', 0)
+    coupon_valid = False
+    coupon_status = None
+    is_used = False
+    
+    if coupon_code and coupon_code in COUPONS:
+        coupon = COUPONS[coupon_code]
+        coupon_valid = True
+        coupon_status = coupon.get('status', 'unknown')
+        coupon_used_by = coupon.get('used_by', [])
+        is_used = target_id in coupon_used_by
+    user_info = await get_user_info_from_telegram(target_id)
+    
+    yes = '✅'
+    no = '❌'
+    text = t('i18n_coupon_check_title', lang, fa_parts=lambda: (f"{user_info['full_name']}", f'{target_name}', f'{target_id}', f"{now_tehran().strftime('%Y-%m-%d %H:%M:%S')}", yes if coupon_applied else no, f"{(coupon_code if coupon_code else t('i18n_none', lang))}", f'{coupon_discount}', yes if state_applied else no, f"{(state_code if state_code else t('i18n_none', lang))}", f'{state_discount}', yes if coupon_valid else no, f"{(coupon_status if coupon_status else t('i18n_unknown', lang))}", yes if is_used else no), en_parts=lambda: (f"{user_info['full_name']}", f'{target_name}', f'{target_id}', f"{now_tehran().strftime('%Y-%m-%d %H:%M:%S')}", yes if coupon_applied else no, f"{(coupon_code if coupon_code else t('i18n_none', lang))}", f'{coupon_discount}', yes if state_applied else no, f"{(state_code if state_code else t('i18n_none', lang))}", f'{state_discount}', yes if coupon_valid else no, f"{(coupon_status if coupon_status else t('i18n_unknown', lang))}", yes if is_used else no))
+    
+    if coupon_code and coupon_code in COUPONS:
+        coupon = COUPONS[coupon_code]
+        text += t('i18n_coupon_check_extra', lang, fa_parts=lambda: (f"{coupon.get('used_count', 0)}", f"{coupon.get('usage_limit', t('i18n_unlimited', lang))}", f"{coupon.get('expiry_date', t('i18n_unlimited', lang))}"), en_parts=lambda: (f"{coupon.get('used_count', 0)}", f"{coupon.get('usage_limit', t('i18n_unlimited', lang))}", f"{coupon.get('expiry_date', t('i18n_unlimited', lang))}"))
+
+    if coupon_applied == state_applied and coupon_code == state_code:
+        sync_note = t('i18n_coupon_sync_ok', lang)
+    else:
+        sync_note = t('i18n_coupon_sync_mismatch', lang)
+    text += t('i18n_coupon_check_note', lang, fa_parts=lambda: (f'{sync_note}',), en_parts=lambda: (f'{sync_note}',))
+    
+    await message.reply(text, parse_mode=ParseMode.HTML)
+    
+    
+ 
+@router.callback_query(F.data == "panel_test")
+@admin_only
+async def admin_test_panel(callback: CallbackQuery):
+    """تست کامل پنل + پینگ به سرورهای معروف"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    await callback.message.edit_text(t('i18n_testing_connection', lang))
+    panel_result = await test_panel_connection()
+    dns_targets = [
+        ('Google DNS', '8.8.8.8'),
+        ('Cloudflare DNS', '1.1.1.1'),
+        ('Quad9', '9.9.9.9'),
+        ('OpenDNS', '208.67.222.222'),
+    ]
+
+    ping_tasks = [
+        smart_ping(ip)
+        for _, ip in dns_targets
+    ]
+
+    ping_values = await asyncio.gather(*ping_tasks)
+
+    ping_results = {}
+
+    for (name, ip), value in zip(dns_targets, ping_values):
+        if value is not None:
+            ping_results[f'🟢 {name}'] = f'{value:.1f}ms'
+        else:
+            ping_results[f'🔴 {name}'] = 'Timeout'
+    http_targets = [
+        ('Google', 'https://www.google.com'),
+        ('YouTube', 'https://www.youtube.com'),
+        ('Telegram', 'https://telegram.org'),
+        ('GitHub', 'https://github.com'),
+    ]
+
+    connector = aiohttp.TCPConnector(ssl=False)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        for name, url in http_targets:
+            try:
+                start = time.time()
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    elapsed = int((time.time() - start) * 1000)
+                    ping_results[f'🌐 {name}'] = f'{elapsed}ms'
+            except Exception:
+                ping_results[f'🔴 {name}'] = 'Timeout'
+    panel_enabled = is_senai_panel_enabled()
+    text = t('b_panel_status_b_304021a725', lang)
+    text += t('url_tg_spoiler_tg_spoiler_ef9094e90d', lang, fa_parts=lambda: (f'{html.escape(SENAI_PANEL_URL)}',), en_parts=lambda: (f'{html.escape(SENAI_PANEL_URL)}',))
+    text += t('status_2e5ef52720', lang, fa_parts=lambda: (f"{t('i18n_status_active', lang) if panel_enabled else t('i18n_status_inactive', lang)}",), en_parts=lambda: (f"{t('i18n_status_active', lang) if panel_enabled else t('i18n_status_inactive', lang)}",))
+
+    if panel_enabled:
+        ping_display = f"{panel_result['ping']}ms" if panel_result['ping'] is not None else "❌"
+        text += t('ping_5cdf6bfeca', lang, fa_parts=lambda: (f'{ping_display}',), en_parts=lambda: (f'{ping_display}',))
+
+        text += t('login_d10a75bf05', lang, fa_parts=lambda: (f"{('✅' if panel_result['login'] else '❌')}",), en_parts=lambda: (f"{('✅' if panel_result['login'] else '❌')}",))
+        if panel_result['login']:
+            text += t('inbounds_c9ab901235', lang, fa_parts=lambda: (f"{panel_result['inbounds']}",), en_parts=lambda: (f"{panel_result['inbounds']}",))
+        if panel_result['error']:
+            text += f"⚠️ {panel_result['error']}\n"
+        text += "\n"
+
+    from config import is_wg_panel_enabled
+    from services.wg_panel_api import wg_test_connection
+    if is_wg_panel_enabled():
+        wg_res = await wg_test_connection()
+        wg_ping = f"{wg_res['ping']}ms" if wg_res.get('ping') is not None else "❌"
+        wg_ok = "✅" if wg_res.get('reachable') else "❌"
+        wg_cfgs = ", ".join(wg_res.get('configs') or []) or "-"
+        text += (
+            f"🔴 <b>پنل وایرگارد (Azumi WG):</b>\n"
+            f"  • پینگ: <code>{wg_ping}</code> | اتصال: {wg_ok}\n"
+            f"  • اینترفیس‌ها: <code>{html.escape(wg_cfgs)}</code>\n"
+            if lang == "fa"
+            else
+            f"🔴 <b>WireGuard Panel (Azumi WG):</b>\n"
+            f"  • Ping: <code>{wg_ping}</code> | Connect: {wg_ok}\n"
+            f"  • Interfaces: <code>{html.escape(wg_cfgs)}</code>\n"
+        )
+        if wg_res.get('error'):
+            text += f"  ⚠️ {html.escape(str(wg_res['error']))}\n"
+        text += "\n"
+
+    text += t('b_dns_ping_b_1d1181eeef', lang)
+    for key in ping_results:
+        if 'DNS' in key:
+            text += f"  {key}: <code>{ping_results[key]}</code>\n"
+
+    text += t('b_site_ping_b_ad11a9eab8', lang)
+    for key in ping_results:
+        if '🌐' in key or '🔴' in key:
+            text += f"  {key}: <code>{ping_results[key]}</code>\n"
+    
+    text += f"\n<code>🕐 {now_tehran().strftime('%H:%M:%S')}</code>"
+    buttons = [[InlineKeyboardButton(text=t('retest_d4ef8a8e93', lang), callback_data="panel_test")]]
+    
+    if panel_enabled:
+        buttons.append([InlineKeyboardButton(text=t('disable_51235c0132', lang), callback_data="admin_toggle_panel")])
+    else:
+        buttons.append([InlineKeyboardButton(text=t('enable_bd8a5598cc', lang), callback_data="admin_toggle_panel")])
+    
+    buttons.append([InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_panel")])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "admin_toggle_panel")
+@admin_only
+async def admin_toggle_panel(callback: CallbackQuery):
+    """روشن/خاموش کردن پنل"""
+    
+    new_state = set_senai_panel_enabled(not is_senai_panel_enabled())
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    if new_state:
+        await callback.answer(t('panel_enabled_704ac41a36', lang), show_alert=True)
+    else:
+        await callback.answer(t('panel_disabled_faf082c855', lang), show_alert=True)
+    
+    await admin_test_panel(callback)
+    
+
+
+def clean_comment_text(comment: str) -> str:
+    """
+    پاکسازی کامنت از تگ‌های HTML و کاراکترهای یونیکد فانتزی
+    """
+    if not comment:
+        return ""
+    
+    # حذف تگ‌های HTML
+    comment = re.sub(r'<[^>]+>', '', comment)
+    
+    # تبدیل HTML entities
+    comment = html.unescape(comment)
+    
+    # نرمال‌سازی یونیکد (تبدیل کاراکترهای فانتزی به ASCII)
+    comment = unicodedata.normalize('NFKD', comment)
+    comment = comment.encode('ascii', 'ignore').decode('ascii')
+    
+    # حذف فاصله‌های اضافی
+    comment = ' '.join(comment.split())
+    
+    return comment
+
+
+_EMAIL_TEST_RE = re.compile(r'^t(\d+)_\d+')
+_EMAIL_TEST_LEGACY_RE = re.compile(r'^test_(\d+)(?:_|$)')
+_EMAIL_USER_RE = re.compile(r'^user(\d+)(?:_|$)')
+_EMAIL_U_RE = re.compile(r'^u(\d+)_\d+')
+
+
+def _extract_inbound_clients(inbound: Any) -> list:
+    """Safely extract the client list from a 3X-UI inbound (dict or JSON string settings)."""
+    if not isinstance(inbound, dict):
+        return []
+    settings = inbound.get('settings', {})
+    if isinstance(settings, str):
+        try:
+            settings = json.loads(settings)
+        except Exception:
+            return []
+    if not isinstance(settings, dict):
+        return []
+    clients = settings.get('clients', [])
+    return clients if isinstance(clients, list) else []
+
+
+def _extract_email_owner_hint(email: str) -> Tuple[Optional[int], str]:
+    """Extract (user_id, order_type) solely from bot-generated email prefixes."""
+    lower_email = str(email or '').strip().lower()
+    if not lower_email:
+        return None, 'purchase'
+
+    m = _EMAIL_TEST_LEGACY_RE.match(lower_email)
+    if m:
+        return int(m.group(1)), 'test'
+
+    m = _EMAIL_TEST_RE.match(lower_email)
+    if m:
+        return int(m.group(1)), 'test'
+
+    m = _EMAIL_USER_RE.match(lower_email)
+    if m:
+        return int(m.group(1)), 'purchase'
+
+    m = _EMAIL_U_RE.match(lower_email)
+    if m:
+        return int(m.group(1)), 'purchase'
+
+    return None, 'purchase'
+
+
+def _is_test_panel_email(email: str, order_type: str = 'purchase') -> bool:
+    """Return True only when order_type is 'test' or email uses a bot test prefix."""
+    lower_email = str(email or '').strip().lower()
+    return bool(
+        order_type == 'test'
+        or lower_email.startswith('test_')
+        or _EMAIL_TEST_RE.match(lower_email)
+    )
+
+
+def extract_user_info_from_comment(comment: str):
+    """
+    استخراج ID و نام کاربر از کامنت
+    Returns: (user_id, user_name, is_bot_client, order_type)
+    """
+    if not comment:
+        return None, None, False, 'purchase'
+
+    # پاکسازی تگ‌های HTML و نرمال‌سازی بدون حذف حروف فارسی (برای تشخیص الگوی «کاربر <id>»)
+    unicode_comment = html.unescape(re.sub(r'<[^>]+>', '', str(comment)))
+    unicode_comment = unicodedata.normalize('NFKC', unicode_comment)
+    unicode_comment = ' '.join(unicode_comment.split())
+    cleaned_comment = clean_comment_text(comment)
+
+    if not unicode_comment and not cleaned_comment:
+        return None, None, False, 'purchase'
+
+    user_id = None
+    user_name = None
+    is_bot_client = False
+    order_type = 'purchase'
+
+    # الگوهای صریح و بدون ابهام برای شناسایی ID تلگرام در کامنت
+    explicit_patterns = [
+        (r'\(\s*ID\s*[:=]\s*(\d+)\s*\)', unicode_comment),
+        (r'(?:^|[\s|])ID\s*[:=]\s*(\d+)', unicode_comment),
+        (r'کاربر\s*[:=]?\s*(\d+)', unicode_comment),
+        (r'\buser\s*[:=]?\s*(\d+)', cleaned_comment),
+        (r'\(\s*([1-9]\d{5,12})\s*\)', unicode_comment),
+        (r'(?:^|\s)([1-9]\d{7,12})(?:\s|$)', unicode_comment),
+    ]
+
+    for pattern, source_text in explicit_patterns:
+        if not source_text:
+            continue
+        match = re.search(pattern, source_text, re.IGNORECASE)
+        if match:
+            user_id = int(match.group(1))
+            is_bot_client = True
+            break
+
+    # استخراج نام کاربر
+    if user_id and is_bot_client:
+        name_part = unicode_comment or cleaned_comment
+        name_part = re.sub(r'\(\s*ID\s*[:=]\s*\d+\s*\)', '', name_part, flags=re.IGNORECASE)
+        name_part = re.sub(r'\|\s*ID\s*[:=]\s*\d+', '', name_part, flags=re.IGNORECASE)
+        name_part = re.sub(r'ID\s*[:=]\s*\d+', '', name_part, flags=re.IGNORECASE)
+        name_part = re.sub(r'\buser\s*[:=]?\s*\d+', '', name_part, flags=re.IGNORECASE)
+        name_part = re.sub(r'کاربر\s*[:=]?\s*\d+', '', name_part)
+        name_part = re.sub(r'\(\s*\d{6,}\s*\)', '', name_part)
+        name_part = re.sub(r'(?:^|\s)[1-9]\d{7,12}(?=\s|$)', '', name_part)
+
+        name_part = re.sub(r'^[\s\|\(\)\[\]\.]+|[\s\|\(\)\[\]\.]+$', '', name_part).strip()
+        if not name_part and cleaned_comment:
+            ascii_name = re.sub(r'\(\s*ID\s*[:=]\s*\d+\s*\)', '', cleaned_comment, flags=re.IGNORECASE)
+            ascii_name = re.sub(r'[\s\|\(\)\[\]\.]+$', '', ascii_name).strip()
+            name_part = ascii_name
+
+        if name_part and len(name_part) >= 1:
+            user_name = name_part
+        else:
+            user_name = f'کاربر_{user_id}'
+
+        lower_comment = unicode_comment.lower()
+        if 'test' in lower_comment or 'تست' in unicode_comment:
+            order_type = 'test'
+
+    return user_id, user_name, is_bot_client, order_type
+
+
+def resolve_panel_client_owner(email: str, comment: str) -> Tuple[Optional[int], Optional[str], bool, str]:
+    """
+    تشخیص قطعی مالک واقعی کلاینت پنل با اولویت کامنت ادمین بر پیشوند ایمیل:
+    1. اگر کامنت دارای آیدی صریح مثل (ID:123456) باشد، همان مالک واقعی است (حتی اگر ایمیل user796... باشد).
+    2. اگر کامنت غیرخالی باشد ولی هیچ آیدی نداشته باشد (مثلاً «طاها» یا «amir»)، کلاینت شخصی/دستی محسوب می‌شود
+       تا پس از تغییر نام توسط ادمین دوباره اشتباهی به خریدار اولیه متصل نشود.
+    3. اگر کامنت خالی باشد، از پیشوند ایمیل (user.../u.../t.../test_...) استخراج می‌شود.
+    """
+    comment_str = str(comment or '').strip()
+    email_uid, email_type = _extract_email_owner_hint(email)
+
+    if comment_str:
+        c_uid, c_name, c_is_bot, c_type = extract_user_info_from_comment(comment_str)
+        if c_is_bot and c_uid:
+            resolved_type = 'test' if (
+                c_type == 'test' or (c_uid == email_uid and email_type == 'test')
+            ) else 'purchase'
+            return c_uid, c_name, True, resolved_type
+        return None, None, False, 'purchase'
+
+    if email_uid is not None:
+        return email_uid, None, True, email_type
+
+    return None, None, False, 'purchase'
+
+
+def _build_order_snapshot_entry(order: dict) -> dict:
+    """Create a complete snapshot of mutable/preserved fields from an existing order record."""
+    return {
+        'order_id': order.get('order_id'),
+        'user_id': order.get('user_id'),
+        'date': order.get('date', now_tehran().strftime("%Y-%m-%d %H:%M:%S")),
+        'approved_date': order.get('approved_date'),
+        'renewal_count': order.get('renewal_count'),
+        'last_renewed': order.get('last_renewed'),
+        'expiry_date': order.get('expiry_date'),
+        'days': order.get('days', 30),
+        'price': order.get('price', 0),
+        'volume': order.get('volume', 0),
+        'status': order.get('status', 'approved'),
+        'type': order.get('type', 'purchase'),
+        'payment_method': order.get('payment_method', 'sync_from_panel'),
+        'payment_label': order.get('payment_label', ''),
+        'receipt_photo_id': order.get('receipt_photo_id'),
+        **get_receipt_status_metadata(order),
+        'config_id': order.get('config_id'),
+        'notes': order.get('notes', ''),
+        'created_at': order.get('created_at', now_tehran_iso()),
+        'updated_at': order.get('updated_at'),
+        'category_id': order.get('category_id'),
+        'category_name': order.get('category_name'),
+        'category_name_en': order.get('category_name_en'),
+        'package_id': order.get('package_id'),
+        'parent_order_id': order.get('parent_order_id'),
+        'is_extend': order.get('is_extend', False),
+        'ip_limit': order.get('ip_limit', 0),
+        'admin_ip_limit': order.get('admin_ip_limit'),
+        'user_ip_limit': order.get('user_ip_limit'),
+        'admin_hwid_limit': order.get('admin_hwid_limit'),
+        'reset_usage': order.get('reset_usage'),
+        'is_active_in_panel': order.get('is_active_in_panel'),
+        'user_paused': order.get('user_paused'),
+        'admin_disabled': order.get('admin_disabled'),
+        'inbound_id': order.get('inbound_id'),
+        'sub_id': order.get('sub_id'),
+        'sub_link': order.get('sub_link'),
+    }
+
+
+def _snapshot_existing_orders_by_email() -> Tuple[Dict[str, dict], Dict[str, List[str]]]:
+    """
+    Collect existing non-WG orders keyed by email, choosing the highest-fidelity
+    primary order per email when duplicate records share the same panel email.
+    """
+    from services.wg_panel_service import is_wg_panel_order
+
+    grouped: Dict[str, List[Tuple[str, dict]]] = {}
+    for oid, order in list(orders.items()):
+        if not isinstance(order, dict):
+            continue
+        if is_wg_panel_order(order):
+            continue
+        email = str(order.get('email') or '').strip()
+        if not email:
+            continue
+        grouped.setdefault(email, []).append((str(oid), order))
+
+    def _order_priority_key(item: Tuple[str, dict]) -> Tuple[int, int, int, int, int]:
+        oid_str, o = item
+        status = o.get('status')
+        status_rank = 0 if status in ('approved', 'inactive') else 1
+        extend_rank = 1 if (o.get('is_extend') or o.get('type') == 'extend') else 0
+        sync_rank = 1 if o.get('payment_method') == 'sync_from_panel' else 0
+        try:
+            has_price_rank = 0 if int(o.get('price') or 0) > 0 else 1
+        except (TypeError, ValueError):
+            has_price_rank = 1
+        try:
+            oid_num = int(o.get('order_id') or oid_str)
+        except (TypeError, ValueError):
+            oid_num = 10**9
+        return (status_rank, extend_rank, sync_rank, has_price_rank, oid_num)
+
+    best_by_email: Dict[str, dict] = {}
+    all_oids_by_email: Dict[str, List[str]] = {}
+    for email, candidates in grouped.items():
+        candidates.sort(key=_order_priority_key)
+        _, primary_order = candidates[0]
+        best_by_email[email] = _build_order_snapshot_entry(primary_order)
+        all_oids_by_email[email] = [cid for cid, _ in candidates]
+
+    return best_by_email, all_oids_by_email
+def _collect_panel_clients_from_inbounds(inbounds: list) -> Tuple[Dict[str, dict], Dict[str, Optional[int]]]:
+    """
+    Aggregate unique clients across all inbounds, then resolve each client's true owner
+    using comment priority before email prefix fallback.
+    Returns (clients_by_email, panel_owner_by_email).
+    """
+    aggregated: Dict[str, dict] = {}
+    for inbound in inbounds or []:
+        if not isinstance(inbound, dict):
+            continue
+        inbound_id = inbound.get('id')
+        remark = inbound.get('remark', f'Inbound_{inbound_id}')
+        protocol = inbound.get('protocol', 'unknown')
+        port = inbound.get('port', '')
+        for client in _extract_inbound_clients(inbound):
+            if not isinstance(client, dict):
+                continue
+            email = str(client.get('email', '') or '').strip()
+            if not email:
+                continue
+            comment = str(client.get('comment', '') or '').strip()
+            is_active = client.get('enable', True)
+            if email not in aggregated:
+                aggregated[email] = {
+                    'email': email,
+                    'totalGB': client.get('totalGB', 0),
+                    'expiryTime': client.get('expiryTime', 0),
+                    'enable': is_active,
+                    'comment': comment,
+                    'inbound_ids': [],
+                    'inbound_details': [],
+                    'ip_limit': client.get('limitIp', 0),
+                    'subId': client.get('subId', '') or email,
+                    '_has_explicit_comment_id': False,
+                }
+            entry = aggregated[email]
+            if comment:
+                _, _, c_has_id, _ = extract_user_info_from_comment(comment)
+                if c_has_id and not entry['_has_explicit_comment_id']:
+                    entry['comment'] = comment
+                    entry['_has_explicit_comment_id'] = True
+                elif not entry['comment']:
+                    entry['comment'] = comment
+            if inbound_id not in entry['inbound_ids']:
+                entry['inbound_ids'].append(inbound_id)
+                entry['inbound_details'].append({
+                    'inbound_id': inbound_id,
+                    'remark': remark,
+                    'protocol': protocol,
+                    'port': port,
+                })
+
+    panel_owner_by_email: Dict[str, Optional[int]] = {}
+    for email, entry in aggregated.items():
+        entry.pop('_has_explicit_comment_id', None)
+        resolved_uid, extracted_name, is_bot_client, order_type = resolve_panel_client_owner(
+            email, entry.get('comment', '')
+        )
+        entry['user_id'] = resolved_uid
+        entry['extracted_name'] = extracted_name
+        entry['is_bot_client'] = is_bot_client
+        entry['order_type'] = order_type
+        panel_owner_by_email[email] = resolved_uid if is_bot_client else None
+
+    return aggregated, panel_owner_by_email
+
+
+def _upsert_synced_panel_order(
+    client: dict,
+    user_id: int,
+    old_info: Optional[dict],
+    all_oids_by_email: Dict[str, List[str]],
+    *,
+    is_user_sync: bool = False,
+) -> Tuple[int, str, bool, int, List[int]]:
+    """
+    Create or update an order from aggregated panel client data while preserving metadata
+    and closing any duplicate active orders sharing the same email.
+    Returns (order_id, status, is_new, dup_deleted_count, affected_user_ids).
+    """
+    email = client.get('email', '')
+    order_type = client.get('order_type', 'purchase')
+    ip_limit = client.get('ip_limit', 0)
+    is_active = client.get('enable', True)
+    total_gb_from_panel = round((client.get('totalGB', 0) or 0) / (1024 ** 3), 6)
+
+    sub_link = build_sub_link_from_client(email, client)
+    sub_id_value = client.get('subId', '') or email
+    inbound_ids = client.get('inbound_ids', [])
+    is_test = _is_test_panel_email(email, order_type)
+    affected_uids: List[int] = [user_id]
+    is_new = False
+
+    if old_info:
+        order_id = old_info['order_id']
+        original_date = old_info['date']
+        days = old_info['days']
+        price = old_info['price']
+        volume_gb = old_info['volume']
+        order_type = old_info['type']
+        payment_method = old_info['payment_method']
+        receipt_photo_id = old_info['receipt_photo_id']
+        config_id = old_info['config_id']
+        notes = old_info.get('notes', '')
+        created_at = old_info.get('created_at', now_tehran_iso())
+        old_uid = old_info.get('user_id')
+        if old_uid is not None and old_uid != user_id:
+            affected_uids.append(old_uid)
+            logger.info(
+                f"🔄 Order #{order_id} ({email}) owner updated from {old_uid} → {user_id}"
+            )
+    else:
+        order_id = get_next_order_id()
+        original_date = now_tehran().strftime("%Y-%m-%d %H:%M:%S")
+        days = 30
+        price = 0
+        volume_gb = total_gb_from_panel
+        payment_method = 'sync_from_panel'
+        receipt_photo_id = None
+        config_id = None
+        notes_prefix = 'ایجاد شده از همگام‌سازی کاربر' if is_user_sync else 'ایجاد شده از همگام‌سازی'
+        notes = f'{notes_prefix} - {now_tehran().strftime("%Y-%m-%d %H:%M:%S")}'
+        created_at = now_tehran_iso()
+        is_new = True
+        log_tag = '[sync_user_configs] ' if is_user_sync else ''
+        logger.info(f"🆕 {log_tag}New order #{order_id} - {email} - user {user_id}")
+
+    status = 'approved' if is_active else 'inactive'
+
+    cat_id = old_info.get('category_id') if old_info else None
+    cat_name = old_info.get('category_name') if old_info else None
+    cat_name_en = old_info.get('category_name_en') if old_info else None
+    pkg_id = old_info.get('package_id') if old_info else None
+    if cat_id is None and inbound_ids:
+        try:
+            from services.panel_api import match_order_category_by_inbounds
+            auto_cat = match_order_category_by_inbounds(
+                {'volume': volume_gb, 'package_id': pkg_id, 'inbound_id': inbound_ids},
+                inbound_ids,
+                allow_volume_disambiguation=True,
+            )
+            if auto_cat.get('status') == 'matched_unique' and auto_cat.get('matched_category'):
+                mcat = auto_cat['matched_category']
+                cat_id = mcat.get('id')
+                cat_name = mcat.get('name') or ''
+                cat_name_en = mcat.get('name_en') or cat_name
+        except Exception as cat_err:
+            logger.debug(f"Auto category match skipped for {email}: {cat_err}")
+
+    user_paused = False if is_active else bool(old_info.get('user_paused') if old_info else False)
+    admin_disabled = False if is_active else (
+        bool(old_info.get('admin_disabled', not user_paused)) if old_info else True
+    )
+    changed = (
+        not old_info
+        or old_info.get('user_id') != user_id
+        or old_info.get('status') != status
+        or bool(old_info.get('is_active_in_panel')) != bool(is_active)
+        or bool(old_info.get('user_paused')) != bool(user_paused)
+        or bool(old_info.get('admin_disabled')) != bool(admin_disabled)
+        or (old_info.get('inbound_id') or []) != (inbound_ids or [])
+        or (old_info.get('sub_id') or '') != (sub_id_value or '')
+        or (old_info.get('sub_link') or '') != (sub_link or '')
+        or old_info.get('category_id') != cat_id
+    )
+    updated_at = now_tehran_iso() if changed else (old_info.get('updated_at') or now_tehran_iso())
+    approved_date = (
+        old_info.get('approved_date')
+        or (old_info['date'] if old_info and old_info.get('status') == 'approved' else None)
+        or (now_tehran().strftime("%Y-%m-%d %H:%M:%S") if is_active else None)
+    )
+
+    orders[str(order_id)] = {
+        'order_id': order_id,
+        'user_id': user_id,
+        'volume': volume_gb,
+        'days': days,
+        'price': price,
+        'type': order_type,
+        'status': status,
+        'date': original_date,
+        'approved_date': approved_date,
+        'config_link': sub_link,
+        'config_id': config_id,
+        'receipt_photo_id': receipt_photo_id,
+        **get_receipt_status_metadata(old_info or {}),
+        'email': email,
+        'sub_id': sub_id_value,
+        'sub_link': sub_link,
+        'panel_client_id': None,
+        'payment_method': payment_method,
+        'payment_label': old_info.get('payment_label', '') if old_info else '',
+        'rejected_reason': '',
+        'inbound_id': inbound_ids,
+        'inbound_details': client.get('inbound_details', []),
+        'created_at': created_at,
+        'updated_at': updated_at,
+        **({'renewal_count': old_info['renewal_count']} if old_info and old_info.get('renewal_count') is not None else {}),
+        **({'last_renewed': old_info['last_renewed']} if old_info and old_info.get('last_renewed') is not None else {}),
+        **({'expiry_date': old_info['expiry_date']} if old_info and old_info.get('expiry_date') is not None else {}),
+        'notes': notes,
+        'ip_limit': old_info.get('ip_limit', ip_limit) if old_info else ip_limit,
+        **({'admin_ip_limit': old_info['admin_ip_limit']} if old_info and old_info.get('admin_ip_limit') is not None else {}),
+        **({'user_ip_limit': old_info['user_ip_limit']} if old_info and old_info.get('user_ip_limit') is not None else {}),
+        **({'admin_hwid_limit': old_info['admin_hwid_limit']} if old_info and old_info.get('admin_hwid_limit') is not None else {}),
+        **({'reset_usage': old_info['reset_usage']} if old_info and old_info.get('reset_usage') is not None else {}),
+        'is_active_in_panel': is_active,
+        'user_paused': user_paused,
+        'admin_disabled': admin_disabled,
+        'is_test': is_test,
+        'volume_unit': 'GB',
+        'category_id': cat_id,
+        'category_name': cat_name,
+        'category_name_en': cat_name_en,
+        'package_id': pkg_id,
+        'parent_order_id': old_info.get('parent_order_id') if old_info else None,
+        'is_extend': old_info.get('is_extend', False) if old_info else False,
+    }
+
+    dup_deleted = 0
+    for dup_oid in all_oids_by_email.get(email, []):
+        if dup_oid == str(order_id):
+            continue
+        dup_order = orders.get(dup_oid)
+        if isinstance(dup_order, dict) and dup_order.get('status') in ('approved', 'inactive'):
+            dup_uid = dup_order.get('user_id')
+            if dup_uid is not None and dup_uid not in affected_uids:
+                affected_uids.append(dup_uid)
+            dup_order['status'] = 'deleted'
+            dup_order['updated_at'] = now_tehran_iso()
+            dup_deleted += 1
+            logger.info(f"🧹 Duplicate order #{dup_oid} for email {email} marked deleted (primary #{order_id})")
+
+    return order_id, status, is_new, dup_deleted, affected_uids
+
+
+async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
+    """
+    همگام‌سازی کامل با پنل
+    
+    - کانفیگ‌های فعال در پنل → approved
+    - کانفیگ‌های غیرفعال در پنل → inactive
+    - کانفیگ‌های حذف شده از پنل → deleted
+    - ✅ کانفیگ‌های جدید در پنل → ایجاد سفارش جدید
+    - کاربران بدون کانفیگ حذف نمی‌شوند
+    """
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import is_wg_panel_order, wg_sync_deleted_configs
+    if not is_senai_panel_enabled():
+        if _wg_is_enabled():
+            wg_only_stats = await wg_sync_deleted_configs()
+            return {
+                'approved': wg_only_stats.get('active', 0),
+                'inactive': 0,
+                'deleted': wg_only_stats.get('deleted', 0),
+                'new': 0,
+                'total_checked': wg_only_stats.get('checked', 0),
+            }
+        logger.info('📴 Panel is disabled - synchronization skipped')
+        return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
+    
+    logger.info('🔄 starting sync with panel...')
+    
+    try:
+        user_balances = {}
+        user_coupons = {}
+        
+        for uid, user_data in users.items():
+            user_balances[uid] = user_data.get('balance', 0)
+            user_coupons[uid] = {
+                'coupon_code': user_data.get('coupon_code'),
+                'coupon_discount': user_data.get('coupon_discount', 0),
+                'coupon_applied': user_data.get('coupon_applied', False)
+            }
+        
+        logger.info(f"💰 Information for {len(user_balances)} user saved")
+        logger.info('📡 Fetching information from the panel...')
+        
+        inbounds = await xui_get_inbounds()
+        if not inbounds:
+            logger.error('❌ No inbounds found')
+            return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
+
+        aggregated_clients, _ = _collect_panel_clients_from_inbounds(inbounds)
+        clients_dict = {}
+        skipped_clients = 0
+        bot_clients = 0
+        users_with_configs = set()
+
+        for email, client_data in aggregated_clients.items():
+            user_id = client_data.get('user_id')
+            extracted_name = client_data.get('extracted_name')
+            is_bot_client = client_data.get('is_bot_client', False)
+            is_active = client_data.get('enable', True)
+
+            if is_bot_client and user_id:
+                bot_clients += 1
+                users_with_configs.add(user_id)
+                clients_dict[email] = client_data
+                if extracted_name and extracted_name != f'کاربر_{user_id}':
+                    uid_temp = str(user_id)
+                    if uid_temp in users:
+                        if not users[uid_temp].get('name') or users[uid_temp]['name'].startswith('کاربر'):
+                            users[uid_temp]['name'] = extracted_name
+                            logger.info(f"📝 User name {user_id} to '{extracted_name}' was updated")
+                status_text = "🟢 فعال" if is_active else "🔴 غیرفعال"
+                logger.debug(f"✅ Client: {email} (User: {user_id}) - {status_text}")
+            else:
+                skipped_clients += 1
+        
+        clients = list(clients_dict.values())
+        
+        logger.info(f"✅ {len(clients)} unique client found")
+        logger.info(f"👥 {len(users_with_configs)} user with config")
+        
+        if not clients:
+            logger.warning('⚠️ No clients found in the panel')
+            return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
+        logger.info('👤 Updating users...')
+        
+        for user_id in users_with_configs:
+            uid = str(user_id)
+            if uid in users:
+                users[uid]['has_purchased'] = True
+                users[uid]['updated_at'] = now_tehran_iso()
+            else:
+                # اول تلاش برای دریافت از تلگرام
+                user_name = f'کاربر_{user_id}'
+                telegram_username = ''
+                
+                try:
+                    user_info = await get_user_info_from_telegram(user_id)
+                    if user_info:
+                        full_name = user_info.get('full_name', '')
+                        if full_name and full_name.strip():
+                            user_name = full_name
+                        telegram_username = user_info.get('username', '')
+                except Exception as e:
+                    logger.warning(f"⚠️ Error retrieving Telegram information for {user_id}: {e}")
+                
+                # اگر نام از تلگرام نگرفتیم، از کامنت‌های موجود استفاده کن
+                if user_name == f'کاربر_{user_id}':
+                    for client_data in clients_dict.values():
+                        if client_data.get('user_id') == user_id:
+                            comment_text = client_data.get('comment', '')
+                            if comment_text:
+                                _, extracted_name, _, _ = extract_user_info_from_comment(comment_text)
+                                if extracted_name and extracted_name != f'کاربر_{user_id}':
+                                    user_name = extracted_name
+                                    break                
+                users[uid] = {
+                    'id': user_id,
+                    'name': user_name,
+                    'username': '',
+                    'telegram_username': '',
+                    'balance': 0,
+                    'volume': 1,
+                    'days': 30,
+                    'lang': 'fa',
+                    'referred_by': None,
+                    'has_purchased': True,
+                    'join_date': now_tehran().strftime('%Y/%m/%d'),
+                    'total_purchases': 0,
+                    'total_spent': 0,
+                    'last_purchase_date': now_tehran().strftime('%Y-%m-%d %H:%M:%S'),
+                    'is_active': True,
+                    'verified': False,
+                    'notes': f'ایجاد شده از همگام‌سازی - {now_tehran().strftime("%Y-%m-%d %H:%M:%S")}',
+                    'created_at': now_tehran_iso(),
+                    'updated_at': now_tehran_iso(),
+                    'coupon_code': None,
+                    'coupon_discount': 0,
+                    'coupon_applied': False,
+                    'approved_by_admin': True,
+                    'approved_date': now_tehran_iso(),
+                    'requested_approval': False,
+                    'registration_status': 'approved'
+                }
+        for uid, balance in user_balances.items():
+            if uid in users:
+                users[uid]['balance'] = balance
+                if uid in user_coupons:
+                    users[uid]['coupon_code'] = user_coupons[uid]['coupon_code']
+                    users[uid]['coupon_discount'] = user_coupons[uid]['coupon_discount']
+                    users[uid]['coupon_applied'] = user_coupons[uid]['coupon_applied']
+        
+        logger.info(f"💰 Balance for {len(user_balances)} user preserved")
+        logger.info('💾 Saving previous order data from the database...')
+        old_order_info, all_oids_by_email = _snapshot_existing_orders_by_email()
+        
+        logger.info(f"📋 Information for {len(old_order_info)} previous order saved from the database")
+        logger.info('📝 Updating orders based on the panel...')
+        
+        stats = {
+            'approved': 0,
+            'inactive': 0,
+            'deleted': 0,
+            'new': 0,
+            'total_checked': len(clients)
+        }
+        for client in clients:
+            email = client.get('email', '')
+            user_id = client.get('user_id')
+            is_active = client.get('enable', True)
+            old_info = old_order_info.get(email)
+            order_id, status, is_new, dup_deleted, _ = _upsert_synced_panel_order(
+                client, user_id, old_info, all_oids_by_email, is_user_sync=False
+            )
+            stats[status] += 1
+            if is_new:
+                stats['new'] += 1
+            stats['deleted'] += dup_deleted
+
+            saved_order = orders[str(order_id)]
+            volume_gb = saved_order.get('volume', 0)
+            days = saved_order.get('days', 30)
+            price = saved_order.get('price', 0)
+            is_test = saved_order.get('is_test', False)
+            if is_test and volume_gb < 1:
+                display_volume = f"{volume_gb * 1024:.1f}MB"
+            else:
+                display_volume = f"{volume_gb:.2f}GB"
+            
+            status_icon = "🟢" if is_active else "🔴"
+            logger.info(f"📝 Order #{order_id} - user {user_id} - {display_volume}/{days} days - {price} tomans - {status_icon}")
+        deleted_configs = []
+        for oid, order in orders.items():
+            if is_wg_panel_order(order):
+                continue
+            email = order.get('email')
+            if order.get('status') in ['approved', 'inactive'] and email and email not in clients_dict:
+                deleted_configs.append(order)
+
+        for order in deleted_configs:
+            orders[str(order['order_id'])]['status'] = 'deleted'
+            stats['deleted'] += 1
+            logger.info(f"🗑 Config #{order['order_id']} deleted from the panel - status changed to deleted")        
+        if _wg_is_enabled():
+            wg_sync_res = await wg_sync_deleted_configs()
+            stats['approved'] += wg_sync_res.get('active', 0)
+            stats['deleted'] += wg_sync_res.get('deleted', 0)
+            stats['total_checked'] += wg_sync_res.get('checked', 0)
+        invalidate_client_links_cache()
+        await save_all_async()
+        logger.info('✅ Database saved successfully')
+        logger.info("=" * 60)
+        logger.info("📊 Synchronization result:")
+        logger.info(f"  🟢 Active: {stats['approved']}")
+        logger.info(f"  🔴 Inactive: {stats['inactive']}")
+        logger.info(f"  🆕 New: {stats['new']}")
+        logger.info(f"  🗑 Deleted: {stats['deleted']}")
+        logger.info(f"  📋 Total: {stats['total_checked']}")
+        logger.info("=" * 60)
+        
+        return stats
+        
+    except Exception as e:
+        logger.error(f"❌ Error during synchronization: {e}", exc_info=True)
+        return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
+
+
+async def sync_user_configs(user_id: int) -> dict:
+    """
+    همگام‌سازی کامل یک کاربر با پنل — دقیقاً مثل sync_deleted_configs
+    ولی فقط روی سفارش‌های همین کاربر.
+    - کانفیگ جدید در پنل → سفارش جدید ساخته می‌شه
+    - کانفیگ حذف شده → status=deleted
+    - کانفیگ غیرفعال → status=inactive
+    - inbound_ids/inbound_details/volume/days آپدیت می‌شن
+    """
+    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
+    from services.wg_panel_service import is_wg_panel_order, wg_sync_user_configs
+    wg_checked, wg_deleted = (0, 0)
+    if _wg_is_enabled():
+        wg_checked, wg_deleted = await wg_sync_user_configs(user_id)
+
+    if not is_senai_panel_enabled():
+        return {
+            'approved': max(0, wg_checked - wg_deleted),
+            'inactive': 0,
+            'deleted': wg_deleted,
+            'new': 0,
+            'total_checked': wg_checked,
+        }
+
+    uid_str = str(user_id)
+
+    # ─── 1. حفظ موجودی و کوپن کاربر ───
+    user_balance = None
+    user_coupon = None
+    if uid_str in users:
+        user_balance = users[uid_str].get('balance', 0)
+        user_coupon = {
+            'coupon_code': users[uid_str].get('coupon_code'),
+            'coupon_discount': users[uid_str].get('coupon_discount', 0),
+            'coupon_applied': users[uid_str].get('coupon_applied', False),
+        }
+
+    # ─── 2. دریافت اینباندها (با force_refresh) ───
+    inbounds = await xui_get_inbounds(force_refresh=True)
+    if not inbounds:
+        logger.error(f"❌ [sync_user_configs] user={user_id}: No inbounds found")
+        return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
+
+    # ─── 3. جمع‌آوری کلاینت‌های پنل و تشخیص مالک واقعی هر ایمیل ───
+    aggregated_clients, panel_owner_by_email = _collect_panel_clients_from_inbounds(inbounds)
+    clients_dict = {
+        email: cdata
+        for email, cdata in aggregated_clients.items()
+        if cdata.get('is_bot_client') and cdata.get('user_id') == user_id
+    }
+    user_has_configs = bool(clients_dict)
+    clients = list(clients_dict.values())
+    logger.info(f"📊 [sync_user_configs] user={user_id}: {len(clients)} client in panel")
+
+    # ─── 4. آپدیت has_purchased ───
+    if user_has_configs and uid_str in users:
+        users[uid_str]['has_purchased'] = True
+        users[uid_str]['updated_at'] = now_tehran_iso()
+
+    # ─── 5. بازگرداندن موجودی و کوپن ───
+    if user_balance is not None and uid_str in users:
+        users[uid_str]['balance'] = user_balance
+        if user_coupon:
+            users[uid_str]['coupon_code'] = user_coupon['coupon_code']
+            users[uid_str]['coupon_discount'] = user_coupon['coupon_discount']
+            users[uid_str]['coupon_applied'] = user_coupon['coupon_applied']
+
+    # ─── 6. ذخیره اطلاعات سفارشات قبلی بر اساس ایمیل (شامل اصلاح مالکیت ناهماهنگ) ───
+    old_order_info, all_oids_by_email = _snapshot_existing_orders_by_email()
+    affected_cache_uids = {user_id}
+
+    # ─── 7. آپدیت / ساخت سفارش ───
+    stats = {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': len(clients)}
+
+    for client in clients:
+        email = client.get('email', '')
+        old_info = old_order_info.get(email)
+        _, status, is_new, dup_deleted, touched_uids = _upsert_synced_panel_order(
+            client, user_id, old_info, all_oids_by_email, is_user_sync=True
+        )
+        stats[status] += 1
+        if is_new:
+            stats['new'] += 1
+        stats['deleted'] += dup_deleted
+        affected_cache_uids.update(touched_uids)
+
+    # ─── 8. تشخیص کانفیگ‌های حذف‌شده یا منتقل‌شده به مالک دیگر ───
+    reassigned_emails = set()
+    for oid, order in list(orders.items()):
+        if not isinstance(order, dict):
+            continue
+        if is_wg_panel_order(order):
+            continue
+        if order.get('user_id') != user_id:
+            continue
+        email = str(order.get('email') or '').strip()
+        if order.get('status') in ['approved', 'inactive'] and email and email not in clients_dict:
+            if email in panel_owner_by_email and email in aggregated_clients:
+                actual_uid = panel_owner_by_email[email]
+                if actual_uid is not None and actual_uid != user_id:
+                    if email not in reassigned_emails:
+                        reassigned_emails.add(email)
+                        canonical_info = old_order_info.get(email)
+                        canonical_oid = (all_oids_by_email.get(email) or [str(oid)])[0]
+                        dup_for_user = sum(
+                            1 for d_oid in all_oids_by_email.get(email, [])
+                            if d_oid != str(canonical_oid)
+                            and isinstance(orders.get(d_oid), dict)
+                            and orders[d_oid].get('user_id') == user_id
+                            and orders[d_oid].get('status') in ('approved', 'inactive')
+                        )
+                        stats['deleted'] += dup_for_user
+                        _, _, _, _, touched_uids = _upsert_synced_panel_order(
+                            aggregated_clients[email],
+                            actual_uid,
+                            canonical_info,
+                            all_oids_by_email,
+                            is_user_sync=True,
+                        )
+                        affected_cache_uids.update(touched_uids)
+                        affected_cache_uids.add(actual_uid)
+                        if str(actual_uid) in users:
+                            users[str(actual_uid)]['has_purchased'] = True
+                        logger.info(
+                            f"🔄 [sync_user_configs] Order #{canonical_oid} ({email}) "
+                            f"reassigned to user {actual_uid} (dup_deleted_for_user={dup_for_user})"
+                        )
+                    continue
+            orders[str(oid)]['status'] = 'deleted'
+            orders[str(oid)]['updated_at'] = now_tehran_iso()
+            stats['deleted'] += 1
+            logger.info(f"🗑 [sync_user_configs] Order #{order['order_id']} (user {user_id}) → deleted")
+
+    stats['deleted'] += wg_deleted
+    stats['total_checked'] += wg_checked
+    stats['approved'] += max(0, wg_checked - wg_deleted)
+
+    # ─── 9. ذخیره ───
+    for touched_uid in affected_cache_uids:
+        invalidate_client_links_cache(user_id=touched_uid)
+    save_all()
+    logger.info(f"✅ [sync_user_configs] user={user_id} stats={stats}")
+    return stats
+
+     
+@router.message(IsAdmin(), lambda m: user_states.get(m.from_user.id, {}).get('awaiting_new_config'))
+async def add_new_config(message: Message):
+    
+    admin_id = message.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    if (message.text or "").strip() == "/cancel":
+        user_states.pop(admin_id, None)
+        await message.reply(t('i18n_cancel_add_config', lang))
+        return
+    try:
+        parts = message.text.split('|')
+        if len(parts) == 3:
+            vol, days, link = int(parts[0]), int(parts[1]), parts[2].strip()
+            if 1 <= vol <= 100 and 30 <= days <= 365:
+                cid = add_config_to_pool(vol, days, link)
+                await message.reply(t('config_added_gb_days_availab_a6f9984d3c', lang, fa_parts=lambda: (f'{cid}', f'{vol}', f'{days}', f'{get_available_configs_count()}'), en_parts=lambda: (f'{cid}', f'{vol}', f'{days}', f'{get_available_configs_count()}')))
+                logger.info(f"New config #{cid} added by admin")
+            else:
+                await message.reply(t('volume_1_100_or_days_30_365_07dac33c8f', lang))
+        else:
+            await message.reply(t('invalid_format_format_volume_bc9f694f0a', lang), parse_mode=ParseMode.MARKDOWN)
+    except Exception as e:
+        logger.error(f"Error adding new configuration: {e}")
+        await message.reply(t('processing_error_67db81edf7', lang))
+    user_states.pop(admin_id, None)  
+    
+@router.message(IsAdmin(), lambda m: user_states.get(m.from_user.id, {}).get('awaiting_manual_balance'))
+async def add_balance_manual(message: Message):
+    """افزایش/کاهش موجودی دستی - با حفظ کامل کوپن کاربر در دیتابیس"""
+    admin_id = message.from_user.id
+    lang = get_user(admin_id).get('lang', 'fa')
+    if (message.text or "").strip() == "/cancel":
+        user_states.pop(admin_id, None)
+        await message.reply(t('i18n_cancel_balance_change', lang))
+        return
+    full_state = user_states.get(admin_id, {})
+    
+    target_id = full_state.get('manual_balance_target')
+    action = full_state.get('balance_action', 'add')
+    target_coupon_code = full_state.get('target_coupon_code')
+    target_coupon_discount = full_state.get('target_coupon_discount')
+    target_coupon_applied = full_state.get('target_coupon_applied', False)
+    
+    logger.info(f"🔍 [add_balance_manual] starting - target={target_id}, action={action}")
+    logger.info(f"🔍 [add_balance_manual] user coupon from admin state: code={target_coupon_code}, applied={target_coupon_applied}")
+    
+    if not target_id:
+        await message.reply("❌ خطا: کاربر هدف یافت نشد")
+        user_states.pop(admin_id, None)
+        return
+    
+    target = get_user(target_id)
+    target_name_raw = target.get('name', f'کاربر_{target_id}')
+    target_name_escaped = html.escape(target_name_raw)
+    
+    try:
+        text = message.text.strip().replace(',', '').replace('،', '').replace(' ', '')
+        amount = int(text)
+        
+        if amount <= 0:
+            await message.reply(t('amount_must_be_greater_than_18abd5dfcd', lang))
+            return
+        
+        if action == 'reduce':
+            if amount > target.get('balance', 0):
+                await message.reply(
+                    t('amount_toman_is_more_than_us_61f3bb6249', lang, fa_parts=lambda: (f'{amount:,}', f"{target.get('balance', 0):,}"), en_parts=lambda: (f'{amount:,}', f"{target.get('balance', 0):,}"))
+                )
+                return
+            
+            new_balance = reduce_balance(target_id, amount)
+            if log_system:
+                await log_system.log_balance_change(
+                    user_id=target_id,
+                    amount=-amount,
+                    new_balance=new_balance,
+                    action="reduce",
+                    admin_id=admin_id
+                )
+            CustomLogger.log_event('BALANCE_REDUCE', 
+                f'Balance decreased for user {target_id}: {amount:,} Toman - new balance: {new_balance:,}', 
+                target_id)
+            target_lang = get_user(target_id).get('lang', 'fa')
+            try:
+                coupon_msg = ""
+                
+                await bot.send_message(target_id,
+                    t('amount_toman_deducted_by_adm_0f9c156f0c', target_lang, fa_parts=lambda: (f'{amount:,}', f'{new_balance:,}', f'{coupon_msg}'), en_parts=lambda: (f'{amount:,}', f'{new_balance:,}', f'{coupon_msg}'))
+                )
+            except Exception as e:
+                logger.error(f"Error sending message to user {target_id}: {e}")
+            await message.reply(
+                t('amount_toman_deducted_from_i_4f23ad9c28', lang, fa_parts=lambda: (f'{amount:,}', f'{target_name_escaped}', f'{target_id}', f"{target.get('balance', 0) + amount:,}", f'{new_balance:,}'), en_parts=lambda: (f'{amount:,}', f'{target_name_escaped}', f'{target_id}', f"{target.get('balance', 0) + amount:,}", f'{new_balance:,}'))
+            )
+            
+            logger.info(f"Admin deducted/added amount {amount} from user account {target_id} deducted")
+            
+        else:
+            new_balance = add_balance(target_id, amount)
+            if log_system:
+                await log_system.log_balance_change(
+                    user_id=target_id,
+                    amount=amount,
+                    new_balance=new_balance,
+                    action="add",
+                    admin_id=admin_id
+                )
+            CustomLogger.log_event('BALANCE_ADD', 
+                f'Balance increased for user {target_id}: {amount:,} Toman - new balance: {new_balance:,}', 
+                target_id)
+            target_lang = get_user(target_id).get('lang', 'fa')
+            try:
+                coupon_msg = ""
+                
+                await bot.send_message(target_id,
+                    t('amount_toman_added_by_admin_953e396b72', target_lang, fa_parts=lambda: (f'{amount:,}', f'{new_balance:,}', f'{coupon_msg}'), en_parts=lambda: (f'{amount:,}', f'{new_balance:,}', f'{coupon_msg}'))
+                )
+            except Exception as e:
+                logger.error(f"Error sending message to user {target_id}: {e}")
+            await message.reply(
+                t('amount_toman_added_to_id_new_110c218971', lang, fa_parts=lambda: (f'{amount:,}', f'{target_name_escaped}', f'{target_id}', f'{new_balance:,}'), en_parts=lambda: (f'{amount:,}', f'{target_name_escaped}', f'{target_id}', f'{new_balance:,}'))
+            )
+            
+            logger.info(f"Admin deducted/added amount {amount} to user account {target_id} added")
+        if target_coupon_applied and target_coupon_code:
+            coupon = COUPONS.get(target_coupon_code)
+            if coupon and coupon.get('status') == 'active':
+                if target_id not in coupon.get('used_by', []):
+                    user_states[target_id] = {
+                        'coupon_code': target_coupon_code,
+                        'coupon_applied': True,
+                        'coupon_discount': target_coupon_discount if target_coupon_discount else 0
+                    }
+                    save_coupon_to_user_db(target_id)
+                    logger.info(f"🏷️ [add_balance_manual] Coupon {target_coupon_code} for user {target_id} saved in the database")
+                else:
+                    logger.warning(f"⚠️ [add_balance_manual] Coupon {target_coupon_code} already used by user {target_id} has been used")
+                    clear_coupon_from_user_db(target_id)
+                    if target_id in user_states:
+                        user_states[target_id].pop('coupon_code', None)
+                        user_states[target_id].pop('coupon_discount', None)
+                        user_states[target_id].pop('coupon_applied', None)
+            else:
+                logger.warning(f"⚠️ [add_balance_manual] Coupon {target_coupon_code} is invalid")
+                clear_coupon_from_user_db(target_id)
+                if target_id in user_states:
+                    user_states[target_id].pop('coupon_code', None)
+                    user_states[target_id].pop('coupon_discount', None)
+                    user_states[target_id].pop('coupon_applied', None)
+        else:
+            logger.info(f"ℹ️ [add_balance_manual] User {target_id} has no active coupon")
+            clear_coupon_from_user_db(target_id)
+        if log_system:
+            await log_system.log_admin_action(
+                admin_id=admin_id,
+                action=f"{'Decrease' if action == 'reduce' else 'Increase'} balance",
+                details=f"User: {target_id} - Amount: {amount:,} Toman"
+            )
+        final_state = user_states.get(target_id, {})
+        logger.info(f"🔍 [add_balance_manual] Final status of user {target_id}: {final_state}")
+        user_states.pop(admin_id, None)
+        
+    except ValueError:
+        await message.reply(t('please_enter_a_valid_number_81a8ff099c', lang, fa_parts=lambda: (f'{html.escape(message.text)}',), en_parts=lambda: (f'{html.escape(message.text)}',)))
+    except Exception as e:
+        logger.error(f"Error in add_balance_manual: {e}", exc_info=True)
+        
+        if log_system:
+            await log_system.log_error(e, "add_balance_manual", target_id if 'target_id' in locals() else None)
+        CustomLogger.log_event('ERROR', f'Error in add_balance_manual: {e}', admin_id)
+        
+        await message.reply(f"❌ خطای غیرمنتظره: {html.escape(type(e).__name__)}")
+        user_states.pop(admin_id, None)
+    
+
+logger = logging.getLogger(__name__)
+
+def get_backup_list() -> list:
+    """دریافت لیست تمام فایل‌های بکاپ موجود"""
+    backup_dir = os.path.join(DATA_DIR, 'backups')
+    
+    logger.info(f"🔍 backup search in: {os.path.abspath(backup_dir)}")
+    
+    if not os.path.exists(backup_dir):
+        logger.warning(f"⚠️ Backup folder does not exist: {backup_dir}")
+        os.makedirs(backup_dir, exist_ok=True)
+        return []
+    
+    backups = []
+    for f in os.listdir(backup_dir):
+        if f.endswith('.json') or f.endswith('.backup'):
+            file_path = os.path.join(backup_dir, f)
+            logger.info(f"📁 Found: {f}")
+            timestamp_str = ""
+            if f.startswith('full_backup_'):
+                timestamp_str = f.replace('full_backup_', '').replace('.json', '')
+            elif f.startswith('before_restore_'):
+                timestamp_str = f.replace('before_restore_', '').replace('.json', '')
+            else:
+                pass
+            
+            try:
+                if timestamp_str:
+                    backup_time = datetime.strptime(timestamp_str, '%Y%m%d_%H%M%S')
+                else:
+                    backup_time = datetime.fromtimestamp(os.path.getmtime(file_path))
+            except Exception:
+                backup_time = datetime.fromtimestamp(os.path.getmtime(file_path))
+            
+            size = os.path.getsize(file_path)
+            backup_type = "unknown"
+            if f.startswith('full_backup_'):
+                backup_type = "full_backup"
+            elif f.startswith('before_restore_'):
+                backup_type = "before_restore"
+            elif f.endswith('.backup'):
+                backup_type = "auto_backup"
+            
+            backups.append({
+                'filename': f,
+                'path': file_path,
+                'timestamp': timestamp_str,
+                'date': backup_time,
+                'size': size,
+                'size_mb': size / (1024 * 1024),
+                'type': backup_type
+            })
+    backups.sort(key=lambda x: x['date'], reverse=True)
+    
+    logger.info(f"📊 found backup count: {len(backups)}")
+    for b in backups[:5]:
+        logger.info(f"  - {b['filename']} ({b['type']}) - {b['date'].strftime('%Y-%m-%d %H:%M:%S')}")
+    
+    return backups
+
+
+
+
+def get_backup_info(backup_file: str) -> Optional[dict]:
+    """دریافت اطلاعات یک فایل بکاپ بدون بارگذاری کامل"""
+    try:
+        with open(backup_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        
+        backup_info = data.get('backup_info', {})
+        stats = backup_info.get('stats', {})
+        ready_packages = data.get('ready_packages', {})
+        categories_count = len(ready_packages.get('categories', []))
+        test_service = data.get('test_service', {})
+        test_inbounds = test_service.get('inbound_ids', [])
+        
+        return {
+            'timestamp': backup_info.get('timestamp', 'N/A'),
+            'date': backup_info.get('date', 'N/A'),
+            'users_count': len(data.get('users', {})),
+            'orders_count': len(data.get('orders', {})),
+            'configs_count': len(data.get('configs', {}).get('configs', [])),
+            'blacklist_count': len(data.get('blacklist', {}).get('users', [])),
+            'total_revenue': stats.get('total_revenue', 0),
+            'packages_count': categories_count,
+            'test_inbounds': test_inbounds,
+            'version': backup_info.get('version', '1.0')
+        }
+    except Exception as e:
+        logger.error(f"Error reading backup information {backup_file}: {e}")
+        return None
+
+
+async def restore_from_backup(backup_file: str, restore_panel: bool = False) -> dict:
+    """بازگردانی کامل از فایل بکاپ با پشتیبانی از IP Limit"""
+    result = {
+        'success': False,
+        'restored_users': 0,
+        'restored_orders': 0,
+        'restored_configs': 0,
+        'restored_packages': 0,
+        'restored_test_settings': False,
+        'errors': []
+    }
+    
+    logger.info("=" * 60)
+    logger.info('🔄 starting backup restore process')
+    logger.info(f"📁 backup file: {backup_file}")
+    
+    try:
+        logger.info('📂 Loading backup file...')
+        data = load_json(backup_file, use_cache=False)
+        
+        if not data:
+            result['errors'].append("فایل بکاپ نامعتبر است یا خالی می‌باشد")
+            logger.error('❌ Invalid backup file')
+            return result
+        
+        logger.info('📊 Backup file contents:')
+        logger.info(f"  - users: {len(data.get('users', {}))} user")
+        logger.info(f"  - orders: {len(data.get('orders', {}))} orders")
+        logger.info(f"  - referrals: {len(data.get('referrals', {}))} referrals")
+        logger.info(f"  - configs: {len(data.get('configs', {}).get('configs', []))} configs")
+        logger.info(f"  - ready_packages: {len(data.get('ready_packages', {}).get('categories', []))} category")
+        logger.info(f"  - test_service: {data.get('test_service', {}).get('inbound_ids', [])}")
+        logger.info('💾 Backing up the current state before restore...')
+        current_backup = os.path.join(DATA_DIR, 'backups', f'before_restore_{now_tehran().strftime("%Y%m%d_%H%M%S")}.json')
+        daily_usage_before = {}
+        try:
+            daily_usage_before = usage_store.export_backup_data()
+        except Exception:
+            pass
+        sms_payments_before = {}
+        try:
+            from sms_payment_system import sms_payment_manager
+            sms_payments_before = sms_payment_manager.db.export_backup_data()
+        except Exception:
+            pass
+        alert_cache_before = {}
+        try:
+            alert_cache_path = os.path.join(DATA_DIR, 'alert_cache.json')
+            if os.path.exists(alert_cache_path):
+                with open(alert_cache_path, 'r', encoding='utf-8') as f_ac:
+                    alert_cache_before = json.load(f_ac)
+        except Exception:
+            pass
+
+        full_backup = {
+            'users': users,
+            'orders': orders,
+            'referrals': referrals,
+            'configs': configs_pool,
+            'feedback': feedbacks,
+            'chats': chats,
+            'blacklist': {'users': list(BLACKLIST)},
+            'ready_packages': READY_PACKAGES,
+            'test_service': TEST_SERVICE_STATUS,
+            'user_inbound_selection': USER_INBOUND_SELECTION,
+            'user_test_usage': USER_TEST_USAGE,
+            'shop_status': SHOP_STATUS,
+            'coupons': dict(COUPONS),
+            'daily_usage': daily_usage_before,
+            'sms_payments': sms_payments_before,
+            'alert_cache': alert_cache_before,
+            'backup_info': {
+                'timestamp': now_tehran().strftime('%Y%m%d_%H%M%S'),
+                'date': now_tehran_iso(),
+                'reason': 'before_restore'
+            }
+        }
+        
+        if save_json(current_backup, full_backup):
+            logger.info(f"✅ Backup of current state saved: {current_backup}")
+        else:
+            logger.warning("⚠️ Error saving backup of current state")
+        logger.info('👥 Restoring users...')
+        backup_users = data.get('users', {})
+        result['restored_users'] = len(backup_users)
+        users.clear()
+        users.update(backup_users)
+        logger.info(f"✅ {result['restored_users']} user restored")
+        logger.info('📋 Restoring orders...')
+        backup_orders = data.get('orders', {})
+        for oid, order_data in backup_orders.items():
+            if isinstance(order_data, dict):
+                if 'ip_limit' not in order_data:
+                    order_data['ip_limit'] = 0
+                    logger.info(f"📝 Added ip_limit field with value 0 to order {oid} added")
+        
+        result['restored_orders'] = len(backup_orders)
+        orders.clear()
+        orders.update(backup_orders)
+        logger.info(f"✅ {result['restored_orders']} order restored")
+        logger.info('🎁 Restoring referrals...')
+        backup_referrals = data.get('referrals', {})
+        referrals.clear()
+        referrals.update(backup_referrals)
+        logger.info(f"✅ {len(backup_referrals)} referral restored")
+        logger.info('📦 Restoring configs and settings...')
+        backup_configs = data.get('configs', {})
+        result['restored_configs'] = len(backup_configs.get('configs', []))
+        
+        configs_pool.clear()
+        configs_pool.update(backup_configs)
+        logger.info(f"✅ {result['restored_configs']} config restored")
+        logger.info('📦 Restoring ready-made packages...')
+        backup_ready = data.get('ready_packages', {})
+        if backup_ready and backup_ready.get('categories'):
+            READY_PACKAGES.clear()
+            READY_PACKAGES.update(backup_ready)
+            result['restored_packages'] = len(READY_PACKAGES.get('categories', []))
+            logger.info(f"✅ {result['restored_packages']} ready-package category restored")
+            
+            for cat in READY_PACKAGES.get('categories', []):
+                inbound_ids = cat.get('inbound_ids', [])
+                logger.info(f"  📡 {cat.get('name')}: inbounds = {inbound_ids if inbound_ids else 'default'}")
+        else:
+            logger.warning('⚠️ No ready packages found in the backup')
+        logger.info('🧪 Restoring test settings...')
+        backup_test = data.get('test_service', {})
+        if backup_test:
+            TEST_SERVICE_STATUS.clear()
+            TEST_SERVICE_STATUS.update(backup_test)
+            result['restored_test_settings'] = True
+            logger.info(f"✅ Test settings restored: inbounds = {TEST_SERVICE_STATUS.get('inbound_ids', [])}")
+        else:
+            logger.warning('⚠️ Test settings not found in the backup')
+        logger.info("📡 Restoring users' inbound selections...")
+        backup_inbound_selection = data.get('user_inbound_selection', {})
+        if backup_inbound_selection:
+            USER_INBOUND_SELECTION.clear()
+            USER_INBOUND_SELECTION.update(backup_inbound_selection)
+            logger.info(f"✅ Inbound selections {len(USER_INBOUND_SELECTION)} user restored")
+        logger.info('🧪 Restoring user tests...')
+        backup_test_usage = data.get('user_test_usage', {})
+        if backup_test_usage:
+            USER_TEST_USAGE.clear()
+            USER_TEST_USAGE.update(backup_test_usage)
+            logger.info(f"✅ Test {len(USER_TEST_USAGE)} user restored")
+        logger.info('🛒 Restoring sales status...')
+        backup_shop = data.get('shop_status', {})
+        if backup_shop:
+            SHOP_STATUS.clear()
+            SHOP_STATUS.update(backup_shop)
+            logger.info(f"✅ Sales status restored: {'open' if SHOP_STATUS.get('open') else 'closed'}")
+        logger.info('📝 Restoring feedback...')
+        backup_feedbacks = data.get('feedback', {})
+        feedbacks.clear()
+        feedbacks.update(backup_feedbacks)
+        logger.info(f"✅ {len(backup_feedbacks)} feedback restored")
+        logger.info('💬 Restoring chats...')
+        backup_chats = data.get('chats', {})
+        chats.clear()
+        chats.update(backup_chats)
+        logger.info(f"✅ {len(backup_chats)} chat restored")
+        logger.info('🚫 Restoring blacklist...')
+        backup_blacklist = data.get('blacklist', {})
+        BLACKLIST.clear()
+        BLACKLIST.update(set(backup_blacklist.get('users', [])))
+        logger.info(f"✅ {len(BLACKLIST)} user restored to the blacklist")
+        
+        logger.info('📊 Restoring daily usage statistics...')
+        backup_daily_usage = data.get('daily_usage', {})
+        if backup_daily_usage:
+            try:
+                usage_store.import_backup_data(backup_daily_usage)
+                logger.info('✅ Daily usage statistics successfully restored from backup file')
+            except Exception as ex_du:
+                logger.error(f"❌ Error restoring daily usage statistics: {ex_du}")
+
+        if 'coupons' in data and isinstance(data.get('coupons'), dict):
+            COUPONS.clear()
+            COUPONS.update(data['coupons'])
+            save_coupons(COUPONS)
+            logger.info(f"✅ {len(COUPONS)} coupons restored")
+
+        backup_sms_payments = data.get('sms_payments')
+        if backup_sms_payments and isinstance(backup_sms_payments, dict):
+            try:
+                from sms_payment_system import sms_payment_manager
+                sms_payment_manager.db.import_backup_data(backup_sms_payments)
+                logger.info('✅ SMS payments SQLite database restored from backup file')
+            except Exception as ex_sms:
+                logger.error(f"❌ Error restoring sms_payments database: {ex_sms}")
+
+        backup_alert_cache = data.get('alert_cache')
+        if isinstance(backup_alert_cache, dict):
+            try:
+                alert_cache_path = os.path.join(DATA_DIR, 'alert_cache.json')
+                with open(alert_cache_path, 'w', encoding='utf-8') as f_ac:
+                    json.dump(backup_alert_cache, f_ac, ensure_ascii=False, indent=2)
+                import main as _main_mod
+                als = getattr(_main_mod, 'alert_system', None)
+                if als and hasattr(als, '_load_cache_from_disk'):
+                    als._load_cache_from_disk()
+                logger.info('✅ Alert cache restored from backup file')
+            except Exception as ex_ac:
+                logger.error(f"❌ Error restoring alert_cache: {ex_ac}")
+
+        user_states.clear()
+        save_json(DB_FILES['user_states'], {})
+        _db_cache.clear()
+        _db_modified.clear()
+
+        logger.info('💾 Final database save...')
+        
+        configs_pool['ready_packages'] = READY_PACKAGES
+        configs_pool['test_service'] = TEST_SERVICE_STATUS
+        configs_pool['shop_status'] = SHOP_STATUS
+        
+        save_all()
+        logger.info('✅ Database saved')
+        logger.info('🔍 Final verification:')
+        logger.info(f"  - Ready-made packages: {len(READY_PACKAGES.get('categories', []))} category")
+        for cat in READY_PACKAGES.get('categories', []):
+            inbound_ids = cat.get('inbound_ids', [])
+            logger.info(f"    📡 {cat.get('name')}: inbounds = {inbound_ids if inbound_ids else 'default'}")
+        logger.info(f"  - Test settings: inbounds = {TEST_SERVICE_STATUS.get('inbound_ids', [])}")
+        
+        result['success'] = True
+        logger.info("=" * 60)
+        logger.info("✅ Backup restored successfully!")
+        logger.info(f"  📊 Users: {result['restored_users']}")
+        logger.info(f"  📋 Orders: {result['restored_orders']}")
+        logger.info(f"  📦 Configs: {result['restored_configs']}")
+        logger.info(f"  📦 Ready-made packages: {result['restored_packages']}")
+        logger.info(f"  🧪 Test settings: {'restored' if result['restored_test_settings'] else 'not found'}")
+        logger.info("=" * 60)
+        
+        result['warning'] = "⚠️ فقط دیتابیس ربات بازگردانی شد. کانفیگ‌های پنل به قوت خود باقی هستند."
+        
+        return result
+        
+    except FileNotFoundError as e:
+        logger.error(f"❌ Backup file not found: {e}")
+        result['errors'].append(f"فایل بکاپ یافت نشد: {str(e)}")
+        return result
+        
+    except json.JSONDecodeError as e:
+        logger.error(f"❌ Error decoding JSON: {e}")
+        result['errors'].append(f"فایل بکاپ خراب است: {str(e)}")
+        return result
+        
+    except Exception as e:
+        logger.error(f"❌ Error restoring backup: {e}", exc_info=True)
+        result['errors'].append(str(e))
+        return result
+    
+    
+@router.message(Command("check_backup"), IsAdmin())
+async def cmd_check_backup(message: Message):
+    """بررسی محتویات آخرین بکاپ (فقط ادمین)"""
+    if not getattr(message, "from_user", None) or message.from_user.id != ADMIN_ID_INT:
+        return
+    
+    backup_dir = os.path.join(DATA_DIR, 'backups')
+    backups = sorted(glob.glob(os.path.join(backup_dir, 'full_backup_*.json')), reverse=True)
+    
+    if not backups:
+        await message.reply("❌ هیچ بکاپی یافت نشد!")
+        return
+    
+    latest = backups[0]
+    
+    with open(latest, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    
+    force_settings = data.get('configs', {}).get('force_join_settings', {})
+    channels = force_settings.get('channels', [])
+    
+    text = f"""
+📁 <b>آخرین بکاپ:</b> <code>{os.path.basename(latest)}</code>
+📅 <b>تاریخ:</b> {datetime.fromtimestamp(os.path.getmtime(latest)).strftime('%Y-%m-%d %H:%M:%S')}
+💾 <b>حجم:</b> {os.path.getsize(latest) / 1024:.1f} KB
+
+📊 <b>محتوای بکاپ:</b>
+• 👥 کاربران: {len(data.get('users', {}))}
+• 📋 سفارشات: {len(data.get('orders', {}))}
+• 📦 کانفیگ‌ها: {len(data.get('configs', {}).get('configs', []))}
+
+🔒 <b>عضویت اجباری:</b>
+• وضعیت: {'🟢 فعال' if force_settings.get('enabled') else '🔴 غیرفعال'}
+• تعداد کانال‌ها: {len(channels)}
+
+<b>کانال‌ها:</b>
+"""
+    if channels:
+        for ch in channels:
+            text += f"• {ch.get('name', 'نامشخص')} - <code>{ch.get('id')}</code>\n"
+    else:
+        text += "• ❌ هیچ کانالی ذخیره نشده است!\n"
+    
+    await message.reply(text, parse_mode=ParseMode.HTML)
+
+@router.callback_query(F.data == "admin_restore_backup")
+@admin_only
+async def admin_restore_backup_menu(callback: CallbackQuery):
+    """نمایش منوی ریستور بکاپ با لیست بکاپ‌های موجود"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    backups = get_backup_list()
+    
+    if not backups:
+        text = t('b_no_backups_found_b_use_the_49eac74d05', lang)
+        
+        await callback.message.edit_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=t('back_14968ad63f', lang), callback_data="admin_panel")]
+            ])
+        )
+        await safe_answer(callback)
+        return
+    text = t('b_restore_from_backup_b_back_1e0a3124ce', lang, fa_parts=lambda: (f'{len(backups)}',), en_parts=lambda: (f'{len(backups)}',))
+    text += t('please_select_a_backup_9a9b5092f8', lang)
+    text += t('b_note_b_this_will_replace_c_5ba0eac4ff', lang)
+    
+    buttons = []
+    for backup in backups[:10]:
+        date_str = backup['date'].strftime('%Y-%m-%d %H:%M')
+        size_str = format_size(backup['size'])
+        
+        type_icon = {
+            'full_backup': '📦',
+            'before_restore': '🔄',
+            'auto_backup': '🤖',
+            'unknown': '📄'
+        }.get(backup.get('type', 'unknown'), '📄')
+        
+        label = f"{type_icon} {date_str} - {size_str}"
+        buttons.append([InlineKeyboardButton(
+            text=label,
+            callback_data=f"restore_backup_{backup['filename']}"
+        )])
+    
+    buttons.append([InlineKeyboardButton(
+        text=t('back_14968ad63f', lang),
+        callback_data="admin_panel"
+    )])
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("restore_backup_"))
+@admin_only
+async def admin_restore_backup_confirm(callback: CallbackQuery):
+    """نمایش اطلاعات بکاپ و تأیید ریستور"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    filename = callback.data.replace("restore_backup_", "")
+    backups = get_backup_list()
+    backup = None
+    for b in backups:
+        if b['filename'] == filename:
+            backup = b
+            break
+    
+    if not backup:
+        await callback.answer(t('backup_not_found_05b76432fc', lang), show_alert=True)
+        return
+    info = get_backup_info(backup['path'])
+    text = t('b_confirm_restore_backup_b_b_4ef7d37caf', lang, fa_parts=lambda: (f"{backup['filename']}", f"{backup['date'].strftime('%Y-%m-%d %H:%M:%S')}", f"{format_size(backup['size'])}", f"{(info.get('version', '1.0') if info else 'نامشخص')}", f"{(info['users_count'] if info else 'نامشخص')}", f"{(info['orders_count'] if info else 'نامشخص')}", f"{(info['configs_count'] if info else 'نامشخص')}", f"{(info['blacklist_count'] if info else 'نامشخص')}", f"{(info['packages_count'] if info else 'نامشخص')}", f"{(info['test_inbounds'] if info else 'نامشخص')}"), en_parts=lambda: (f"{backup['filename']}", f"{backup['date'].strftime('%Y-%m-%d %H:%M:%S')}", f"{format_size(backup['size'])}", f"{(info.get('version', '1.0') if info else 'Unknown')}", f"{(info['users_count'] if info else 'Unknown')}", f"{(info['orders_count'] if info else 'Unknown')}", f"{(info['configs_count'] if info else 'Unknown')}", f"{(info['blacklist_count'] if info else 'Unknown')}", f"{(info['packages_count'] if info else 'Unknown')}", f"{(info['test_inbounds'] if info else 'Unknown')}"))
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=t('yes_restore_e6002a5d56', lang),
+                callback_data=f"confirm_restore_{backup['filename']}",
+                style="danger"
+            ),
+            InlineKeyboardButton(
+                text=t('cancel_4197bafba5', lang),
+                callback_data="admin_restore_backup"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=t('view_full_details_556b9610f3', lang),
+                callback_data=f"restore_details_{backup['filename']}",
+                style="primary"
+            )
+        ]
+    ]
+    
+    await callback.message.edit_text(
+        text, 
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode=ParseMode.HTML
+    )
+    
+    await safe_answer(callback)
+
+@router.callback_query(F.data.startswith("restore_details_"))
+@admin_only
+async def restore_details(callback: CallbackQuery):
+    """نمایش جزئیات کامل بکاپ"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    filename = callback.data.replace("restore_details_", "")
+    backups = get_backup_list()
+    backup = None
+    for b in backups:
+        if b['filename'] == filename:
+            backup = b
+            break
+    
+    if not backup:
+        await callback.answer(t('backup_not_found_05b76432fc', lang), show_alert=True)
+        return
+    
+    try:
+        with open(backup['path'], 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        ready_packages = data.get('ready_packages', {})
+        test_service = data.get('test_service', {})
+        user_inbound_selection = data.get('user_inbound_selection', {})
+        user_test_usage = data.get('user_test_usage', {})
+        shop_status = data.get('shop_status', {})
+        
+        parts = (f"{backup['filename']}", f"{backup['date'].strftime('%Y-%m-%d %H:%M:%S')}", f"{len(data.get('users', {}))}", f"{len(data.get('orders', {}))}", f"{len(data.get('referrals', {}))}", f"{len(data.get('configs', {}).get('configs', []))}", f"{len(data.get('blacklist', {}).get('users', []))}")
+        text = t('b_full_backup_details_b_b_fi_6f509ab102', lang, fa_parts=lambda: parts, en_parts=lambda: parts)
+        for cat in ready_packages.get('categories', []):
+            inbound_ids = cat.get('inbound_ids', [])
+            cat_name = cat.get('name', '') if lang == 'fa' else cat.get('name_en', cat.get('name'))
+            text += f"  • {cat.get('icon', '📦')} {cat_name}: "
+            text += t('inbounds_96c3218ab4', lang, fa_parts=lambda: (f"{(inbound_ids if inbound_ids else t('i18n_backup_default', lang))}",), en_parts=lambda: (f"{(inbound_ids if inbound_ids else t('i18n_backup_default', lang))}",))
+            text += t('packages_608c71b148', lang, fa_parts=lambda: (f"{len(cat.get('packages', []))}",), en_parts=lambda: (f"{len(cat.get('packages', []))}",))
+
+        test_parts = (f"{(t('i18n_backup_active', lang) if test_service.get('enabled') else t('i18n_backup_inactive', lang))}", f"{test_service.get('volume', 5)}", f"{test_service.get('days', 3)}", f"{test_service.get('inbound_ids', [])}", f'{len(user_inbound_selection)}', f'{len(user_test_usage)}', f"{(t('i18n_backup_open', lang) if shop_status.get('open') else t('i18n_backup_closed', lang))}", f"{shop_status.get('message', t('i18n_backup_none', lang))}", f"{len(data.get('chats', {}))}", f"{len(data.get('feedback', {}))}")
+        text += t('b_test_settings_b_status_vol_1dd36faea6', lang, fa_parts=lambda: test_parts, en_parts=lambda: test_parts)
+        
+        buttons = [
+            [InlineKeyboardButton(
+                text=t('back_460da353ef', lang),
+                callback_data=f"restore_backup_{backup['filename']}"
+            )],
+            [InlineKeyboardButton(
+                text=t('restore_backup_b22e5e2b4f', lang),
+                callback_data=f"confirm_restore_{backup['filename']}",
+                style="success"
+            )]
+        ]
+        
+        await callback.message.edit_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            parse_mode=ParseMode.HTML
+        )
+        
+    except Exception as e:
+        logger.error(f"Error displaying backup details: {e}")
+        await callback.answer(t('error_showing_details_7b929c0cb5', lang), show_alert=True)
+    
+    await safe_answer(callback)
+        
+
+@router.callback_query(F.data.startswith("confirm_restore_"))
+@admin_only
+async def confirm_restore(callback: CallbackQuery):
+    """تأیید و اجرای ریستور بکاپ"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    filename = callback.data.replace("confirm_restore_", "")
+    backups = get_backup_list()
+    backup = None
+    for b in backups:
+        if b['filename'] == filename:
+            backup = b
+            break
+    
+    if not backup:
+        await callback.answer(t('backup_not_found_05b76432fc', lang), show_alert=True)
+        return
+    await callback.message.edit_text(
+        t('i18n_restoring_backup_wait', lang),
+        reply_markup=None
+    )
+    result = await restore_from_backup(backup['path'], restore_panel=False)
+
+    if result['success']:
+        test_settings_label = t('i18n_backup_settings_restored', lang) if result['restored_test_settings'] else t('i18n_backup_settings_not_found', lang)
+        text = t('b_backup_restored_successful_783253bf90', lang, fa_parts=lambda: (f"{result['restored_users']}", f"{result['restored_orders']}", f"{result['restored_configs']}", f"{result['restored_packages']}", f"{test_settings_label}", f"{result.get('warning', '')}"), en_parts=lambda: (f"{result['restored_users']}", f"{result['restored_orders']}", f"{result['restored_configs']}", f"{result['restored_packages']}", f"{test_settings_label}", f"{result.get('warning', '')}"))
+        
+        buttons = [
+            [InlineKeyboardButton(
+                text=t('back_to_admin_panel_676a1cf43f', lang),
+                callback_data="admin_panel",
+                style="primary"
+            )],
+            [InlineKeyboardButton(
+                text=t('view_orders_bdec673bda', lang),
+                callback_data="admin_orders"
+            )],
+            [InlineKeyboardButton(
+                text=t('check_ready_packages_14155c334f', lang),
+                callback_data="admin_ready_packages"
+            )]
+        ]
+        
+        await callback.message.edit_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            parse_mode=ParseMode.HTML
+        )
+        
+    else:
+        text = t('b_error_restoring_backup_b_e3279b3674', lang)
+        for err in result['errors']:
+            text += f"• {err}\n"
+        text += t('please_check_the_logs_b79c331f79', lang)
+        
+        buttons = [
+            [InlineKeyboardButton(
+                text=t('back_14968ad63f', lang),
+                callback_data="admin_restore_backup"
+            )]
+        ]
+        
+        await callback.message.edit_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            parse_mode=ParseMode.HTML
+        )
+    
+    await safe_answer(callback)
+
+@router.callback_query(F.data == "admin_manage_backups")
+@admin_only
+async def admin_manage_backups(callback: CallbackQuery):
+    """مدیریت بکاپ‌ها (حذف بکاپ‌های قدیمی و پاکسازی کامل)"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    backups = get_backup_list()
+    full_backups = [b for b in backups if b.get('type') == 'full_backup']
+    before_restore = [b for b in backups if b.get('type') == 'before_restore']
+    auto_backups = [b for b in backups if b.get('type') == 'auto_backup']
+    
+    total_size = sum(b['size'] for b in backups)
+    total_size_str = format_size(total_size)
+    
+    text = t('b_backup_manager_b_97db6a0dd5', lang)
+    text += t('b_backup_statistics_b_8ff1e435b6', lang)
+    text += t('full_backups_af04569bd7', lang, fa_parts=lambda: (f'{len(full_backups)}',), en_parts=lambda: (f'{len(full_backups)}',))
+    text += t('before_restore_backups_8fa581c1ff', lang, fa_parts=lambda: (f'{len(before_restore)}',), en_parts=lambda: (f'{len(before_restore)}',))
+    text += t('auto_backups_09978f1ce0', lang, fa_parts=lambda: (f'{len(auto_backups)}',), en_parts=lambda: (f'{len(auto_backups)}',))
+    text += t('total_size_a2498f0931', lang, fa_parts=lambda: (f'{total_size_str}',), en_parts=lambda: (f'{total_size_str}',))
+
+    if backups:
+        text += t('b_recent_backups_last_10_b_c34f4b5240', lang)
+        for backup in backups[:10]:
+            date_str = backup['date'].strftime('%Y-%m-%d %H:%M')
+            size_str = format_size(backup['size'])
+            type_icon = {
+                'full_backup': '📦',
+                'before_restore': '🔄',
+                'auto_backup': '🤖'
+            }.get(backup.get('type'), '📄')
+            text += f"{type_icon} {date_str} - {size_str} - {backup['filename']}\n"
+        if len(backups) > 10:
+            text += t('and_more_887de27f47', lang, fa_parts=lambda: (f'{len(backups) - 10}',), en_parts=lambda: (f'{len(backups) - 10}',))
+    else:
+        text += t('b_no_backups_found_b_41d9548cce', lang)
+        text += t('tips_0ffc51bcc6', lang)
+        text += t('use_the_backup_button_to_cre_806fc71112', lang)
+
+    text += t('select_an_operation_c1a5464279', lang)
+
+    buttons = [
+        [InlineKeyboardButton(
+            text="💾 تهیه بکاپ دستی اکنون" if lang == "fa" else "💾 Create Manual Backup Now",
+            callback_data="backup_db",
+            style="success",
+        )],
+        [InlineKeyboardButton(
+            text="⚙️ تنظیمات بکاپ خودکار" if lang == "fa" else "⚙️ Auto Backup Settings",
+            callback_data="task_mgr_view:auto_backup:backup",
+            style="primary",
+        )],
+        [InlineKeyboardButton(text=t('delete_all_backups_2d37586fa6', lang), callback_data="delete_all_backups_confirm", style="danger")],
+        [InlineKeyboardButton(text=t('delete_old_before_restore_7_fec346871f', lang), callback_data="delete_old_before_restore")],
+        [InlineKeyboardButton(text=t('delete_old_backups_30_days_17f6abe3a9', lang), callback_data="delete_old_backups")],
+        [InlineKeyboardButton(text=t('list_all_backups_8e68df44ee', lang), callback_data="list_all_backups")],
+        [InlineKeyboardButton(text=t('back_to_panel_63039f103a', lang), callback_data="admin_panel")]
+    ]
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "list_all_backups")
+@admin_only
+async def admin_list_all_backups(callback: CallbackQuery):
+    """نمایش لیست کامل همه بکاپ‌ها با امکان حذف تکی"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    backups = get_backup_list()
+    
+    if not backups:
+        await callback.answer(t('no_backups_ccaa6d3538', lang), show_alert=True)
+        return
+    
+    text = t('b_all_backups_list_b_count_d206148090', lang, fa_parts=lambda: (f'{len(backups)}',), en_parts=lambda: (f'{len(backups)}',))
+    text += t('click_on_a_backup_to_delete_45ee565939', lang)
+    
+    buttons = []
+    for backup in backups:
+        date_str = backup['date'].strftime('%Y-%m-%d %H:%M:%S')
+        size_str = format_size(backup['size'])
+        type_icon = {
+            'full_backup': '📦',
+            'before_restore': '🔄',
+            'auto_backup': '🤖'
+        }.get(backup.get('type'), '📄')
+        
+        buttons.append([InlineKeyboardButton(
+            text=f"❌ {type_icon} {date_str} - {size_str}",
+            callback_data=f"delete_single_backup_{backup['timestamp']}"
+        )])
+    
+    buttons.append([InlineKeyboardButton(
+        text=t('delete_all_backups_2d37586fa6', lang),
+        callback_data="delete_all_backups_confirm",
+        style="danger"
+    )])
+    buttons.append([InlineKeyboardButton(
+        text=t('back_14968ad63f', lang),
+        callback_data="admin_manage_backups"
+    )])
+    if len(buttons) > 15:
+        buttons = buttons[:20]
+        text += t('only_last_20_backups_are_sho_f215d64282', lang)
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "delete_all_backups_confirm")
+@admin_only
+async def admin_delete_all_backups_confirm(callback: CallbackQuery):
+    """تأیید حذف همه بکاپ‌ها"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    backups = get_backup_list()
+    total_size_str = format_size(sum(b['size'] for b in backups))
+    
+    text = t('b_warning_delete_all_backups_17fa76f2a2', lang, fa_parts=lambda: (f'{len(backups)}', f'{total_size_str}'), en_parts=lambda: (f'{len(backups)}', f'{total_size_str}'))
+    buttons = [
+        [
+            InlineKeyboardButton(text=t('yes_delete_all_b5b9a2f4c7', lang), callback_data="delete_all_backups_execute", style="danger"),
+            InlineKeyboardButton(text=t('cancel_4197bafba5', lang), callback_data="admin_manage_backups")
+        ]
+    ]
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data == "delete_all_backups_execute")
+@admin_only
+async def admin_delete_all_backups_execute(callback: CallbackQuery):
+    """اجرای حذف همه بکاپ‌ها"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    backups = get_backup_list()
+    
+    await callback.message.edit_text(t('deleting_all_backups_7648a078ed', lang))
+    
+    deleted_count = 0
+    failed_count = 0
+    total_freed_size = 0
+    
+    for backup in backups:
+        try:
+            size = backup['size']
+            os.remove(backup['path'])
+            deleted_count += 1
+            total_freed_size += size
+            logger.info(f"🗑 Backup deleted: {backup['filename']}")
+        except Exception as e:
+            failed_count += 1
+            logger.error(f"❌ Error deleting backup {backup['filename']}: {e}")
+    
+    total_freed_str = format_size(total_freed_size)
+    if log_system:
+        await log_system.log_admin_action(
+            callback.from_user.id,
+            "Deleted all backups",
+            details=f"Deleted: {deleted_count} | Freed space: {total_freed_str}"
+        )
+    
+    text = t('b_backup_deletion_completed_82e2f36ddc', lang, fa_parts=lambda: (f'{deleted_count}', f'{failed_count}', f'{total_freed_str}'), en_parts=lambda: (f'{deleted_count}', f'{failed_count}', f'{total_freed_str}'))
+    
+    buttons = [[InlineKeyboardButton(
+        text=t('back_to_panel_63039f103a', lang),
+        callback_data="admin_panel"
+    )]]
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_answer(callback)
+
+
+@router.callback_query(F.data.startswith("delete_single_backup_"))
+@admin_only
+async def admin_delete_single_backup(callback: CallbackQuery):
+    """حذف یک بکاپ خاص"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    timestamp = callback.data.replace("delete_single_backup_", "")
+    
+    backups = get_backup_list()
+    backup = None
+    for b in backups:
+        if b['timestamp'] == timestamp:
+            backup = b
+            break
+    
+    if not backup:
+        await callback.answer(t('backup_not_found_05b76432fc', lang), show_alert=True)
+        return
+    
+    try:
+        size_str = format_size(backup['size'])
+        os.remove(backup['path'])
+        
+        if log_system:
+            await log_system.log_admin_action(
+                callback.from_user.id,
+                "Deleted single backup",
+                details=f"File: {backup['filename']} | Size: {size_str}"
+            )
+        
+        await callback.answer(
+            t('backup_deleted_42abafc548', lang, fa_parts=lambda: (f'{size_str}',), en_parts=lambda: (f'{size_str}',)),
+            show_alert=True
+        )
+        await admin_list_all_backups(callback)
+        
+    except Exception as e:
+        logger.error(f"Error deleting backup: {e}", exc_info=True)
+        err_type = html.escape(type(e).__name__)
+        await callback.answer(t('error_30ed4c9bcc', lang, fa_parts=lambda: (err_type,), en_parts=lambda: (err_type,)), show_alert=True)
+
+
+@router.callback_query(F.data == "delete_old_backups")
+@admin_only
+async def admin_delete_old_backups(callback: CallbackQuery):
+    """حذف بکاپ‌های قدیمی (بیشتر از 30 روز)"""
+    
+    lang = get_user(callback.from_user.id).get('lang', 'fa')
+    
+    await callback.message.edit_text(t('i18n_checking_old_backups', lang))
+    
+    backups = get_backup_list()
+    cutoff = datetime.now() - timedelta(days=30)
+    
+    deleted_count = 0
+    failed_count = 0
+    total_freed_mb = 0
+    deleted_files = []
+    
+    for backup in backups:
+        if backup['date'] < cutoff:
+            try:
+                size_mb = backup['size_mb']
+                os.remove(backup['path'])
+                deleted_count += 1
+                total_freed_mb += size_mb
+                deleted_files.append(backup['filename'])
+                logger.info(f"🗑 Old backup deleted: {backup['filename']}")
+            except Exception as e:
+                failed_count += 1
+                logger.error(f"❌ Error deleting backup {backup['filename']}: {e}")
+    if log_system:
+        await log_system.log_admin_action(
+            callback.from_user.id,
+            "Deleted old backups",
+            details=f"Deleted: {deleted_count} | Space freed: {total_freed_mb:.1f} MB"
+        )
+    
+    text = t('b_old_backups_deleted_b_b_re_3fdf0e7fc7', lang, fa_parts=lambda: (f'{deleted_count}', f'{failed_count}', f'{total_freed_mb:.1f}', f"{(f'📋 <b>فایل\u200cهای حذف شده:</b>' if deleted_files else '')}"), en_parts=lambda: (f'{deleted_count}', f'{failed_count}', f'{total_freed_mb:.1f}', f"{(f'📋 <b>Deleted files:</b>' if deleted_files else '')}"))
+    for f in deleted_files[:5]:
+        text += f"• {f}\n"
+    if len(deleted_files) > 5:
+        text += t('and_more_89a633a3b5', lang, fa_parts=lambda: (f'{len(deleted_files) - 5}',), en_parts=lambda: (f'{len(deleted_files) - 5}',))
+    
+    buttons = [[InlineKeyboardButton(
+        text=t('back_to_manager_36a93bc9a4', lang),
+        callback_data="admin_manage_backups"
+    )]]
+    
+    await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await safe_answer(callback)
+ 
+    

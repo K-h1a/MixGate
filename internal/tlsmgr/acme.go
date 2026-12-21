@@ -11,6 +11,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -39,10 +42,11 @@ type IssuedCert struct {
 }
 
 type ACMEIssuer struct {
-	DirectoryURL string
-	CertsDir     string
-	WebrootDir   string
-	HTTPClient   *http.Client
+	DirectoryURL        string
+	CertsDir            string
+	WebrootDir          string
+	HTTPClient          *http.Client
+	ChallengeListenAddr string
 }
 
 func NewACMEIssuer(certsDir, webrootDir string) *ACMEIssuer {
@@ -104,6 +108,105 @@ func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmp, dst)
 }
 
+func ensureACMEWebrootPerms(webroot string) (string, error) {
+	wellKnown := filepath.Join(webroot, ".well-known")
+	challengeDir := filepath.Join(wellKnown, "acme-challenge")
+	if err := os.MkdirAll(challengeDir, 0o755); err != nil {
+		return "", err
+	}
+	_ = os.Chmod(webroot, 0o755)
+	_ = os.Chmod(wellKnown, 0o755)
+	_ = os.Chmod(challengeDir, 0o755)
+	return challengeDir, nil
+}
+
+func isTCPAddrListening(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func verifyLocalACMEChallenge(ctx context.Context, probeAddr, domain, token, expectedBody string) bool {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	url := fmt.Sprintf("http://%s/.well-known/acme-challenge/%s", probeAddr, token)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	req.Host = domain
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(body)) == strings.TrimSpace(expectedBody)
+}
+
+func NewACMEChallengeHandler(webroot string) http.Handler {
+	fs := http.FileServer(http.Dir(webroot))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			fs.ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	})
+}
+
+func StartTempACMEChallengeServer(listenAddr, webroot string) (*http.Server, string, error) {
+	if strings.TrimSpace(listenAddr) == "" {
+		listenAddr = ":80"
+	}
+	if _, err := ensureACMEWebrootPerms(webroot); err != nil {
+		return nil, "", fmt.Errorf("prepare acme challenge dir: %w", err)
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil && listenAddr == ":80" {
+		ln, err = net.Listen("tcp4", "0.0.0.0:80")
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	srv := &http.Server{
+		Handler:           NewACMEChallengeHandler(webroot),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return srv, ln.Addr().String(), nil
+}
+
+func probeAddrForListen(listenAddr string) string {
+	trimmed := strings.TrimSpace(listenAddr)
+	if trimmed == "" || trimmed == ":80" || trimmed == "0.0.0.0:80" || trimmed == "[::]:80" {
+		return "127.0.0.1:80"
+	}
+	host, port, err := net.SplitHostPort(trimmed)
+	if err != nil || port == "" || port == "0" {
+		return ""
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
+}
+
 func (a *ACMEIssuer) IssueDomain(ctx context.Context, domain, email string) (*IssuedCert, error) {
 	cleanDomain := strings.ToLower(strings.TrimSpace(domain))
 	if cleanDomain == "" {
@@ -148,9 +251,31 @@ func (a *ACMEIssuer) IssueDomain(ctx context.Context, domain, email string) (*Is
 		return nil, fmt.Errorf("acme authorize order for %s failed: %w", cleanDomain, err)
 	}
 
-	challengeDir := filepath.Join(a.WebrootDir, ".well-known", "acme-challenge")
-	if err := os.MkdirAll(challengeDir, 0o755); err != nil {
+	challengeDir, err := ensureACMEWebrootPerms(a.WebrootDir)
+	if err != nil {
 		return nil, fmt.Errorf("create acme challenge dir: %w", err)
+	}
+
+	listenAddr := strings.TrimSpace(a.ChallengeListenAddr)
+	if listenAddr == "" {
+		listenAddr = ":80"
+	}
+	probeAddr := probeAddrForListen(listenAddr)
+	var tempSrv *http.Server
+	tempBoundAddr := ""
+	needTempServer := probeAddr == "" || !isTCPAddrListening(probeAddr)
+	if needTempServer {
+		if srv, boundAddr, sErr := StartTempACMEChallengeServer(listenAddr, a.WebrootDir); sErr == nil {
+			tempSrv = srv
+			tempBoundAddr = boundAddr
+			defer func() {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = tempSrv.Shutdown(shutCtx)
+			}()
+		} else if a.ChallengeListenAddr != "" {
+			return nil, fmt.Errorf("start temporary acme http-01 server on %s: %w", listenAddr, sErr)
+		}
 	}
 
 	for _, authzURL := range order.AuthzURLs {
@@ -177,11 +302,34 @@ func (a *ACMEIssuer) IssueDomain(ctx context.Context, domain, email string) (*Is
 			return nil, fmt.Errorf("compute http-01 challenge response: %w", kErr)
 		}
 
-		tokenFile := filepath.Join(challengeDir, filepath.Base(httpChal.Token))
+		tokenName := filepath.Base(httpChal.Token)
+		tokenFile := filepath.Join(challengeDir, tokenName)
 		if wErr := writeFileAtomic(tokenFile, []byte(keyAuth), 0o644); wErr != nil {
 			return nil, fmt.Errorf("write acme challenge token: %w", wErr)
 		}
+		_ = os.Chmod(tokenFile, 0o644)
 		defer os.Remove(tokenFile)
+
+		checkAddr := tempBoundAddr
+		if checkAddr == "" {
+			checkAddr = probeAddr
+		}
+		if checkAddr != "" && !verifyLocalACMEChallenge(ctx, checkAddr, cleanDomain, tokenName, keyAuth) {
+			if tempSrv == nil && !isTCPAddrListening(probeAddr) {
+				if srv, boundAddr, sErr := StartTempACMEChallengeServer(listenAddr, a.WebrootDir); sErr == nil {
+					tempSrv = srv
+					tempBoundAddr = boundAddr
+					defer func() {
+						shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						defer cancel()
+						_ = tempSrv.Shutdown(shutCtx)
+					}()
+					_ = verifyLocalACMEChallenge(ctx, boundAddr, cleanDomain, tokenName, keyAuth)
+				}
+			} else {
+				log.Printf("acme local http-01 self-check did not match on %s for %s (continuing)", checkAddr, cleanDomain)
+			}
+		}
 
 		if _, accErr := client.Accept(ctx, httpChal); accErr != nil {
 			return nil, fmt.Errorf("accept http-01 challenge for %s: %w", cleanDomain, accErr)

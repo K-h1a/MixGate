@@ -25,6 +25,7 @@ import (
 	"mixgate/internal/panelpoller"
 	"mixgate/internal/pki"
 	"mixgate/internal/subserver"
+	"mixgate/internal/tlsmgr"
 	"mixgate/web"
 )
 
@@ -120,14 +121,15 @@ func run() error {
 	tlsMgr := apiServer.TLSManager()
 	tlsMgr.StartRenewalLoop(ctx, nil)
 	defer tlsMgr.StopRenewalLoop()
+	nginxProxyHTTP := nginxmgr.IsNginxHTTPProxyActive()
 	var activeTLS *tls.Config
-	if tlsMgr.Enabled(ctx) {
+	if tlsMgr.Enabled(ctx) && !nginxProxyHTTP {
 		activeTLS = tlsMgr.TLSConfig()
 	}
 
 	panelBindHost := cfg.PanelHost
 	subBindHost := cfg.SubHost
-	if store.GetSettingOrDefault(ctx, "strict_domain_lock", "false") == "true" {
+	if nginxProxyHTTP || store.GetSettingOrDefault(ctx, "strict_domain_lock", "false") == "true" {
 		if _, stErr := os.Stat(nginxmgr.DefaultSitesEnabled); stErr == nil {
 			if cfg.PanelDomain != "" && (panelBindHost == "" || panelBindHost == "0.0.0.0") {
 				panelBindHost = "127.0.0.1"
@@ -137,6 +139,17 @@ func run() error {
 			}
 		}
 	}
+
+	panelScheme := "http"
+	if activeTLS != nil || nginxmgr.HasActiveHTTPSForDomain(cfg.PanelDomain) {
+		panelScheme = "https"
+	}
+	superPath := ""
+	if super, sErr := findSuperAdmin(ctx, store); sErr == nil && super != nil {
+		superPath = super.CustomPath
+	}
+	displayPanelURL := resolvePanelDisplayURL(ctx, store, cfg, superPath)
+	displaySubURL := subserver.BaseURL(ctx, store, cfg)
 
 	panelHTTP := &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", panelBindHost, cfg.PanelPort),
@@ -161,7 +174,7 @@ func run() error {
 
 	errCh := make(chan error, 3)
 	go func() {
-		log.Printf("MixGate Admin Panel listening on %s", panelHTTP.Addr)
+		log.Printf("MixGate Admin Panel listening on %s (scheme=%s, url=%s)", panelHTTP.Addr, panelScheme, displayPanelURL)
 		var serveErr error
 		if activeTLS != nil {
 			ln, lnErr := net.Listen("tcp", panelHTTP.Addr)
@@ -169,7 +182,7 @@ func run() error {
 				errCh <- fmt.Errorf("panel listen: %w", lnErr)
 				return
 			}
-			serveErr = panelHTTP.Serve(tls.NewListener(ln, activeTLS))
+			serveErr = panelHTTP.Serve(tlsmgr.NewHTTPSRedirectListener(ln, activeTLS))
 		} else {
 			serveErr = panelHTTP.ListenAndServe()
 		}
@@ -179,7 +192,7 @@ func run() error {
 	}()
 
 	go func() {
-		log.Printf("MixGate Subscription Server listening on %s:%d", cfg.SubHost, cfg.SubPort)
+		log.Printf("MixGate Subscription Server listening on %s:%d (url=%s)", subBindHost, cfg.SubPort, displaySubURL)
 		if serveErr := subSrv.Start(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("sub server: %w", serveErr)
 		}

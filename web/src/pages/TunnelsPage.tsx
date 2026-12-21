@@ -330,10 +330,12 @@ export function TunnelsPage() {
   });
 
   const restartRelayMutation = useMutation({
-    mutationFn: (id: number) => api.restartNodeEngine(id, 'tunnels'),
+    mutationFn: ({ id, engine = 'tunnels' }: { id: number; engine?: string }) => api.restartNodeEngine(id, engine),
     onSuccess: () => {
-      setFeedback({ type: 'ok', text: isFa ? 'موتور تانل ری‌استارت شد.' : 'Tunnel engine restart dispatched.' });
+      setFeedback({ type: 'ok', text: isFa ? 'دستور راه‌اندازی مجدد ارسال شد.' : 'Restart command dispatched to Iran relay.' });
+      queryClient.invalidateQueries({ queryKey: ['nodes'] });
     },
+    onError: (err) => setFeedback({ type: 'err', text: err instanceof ApiError ? err.message : 'Restart failed' }),
   });
 
   const openCreateTunnel = () => {
@@ -837,24 +839,38 @@ export function TunnelsPage() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1">
-                        {outdated && isOnline && (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => updateRelayMutation.mutate(relay.id)}
-                          >
-                            <DownloadCloud className="h-3.5 w-3.5" />
-                            {isFa ? 'بروزرسانی' : 'Update'}
-                          </Button>
-                        )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant={outdated ? 'primary' : 'secondary'}
+                          onClick={() => updateRelayMutation.mutate(relay.id)}
+                          disabled={!isOnline || updateRelayMutation.isPending}
+                        >
+                          <DownloadCloud className="h-3.5 w-3.5" />
+                          {isFa ? 'بروزرسانی' : 'Update'}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => restartRelayMutation.mutate({ id: relay.id, engine: 'tunnels' })}
+                          disabled={!isOnline || restartRelayMutation.isPending}
+                          title={isFa ? 'ریستارت موتورهای تانل' : 'Restart Tunnel Engines'}
+                        >
+                          <RotateCw className="h-3.5 w-3.5" />
+                          {isFa ? 'ریستارت' : 'Restart'}
+                        </Button>
                         <Button
                           size="sm"
                           variant="ghost"
-                          onClick={() => restartRelayMutation.mutate(relay.id)}
-                          disabled={!isOnline}
+                          onClick={() => {
+                            if (window.confirm(isFa ? 'سرویس ایجنت mixel ریستارت شود؟' : 'Restart mixel agent process on this Iran relay?')) {
+                              restartRelayMutation.mutate({ id: relay.id, engine: 'agent' });
+                            }
+                          }}
+                          disabled={!isOnline || restartRelayMutation.isPending}
+                          title={isFa ? 'ریستارت ایجنت' : 'Restart Agent'}
                         >
-                          <RotateCw className="h-3.5 w-3.5" />
+                          {isFa ? 'ریستارت ایجنت' : 'Restart Agent'}
                         </Button>
                         <Button
                           size="sm"

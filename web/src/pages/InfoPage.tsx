@@ -283,7 +283,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   });
 
   const restartEngineMutation = useMutation({
-    mutationFn: (id: number) => api.restartNodeEngine(id, 'all'),
+    mutationFn: ({ id, engine = 'all' }: { id: number; engine?: string }) => api.restartNodeEngine(id, engine),
     onSuccess: () => {
       setOpsFeedback({ type: 'ok', text: t.info.engineRestartSent });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
@@ -296,7 +296,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   });
 
   const data = infoQuery.data;
-  const masterVersion = data?.master_version ?? 'v0.7.0';
+  const masterVersion = data?.master_version ?? 'v0.8.0';
   const dbEngine = (data?.db_engine || 'sqlite').toLowerCase();
   const dbEngineLabel = dbEngine === 'postgres' || dbEngine === 'postgresql' ? 'PostgreSQL' : 'SQLite';
   const liveXrayVersion = data?.xray_version || '';
@@ -515,26 +515,39 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                   size="sm"
                   variant="secondary"
                   disabled={restartEngineMutation.isPending}
-                  onClick={() => restartEngineMutation.mutate(node.id)}
+                  onClick={() => restartEngineMutation.mutate({ id: node.id, engine: 'all' })}
                 >
                   <RotateCw className="h-3 w-3" />
-                  {t.info.restartEngine}
+                  {isMixel ? (isFa ? 'ریستارت تانل‌ها' : 'Restart') : t.info.restartEngine}
                 </Button>
-                {(isOutdated || isUpdating) && (
+                {isMixel && (
                   <Button
                     size="sm"
-                    variant="primary"
-                    disabled={updateNodeMutation.isPending || isUpdating}
-                    onClick={() => updateNodeMutation.mutate(node.id)}
+                    variant="ghost"
+                    disabled={restartEngineMutation.isPending}
+                    onClick={() => {
+                      if (window.confirm(isFa ? 'سرویس mixel روی این سرور ایران ریستارت شود؟' : 'Restart mixel agent process on this Iran relay?')) {
+                        restartEngineMutation.mutate({ id: node.id, engine: 'agent' });
+                      }
+                    }}
                   >
-                    {isUpdating ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <DownloadCloud className="h-3 w-3" />
-                    )}
-                    {t.info.updateNow}
+                    <Power className="h-3 w-3" />
+                    {isFa ? 'ریستارت ایجنت' : 'Restart Agent'}
                   </Button>
                 )}
+                <Button
+                  size="sm"
+                  variant={isOutdated || isUpdating ? 'primary' : 'secondary'}
+                  disabled={updateNodeMutation.isPending || isUpdating}
+                  onClick={() => updateNodeMutation.mutate(node.id)}
+                >
+                  {isUpdating ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <DownloadCloud className="h-3 w-3" />
+                  )}
+                  {isOutdated ? t.info.updateNow : (isFa ? 'بروزرسانی' : 'Update')}
+                </Button>
               </>
             )}
             <span>
@@ -629,12 +642,16 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
 
             <Badge tone="neutral">
               <Database className="h-3 w-3" />
-              {dbEngineLabel}
+              <span>{isFa ? 'دیتابیس:' : 'DB:'}</span>
+              <span dir="ltr" className="font-mono font-semibold text-ink">
+                {dbEngineLabel}
+              </span>
             </Badge>
 
-            <Badge tone="emerald" dot>
+            <Badge tone="emerald">
               <Clock className="h-3 w-3" />
-              <span dir="ltr" className="font-mono">
+              <span>{isFa ? 'آپتایم پنل:' : 'Panel Uptime:'}</span>
+              <span dir="ltr" className="font-mono font-semibold">
                 {formatUptime(data?.panel_uptime_sec)}
               </span>
             </Badge>

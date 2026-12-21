@@ -177,6 +177,7 @@ func BuildFullConfigWithPolicy(
 				cObj := map[string]any{
 					"id":    cc.UUID,
 					"email": cl.EmailOrName,
+					"level": 0,
 				}
 				if flow != "" {
 					cObj["flow"] = flow
@@ -210,6 +211,7 @@ func BuildFullConfigWithPolicy(
 					"id":      cc.UUID,
 					"alterId": 0,
 					"email":   cl.EmailOrName,
+					"level":   0,
 				})
 				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
@@ -231,6 +233,7 @@ func BuildFullConfigWithPolicy(
 				clients = append(clients, map[string]any{
 					"password": cc.Password,
 					"email":    cl.EmailOrName,
+					"level":    0,
 				})
 				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
@@ -265,6 +268,7 @@ func BuildFullConfigWithPolicy(
 					"password": cc.Password,
 					"email":    cl.EmailOrName,
 					"method":   method,
+					"level":    0,
 				})
 				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
@@ -292,6 +296,7 @@ func BuildFullConfigWithPolicy(
 				clients = append(clients, map[string]any{
 					"password": cc.Password,
 					"email":    cl.EmailOrName,
+					"level":    0,
 				})
 				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
@@ -435,8 +440,10 @@ func BuildFullConfigWithPolicy(
 				},
 			},
 			"system": map[string]any{
-				"statsInboundUplink":   true,
-				"statsInboundDownlink": true,
+				"statsInboundUplink":    true,
+				"statsInboundDownlink":  true,
+				"statsOutboundUplink":   true,
+				"statsOutboundDownlink": true,
 			},
 		},
 		"inbounds":  xrayInbounds,

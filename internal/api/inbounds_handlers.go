@@ -31,10 +31,14 @@ import (
 type inboundPayload struct {
 	NodeID              int64           `json:"node_id"`
 	Tag                 string          `json:"tag"`
+	Remark              *string         `json:"remark"`
 	Protocol            string          `json:"protocol"`
 	ListenPort          int             `json:"listen_port"`
 	SettingsJSON        json.RawMessage `json:"settings"`
 	AcceptProxyProtocol *bool           `json:"accept_proxy_protocol"`
+	TotalBytes          *int64          `json:"total_bytes"`
+	ExpiryTime          *int64          `json:"expiry_time"`
+	TrafficReset        *string         `json:"traffic_reset"`
 	Enabled             *bool           `json:"enabled"`
 }
 
@@ -171,15 +175,35 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if req.AcceptProxyProtocol != nil {
 		acceptProxy = *req.AcceptProxyProtocol
 	}
+	remark := ""
+	if req.Remark != nil {
+		remark = strings.TrimSpace(*req.Remark)
+	}
+	var totalBytes int64
+	if req.TotalBytes != nil && *req.TotalBytes > 0 {
+		totalBytes = *req.TotalBytes
+	}
+	var expiryTime int64
+	if req.ExpiryTime != nil && *req.ExpiryTime > 0 {
+		expiryTime = *req.ExpiryTime
+	}
+	trafficReset := "never"
+	if req.TrafficReset != nil {
+		trafficReset = database.NormalizeInboundTrafficReset(*req.TrafficReset)
+	}
 
 	inb := &models.Inbound{
 		NodeID:              req.NodeID,
 		Tag:                 req.Tag,
+		Remark:              remark,
 		Protocol:            req.Protocol,
 		Engine:              engine,
 		ListenPort:          req.ListenPort,
 		SettingsJSON:        normalizedSettings,
 		AcceptProxyProtocol: acceptProxy,
+		TotalBytes:          totalBytes,
+		ExpiryTime:          expiryTime,
+		TrafficReset:        trafficReset,
 		Enabled:             enabled,
 	}
 	id, err := s.store.CreateInbound(r.Context(), inb)
@@ -264,6 +288,26 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 	if req.AcceptProxyProtocol != nil {
 		existing.AcceptProxyProtocol = *req.AcceptProxyProtocol
 	}
+	if req.Remark != nil {
+		existing.Remark = strings.TrimSpace(*req.Remark)
+	}
+	if req.TotalBytes != nil {
+		if *req.TotalBytes < 0 {
+			existing.TotalBytes = 0
+		} else {
+			existing.TotalBytes = *req.TotalBytes
+		}
+	}
+	if req.ExpiryTime != nil {
+		if *req.ExpiryTime < 0 {
+			existing.ExpiryTime = 0
+		} else {
+			existing.ExpiryTime = *req.ExpiryTime
+		}
+	}
+	if req.TrafficReset != nil {
+		existing.TrafficReset = database.NormalizeInboundTrafficReset(*req.TrafficReset)
+	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
 	}
@@ -285,6 +329,31 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 		if len(affectedTunnelNodes) > 0 {
 			s.pushTunnelSync(r.Context(), affectedTunnelNodes...)
 		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
+}
+
+func (s *Server) handleResetInboundTraffic(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid inbound id")
+		return
+	}
+	if err := s.store.ResetInboundTraffic(r.Context(), id); err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "inbound not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to reset inbound traffic")
+		return
+	}
+	updated, err := s.store.GetInboundByID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reload inbound")
+		return
+	}
+	if s.hub != nil {
+		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
 }

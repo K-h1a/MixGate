@@ -8,6 +8,7 @@ import (
 
 	"mixgate/internal/config"
 	"mixgate/internal/database"
+	"mixgate/internal/nginxmgr"
 )
 
 const (
@@ -157,7 +158,12 @@ func BaseURL(ctx context.Context, store *database.Store, cfg *config.Config) str
 			subPort = p
 		}
 	}
-	return ResolveSubURL(subDomain, panelDomain, publicIP, subPort, TLSEnabled(ctx, store, cfg))
+	useTLS := TLSEnabled(ctx, store, cfg)
+	effectiveHost := ResolveSubHost(subDomain, panelDomain, publicIP)
+	if nginxmgr.HasActiveHTTPSForDomain(effectiveHost) {
+		return ResolveSubURL(subDomain, panelDomain, publicIP, 443, true)
+	}
+	return ResolveSubURL(subDomain, panelDomain, publicIP, subPort, useTLS)
 }
 
 func SubLink(ctx context.Context, store *database.Store, cfg *config.Config, token string) string {

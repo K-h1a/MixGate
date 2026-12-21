@@ -36,6 +36,38 @@ func BuildStatsOnlineIPArgs(apiPort int, email string) []string {
 	}
 }
 
+func BuildAllOnlineUsersArgs(apiPort int) []string {
+	return []string{
+		"api",
+		"getallonlineusers",
+		fmt.Sprintf("--server=127.0.0.1:%d", apiPort),
+	}
+}
+
+func ParseAllOnlineUsersJSON(raw []byte) map[string]bool {
+	var parsed struct {
+		Users []string `json:"users"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.Users) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(parsed.Users))
+	for _, entry := range parsed.Users {
+		s := strings.TrimSpace(entry)
+		if s == "" {
+			continue
+		}
+		parts := strings.Split(s, ">>>")
+		if len(parts) >= 2 && parts[0] == "user" {
+			s = strings.TrimSpace(parts[1])
+		}
+		if s != "" {
+			out[s] = true
+		}
+	}
+	return out
+}
+
 func BuildStatsOnlineArgs(apiPort int, email string) []string {
 	return []string{
 		"api",
@@ -114,7 +146,13 @@ func ParseStatsQueryJSON(raw []byte, index map[string]clientMeta) map[int64]*age
 	return agg
 }
 
+const onlineIPStaleSeconds = 90
+
 func ParseOnlineIPListJSON(raw []byte) []string {
+	return ParseOnlineIPListJSONAt(raw, time.Time{})
+}
+
+func ParseOnlineIPListJSONAt(raw []byte, now time.Time) []string {
 	var parsed struct {
 		Name string           `json:"name"`
 		IPs  map[string]int64 `json:"ips"`
@@ -122,12 +160,18 @@ func ParseOnlineIPListJSON(raw []byte) []string {
 	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed.IPs) == 0 {
 		return nil
 	}
+	checkStale := !now.IsZero()
+	nowUnix := now.Unix()
 	out := make([]string, 0, len(parsed.IPs))
-	for ip := range parsed.IPs {
+	for ip, ts := range parsed.IPs {
 		trimmed := strings.TrimSpace(ip)
-		if trimmed != "" {
-			out = append(out, trimmed)
+		if trimmed == "" {
+			continue
 		}
+		if checkStale && ts > 0 && nowUnix-ts > onlineIPStaleSeconds {
+			continue
+		}
+		out = append(out, trimmed)
 	}
 	sort.Strings(out)
 	return out
@@ -164,6 +208,15 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 		agg = make(map[int64]*agenthub.PeerTrafficStat)
 	}
 
+	allCtx, allCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	allOut, allErr := exec.CommandContext(allCtx, binPath, BuildAllOnlineUsersArgs(apiPort)...).Output()
+	allCancel()
+	var onlineUsersSet map[string]bool
+	if allErr == nil {
+		onlineUsersSet = ParseAllOnlineUsersJSON(allOut)
+	}
+
+	now := time.Now().UTC()
 	for email, meta := range indexCopy {
 		ipCtx, ipCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		ipOut, ipErr := exec.CommandContext(ipCtx, binPath, BuildStatsOnlineIPArgs(apiPort, email)...).Output()
@@ -171,7 +224,7 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 		var ips []string
 		onlineCount := 0
 		if ipErr == nil {
-			ips = ParseOnlineIPListJSON(ipOut)
+			ips = ParseOnlineIPListJSONAt(ipOut, now)
 			onlineCount = len(ips)
 		}
 		if onlineCount == 0 {
@@ -182,7 +235,8 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 				onlineCount = ParseStatsOnlineCountJSON(cntOut)
 			}
 		}
-		if len(ips) == 0 && onlineCount == 0 {
+		inAllOnline := onlineUsersSet != nil && onlineUsersSet[email]
+		if len(ips) == 0 && onlineCount == 0 && !inAllOnline {
 			continue
 		}
 		st, exists := agg[meta.ClientID]
@@ -205,6 +259,9 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 		if onlineCount > st.OnlineDeviceCount {
 			st.OnlineDeviceCount = onlineCount
 		}
+		if st.OnlineDeviceCount == 0 {
+			st.OnlineDeviceCount = 1
+		}
 		if st.EndpointIP == "" && len(st.OnlineIPs) > 0 {
 			st.EndpointIP = st.OnlineIPs[0]
 		}
@@ -212,6 +269,13 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 
 	res := make([]agenthub.PeerTrafficStat, 0, len(agg))
 	for _, s := range agg {
+		if s.Online && s.OnlineDeviceCount == 0 {
+			if len(s.OnlineIPs) > 0 {
+				s.OnlineDeviceCount = len(s.OnlineIPs)
+			} else {
+				s.OnlineDeviceCount = 1
+			}
+		}
 		res = append(res, *s)
 	}
 	return res

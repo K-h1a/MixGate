@@ -481,9 +481,13 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetSSLSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	renewal := s.tlsMgr.RenewalState()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ssl":          s.tlsMgr.LoadConfig(ctx),
-		"certificates": s.tlsMgr.Status(ctx),
+		"ssl":                s.tlsMgr.LoadConfig(ctx),
+		"certificates":       s.tlsMgr.Status(ctx),
+		"last_renewal_error": renewal.LastError,
+		"last_renewal_at":    renewal.LastAttemptAt,
+		"renewal":            renewal,
 	})
 }
 

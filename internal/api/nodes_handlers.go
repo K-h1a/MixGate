@@ -48,6 +48,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.hub != nil {
 		s.hub.EnrichNodesWithUpdateState(nodes)
+		s.hub.EnrichNodesWithOnlineState(nodes)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"nodes":          nodes,
@@ -331,6 +332,12 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.hub != nil {
 		s.hub.EnrichNodesWithUpdateState(nodes)
+		s.hub.EnrichNodesWithOnlineState(nodes)
+		if admin.Role == models.RoleSuperAdmin {
+			if hubOnline := int64(s.hub.TotalOnlineClients()); hubOnline > 0 {
+				onlineUsers = hubOnline
+			}
+		}
 	}
 
 	onlineNodes := 0

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"mixgate/internal/models"
 )
@@ -33,15 +35,25 @@ func (s *Store) CheckPortConflict(ctx context.Context, nodeID int64, listenPort 
 	return count > 0, err
 }
 
+func NormalizeInboundTrafficReset(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "daily", "weekly", "monthly":
+		return strings.ToLower(strings.TrimSpace(v))
+	default:
+		return "never"
+	}
+}
+
 func (s *Store) CreateInbound(ctx context.Context, inb *models.Inbound) (int64, error) {
 	encSettings, err := s.enc.Encrypt(inb.SettingsJSON)
 	if err != nil {
 		return 0, fmt.Errorf("encrypt inbound settings: %w", err)
 	}
+	trafficReset := NormalizeInboundTrafficReset(inb.TrafficReset)
 	id, err := s.insertID(ctx, `
-		INSERT INTO inbounds (node_id, tag, protocol, engine, listen_port, settings_enc, accept_proxy_protocol, enabled)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, inb.NodeID, inb.Tag, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.AcceptProxyProtocol), boolToInt(inb.Enabled))
+		INSERT INTO inbounds (node_id, tag, remark, protocol, engine, listen_port, settings_enc, accept_proxy_protocol, total_bytes, used_bytes, expiry_time, traffic_reset, last_reset_at, enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, inb.NodeID, inb.Tag, inb.Remark, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.AcceptProxyProtocol), inb.TotalBytes, inb.UsedBytes, inb.ExpiryTime, trafficReset, inb.LastResetAt, boolToInt(inb.Enabled))
 	if err != nil {
 		return 0, fmt.Errorf("insert inbound: %w", err)
 	}
@@ -84,11 +96,12 @@ func (s *Store) UpdateInbound(ctx context.Context, inb *models.Inbound) error {
 	if err != nil {
 		return fmt.Errorf("encrypt inbound settings: %w", err)
 	}
+	trafficReset := NormalizeInboundTrafficReset(inb.TrafficReset)
 	res, err := s.exec(ctx, `
 		UPDATE inbounds
-		SET tag = ?, protocol = ?, engine = ?, listen_port = ?, settings_enc = ?, accept_proxy_protocol = ?, enabled = ?
+		SET tag = ?, remark = ?, protocol = ?, engine = ?, listen_port = ?, settings_enc = ?, accept_proxy_protocol = ?, total_bytes = ?, expiry_time = ?, traffic_reset = ?, enabled = ?
 		WHERE id = ?
-	`, inb.Tag, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.AcceptProxyProtocol), boolToInt(inb.Enabled), inb.ID)
+	`, inb.Tag, inb.Remark, inb.Protocol, inb.Engine, inb.ListenPort, encSettings, boolToInt(inb.AcceptProxyProtocol), inb.TotalBytes, inb.ExpiryTime, trafficReset, boolToInt(inb.Enabled), inb.ID)
 	if err != nil {
 		return fmt.Errorf("update inbound: %w", err)
 	}
@@ -100,6 +113,57 @@ func (s *Store) UpdateInbound(ctx context.Context, inb *models.Inbound) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *Store) ResetInboundTraffic(ctx context.Context, id int64) error {
+	nowUnix := time.Now().UTC().Unix()
+	res, err := s.exec(ctx, `
+		UPDATE inbounds
+		SET used_bytes = 0, last_reset_at = ?
+		WHERE id = ?
+	`, nowUnix, id)
+	if err != nil {
+		return fmt.Errorf("reset inbound traffic: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) MaybeResetDueInbounds(ctx context.Context, now time.Time) ([]int64, error) {
+	inbounds, err := s.ListInbounds(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	resetIDs := make([]int64, 0)
+	for _, inb := range inbounds {
+		var interval time.Duration
+		switch inb.TrafficReset {
+		case "daily":
+			interval = 24 * time.Hour
+		case "weekly":
+			interval = 7 * 24 * time.Hour
+		case "monthly":
+			interval = 30 * 24 * time.Hour
+		default:
+			continue
+		}
+		refTime := inb.CreatedAt
+		if inb.LastResetAt > 0 {
+			refTime = time.Unix(inb.LastResetAt, 0).UTC()
+		}
+		if now.Sub(refTime) >= interval {
+			if rErr := s.ResetInboundTraffic(ctx, inb.ID); rErr == nil {
+				resetIDs = append(resetIDs, inb.ID)
+			}
+		}
+	}
+	return resetIDs, nil
 }
 
 func (s *Store) DeleteInbound(ctx context.Context, id int64) error {
@@ -119,8 +183,10 @@ func (s *Store) DeleteInbound(ctx context.Context, id int64) error {
 
 const inboundSelectQuery = `
 	SELECT
-		i.id, i.node_id, n.name, n.host, i.tag, i.protocol, i.engine,
-		i.listen_port, i.settings_enc, i.accept_proxy_protocol, i.enabled, i.created_at,
+		i.id, i.node_id, n.name, n.host, i.tag, i.remark, i.protocol, i.engine,
+		i.listen_port, i.settings_enc, i.accept_proxy_protocol,
+		i.total_bytes, i.used_bytes, i.expiry_time, i.traffic_reset, i.last_reset_at,
+		i.enabled, i.created_at,
 		(SELECT COUNT(DISTINCT c.id) FROM clients c LEFT JOIN client_inbounds ci ON ci.client_id = c.id WHERE (c.inbound_id = i.id OR ci.inbound_id = i.id) AND c.deleted_at IS NULL) AS client_count
 	FROM inbounds i
 	JOIN nodes n ON n.id = i.node_id
@@ -133,8 +199,10 @@ func (s *Store) scanInbound(scanner rowScanner) (*models.Inbound, error) {
 	var createdRaw string
 	err := scanner.Scan(
 		&inb.ID, &inb.NodeID, &inb.NodeName, &inb.NodeHost,
-		&inb.Tag, &inb.Protocol, &inb.Engine,
-		&inb.ListenPort, &inb.SettingsEnc, &acceptProxyInt, &enabledInt, &createdRaw, &inb.ClientCount,
+		&inb.Tag, &inb.Remark, &inb.Protocol, &inb.Engine,
+		&inb.ListenPort, &inb.SettingsEnc, &acceptProxyInt,
+		&inb.TotalBytes, &inb.UsedBytes, &inb.ExpiryTime, &inb.TrafficReset, &inb.LastResetAt,
+		&enabledInt, &createdRaw, &inb.ClientCount,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

@@ -574,6 +574,14 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 		return 0, false, "", clientName, err
 	}
 
+	if inboundID > 0 && deltaBytes > 0 {
+		_, _ = s.exec(ctx, `
+			UPDATE inbounds
+			SET used_bytes = used_bytes + ?
+			WHERE id = ?
+		`, deltaBytes, inboundID)
+	}
+
 	if deltaBytes > 0 {
 		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
 	}
@@ -699,6 +707,14 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 	`, deltaBytes, deltaTx, deltaRx, inboundID, rxBytes, inboundID, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
 	if err != nil {
 		return 0, false, "", clientName, err
+	}
+
+	if inboundID > 0 && deltaBytes > 0 {
+		_, _ = s.exec(ctx, `
+			UPDATE inbounds
+			SET used_bytes = used_bytes + ?
+			WHERE id = ?
+		`, deltaBytes, inboundID)
 	}
 
 	if deltaBytes > 0 {

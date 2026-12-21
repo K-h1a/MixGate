@@ -52,6 +52,8 @@ export interface PanelSettings {
   antiban_block_private: boolean;
   antiban_block_bittorrent: boolean;
   antiban_block_abuse_ports: boolean;
+  remark_model?: string;
+  remark_preset?: string;
 }
 
 export interface AuditLog {
@@ -197,11 +199,17 @@ export interface Inbound {
   node_name?: string;
   node_host?: string;
   tag: string;
+  remark?: string;
   protocol: InboundProtocol;
   engine: 'kernel_wg' | 'xray' | 'mtproto' | 'classic_vpn';
   listen_port: number;
   settings_json: string;
   accept_proxy_protocol?: boolean;
+  total_bytes?: number;
+  used_bytes?: number;
+  expiry_time?: number;
+  traffic_reset?: 'never' | 'daily' | 'weekly' | 'monthly' | string;
+  last_reset_at?: number;
   client_count: number;
   enabled: boolean;
   created_at: string;

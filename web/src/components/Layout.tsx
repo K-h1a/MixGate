@@ -310,8 +310,8 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
     'inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-hairline bg-surface px-2.5 text-xs font-medium text-inkSecondary transition-colors hover:border-hairlineHover hover:bg-subtle hover:text-ink';
 
   return (
-    <div className="flex min-h-screen w-full max-w-full overflow-x-hidden text-ink">
-      <aside className="sticky top-0 hidden h-screen w-[232px] shrink-0 border-e border-hairline bg-sidebar lg:block">
+    <div className="flex min-h-dvh w-full max-w-full overflow-x-clip text-ink">
+      <aside className="hidden border-e border-hairline bg-sidebar lg:sticky lg:top-0 lg:flex lg:h-dvh lg:w-[232px] lg:shrink-0 lg:flex-col lg:overflow-hidden">
         {sidebarContent}
       </aside>
 
@@ -324,7 +324,7 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
         </div>
       )}
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
+      <div className="flex min-h-dvh min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-sidebar px-3 sm:px-6">
           <div className="flex min-w-0 items-center gap-2">
             <button

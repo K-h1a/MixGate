@@ -405,10 +405,16 @@ func writeAndReloadNginx(ctx context.Context, confText string, removeDefault boo
 	reloadCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer rCancel()
 	if hasBinary("systemctl") {
-		if err := exec.CommandContext(reloadCtx, "systemctl", "reload", "nginx").Run(); err == nil {
-			return nil
+		_ = exec.CommandContext(reloadCtx, "systemctl", "enable", "nginx").Run()
+		if exec.CommandContext(reloadCtx, "systemctl", "is-active", "--quiet", "nginx").Run() == nil {
+			if err := exec.CommandContext(reloadCtx, "systemctl", "reload", "nginx").Run(); err == nil {
+				return nil
+			}
 		}
 		if err := exec.CommandContext(reloadCtx, "systemctl", "restart", "nginx").Run(); err == nil {
+			return nil
+		}
+		if err := exec.CommandContext(reloadCtx, "systemctl", "start", "nginx").Run(); err == nil {
 			return nil
 		}
 	}
@@ -418,6 +424,28 @@ func writeAndReloadNginx(ctx context.Context, confText string, removeDefault boo
 		}
 	}
 	return nil
+}
+
+func IsNginxHTTPProxyActive() bool {
+	raw, err := os.ReadFile(DefaultSitesEnabled)
+	if err != nil {
+		return false
+	}
+	text := string(raw)
+	return strings.Contains(text, "proxy_pass http://127.0.0.1:")
+}
+
+func HasActiveHTTPSForDomain(domain string) bool {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	if d == "" {
+		return false
+	}
+	raw, err := os.ReadFile(DefaultSitesEnabled)
+	if err != nil {
+		return false
+	}
+	text := strings.ToLower(string(raw))
+	return strings.Contains(text, "listen 443 ssl") && strings.Contains(text, "server_name "+d+";")
 }
 
 func ApplyACMEChallengeConfig(ctx context.Context, domains []string, webroot string) (bool, error) {

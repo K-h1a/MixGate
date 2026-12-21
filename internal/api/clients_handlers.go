@@ -108,8 +108,12 @@ func (s *Server) enrichClientOnlineState(c *models.Client) {
 		c.OnlineIPs = ips
 		c.OnlineDeviceCount = cnt
 		c.OnlineIPNodes = ipNodes
-	} else if c.Online && c.OnlineDeviceCount == 0 && len(c.OnlineIPs) > 0 {
-		c.OnlineDeviceCount = len(c.OnlineIPs)
+	} else if c.Online && c.OnlineDeviceCount == 0 {
+		if len(c.OnlineIPs) > 0 {
+			c.OnlineDeviceCount = len(c.OnlineIPs)
+		} else {
+			c.OnlineDeviceCount = 1
+		}
 	}
 }
 
@@ -632,11 +636,14 @@ func (s *Server) buildFullClientExport(ctx context.Context, client *models.Clien
 	}
 
 	globalDNS := s.store.GetSettingOrDefault(ctx, "global_dns", "1.1.1.1, 8.8.8.8")
+	remarkSettings := RemarkSettings{
+		Model:  s.store.GetSettingOrDefault(ctx, "remark_model", DefaultRemarkModel),
+		Preset: s.store.GetSettingOrDefault(ctx, "remark_preset", DefaultRemarkPreset),
+	}
 	var primaryInb *models.Inbound
 	allItems := make([]exportedConfigItem, 0)
 	primaryURI := ""
 	qrPayload := ""
-	multiInb := len(attached) > 1
 
 	for _, ci := range attached {
 		if !ci.Enabled {
@@ -664,14 +671,11 @@ func (s *Server) buildFullClientExport(ctx context.Context, client *models.Clien
 		}
 
 		hosts, _ := s.store.ListEnabledInboundHosts(ctx, inb.ID)
-		inbItems, pURI, qPayload := buildClientExportsWithHosts(&clientCopy, inb, host, globalDNS, hosts)
+		inbItems, pURI, qPayload := buildClientExportsWithHostsAndRemark(&clientCopy, inb, host, globalDNS, hosts, remarkSettings)
 		for idx := range inbItems {
 			inbItems[idx].InboundID = inb.ID
 			inbItems[idx].InboundTag = inb.Tag
 			inbItems[idx].Protocol = inb.Protocol
-			if multiInb {
-				inbItems[idx].Label = fmt.Sprintf("%s · %s", inb.Tag, inbItems[idx].Label)
-			}
 		}
 		if primaryURI == "" && pURI != "" {
 			primaryURI = pURI
@@ -1024,8 +1028,26 @@ func buildClientExports(client *models.Client, inb *models.Inbound, host, global
 }
 
 func buildClientExportsWithHosts(client *models.Client, inb *models.Inbound, fallbackHost, globalDNS string, hosts []models.InboundHost) ([]exportedConfigItem, string, string) {
+	return buildClientExportsWithHostsAndRemark(client, inb, fallbackHost, globalDNS, hosts, RemarkSettings{
+		Model:  DefaultRemarkModel,
+		Preset: DefaultRemarkPreset,
+	})
+}
+
+func buildClientExportsWithHostsAndRemark(client *models.Client, inb *models.Inbound, fallbackHost, globalDNS string, hosts []models.InboundHost, remarkSettings RemarkSettings) ([]exportedConfigItem, string, string) {
 	if len(hosts) == 0 {
-		return buildClientExportForTarget(client, inb, fallbackHost, inb.ListenPort, client.EmailOrName, globalDNS, nil)
+		remark := FormatConfigRemark(remarkSettings, inb, client, nil)
+		items, pURI, qPayload := buildClientExportForTarget(client, inb, fallbackHost, inb.ListenPort, remark, globalDNS, nil)
+		for idx := range items {
+			if remark != "" {
+				if inb.Protocol == "wireguard" || inb.Protocol == "amneziawg" {
+					items[idx].Label = remark + " (" + items[idx].Label + ")"
+				} else {
+					items[idx].Label = remark
+				}
+			}
+		}
+		return items, pURI, qPayload
 	}
 
 	allItems := make([]exportedConfigItem, 0, len(hosts))
@@ -1039,13 +1061,16 @@ func buildClientExportsWithHosts(client *models.Client, inb *models.Inbound, fal
 		if targetPort <= 0 {
 			targetPort = inb.ListenPort
 		}
-		remark := interpolateHostRemark(h.Remark, client, inb)
+		remark := FormatConfigRemark(remarkSettings, inb, client, &h)
+		if !strings.Contains(strings.ToLower(remarkSettings.Model), "o") && strings.TrimSpace(h.Remark) != "" {
+			remark = interpolateHostRemark(h.Remark, client, inb)
+		}
 		hostItems, _, _ := buildClientExportForTarget(client, inb, targetAddr, targetPort, remark, globalDNS, &h)
 		for idx := range hostItems {
 			hostItems[idx].HostID = h.ID
 			hostItems[idx].Address = targetAddr
 			hostItems[idx].Port = targetPort
-			if remark != "" && remark != client.EmailOrName {
+			if remark != "" {
 				if inb.Protocol == "wireguard" || inb.Protocol == "amneziawg" {
 					hostItems[idx].Label = remark + " (" + hostItems[idx].Label + ")"
 				} else {

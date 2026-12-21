@@ -92,10 +92,29 @@ type Manager struct {
 	issuer     *ACMEIssuer
 	acme       *autocert.Manager
 
-	mu    sync.Mutex
-	cache map[string]*cachedCert
+	mu               sync.Mutex
+	cache            map[string]*cachedCert
+	lastRenewalErr   string
+	lastRenewalAt    time.Time
+	consecutiveFails int
 
 	renewCancel context.CancelFunc
+}
+
+type RenewalState struct {
+	LastError        string    `json:"last_error,omitempty"`
+	LastAttemptAt    time.Time `json:"last_attempt_at,omitempty"`
+	ConsecutiveFails int       `json:"consecutive_fails"`
+}
+
+func (m *Manager) RenewalState() RenewalState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return RenewalState{
+		LastError:        m.lastRenewalErr,
+		LastAttemptAt:    m.lastRenewalAt,
+		ConsecutiveFails: m.consecutiveFails,
+	}
 }
 
 func New(store *database.Store, dataDir string) *Manager {
@@ -427,23 +446,30 @@ func (m *Manager) StartRenewalLoop(ctx context.Context, onRenewed func()) {
 	m.mu.Unlock()
 
 	go func() {
-		initial := time.NewTimer(5 * time.Minute)
-		defer initial.Stop()
-		select {
-		case <-loopCtx.Done():
-			return
-		case <-initial.C:
-			m.RenewDueCertificates(loopCtx, onRenewed)
-		}
-
-		ticker := time.NewTicker(24 * time.Hour)
-		defer ticker.Stop()
+		nextDelay := 5 * time.Minute
 		for {
+			timer := time.NewTimer(nextDelay)
 			select {
 			case <-loopCtx.Done():
+				timer.Stop()
 				return
-			case <-ticker.C:
-				m.RenewDueCertificates(loopCtx, onRenewed)
+			case <-timer.C:
+				_, hadErr := m.renewDueCertificatesWithStatus(loopCtx, onRenewed)
+				if hadErr {
+					m.mu.Lock()
+					fails := m.consecutiveFails
+					m.mu.Unlock()
+					backoff := 15 * time.Minute
+					for i := 1; i < fails && backoff < 24*time.Hour; i++ {
+						backoff *= 2
+					}
+					if backoff > 24*time.Hour {
+						backoff = 24 * time.Hour
+					}
+					nextDelay = backoff
+				} else {
+					nextDelay = 24 * time.Hour
+				}
 			}
 		}
 	}()
@@ -460,9 +486,14 @@ func (m *Manager) StopRenewalLoop() {
 }
 
 func (m *Manager) RenewDueCertificates(ctx context.Context, onRenewed func()) bool {
+	renewed, _ := m.renewDueCertificatesWithStatus(ctx, onRenewed)
+	return renewed
+}
+
+func (m *Manager) renewDueCertificatesWithStatus(ctx context.Context, onRenewed func()) (bool, bool) {
 	cfg := m.LoadConfig(ctx)
 	if cfg.Mode != ModeACME {
-		return false
+		return false, false
 	}
 	panelDomain, subDomain := m.domains(ctx)
 	targets := make([]string, 0, 2)
@@ -473,22 +504,39 @@ func (m *Manager) RenewDueCertificates(ctx context.Context, onRenewed func()) bo
 		targets = append(targets, subDomain)
 	}
 	if len(targets) == 0 {
-		return false
+		return false, false
 	}
 
 	renewedAny := false
+	var lastErr error
+	attempted := false
 	for _, host := range targets {
 		if !m.issuer.NeedsRenewal(host) {
 			continue
 		}
+		attempted = true
 		renewCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		_, err := m.issuer.IssueDomain(renewCtx, host, cfg.ACMEEmail)
 		cancel()
 		if err != nil {
+			lastErr = err
 			log.Printf("acme auto-renewal for %s failed: %v", host, err)
 			continue
 		}
 		renewedAny = true
+	}
+
+	if attempted {
+		m.mu.Lock()
+		m.lastRenewalAt = time.Now().UTC()
+		if lastErr != nil {
+			m.lastRenewalErr = lastErr.Error()
+			m.consecutiveFails++
+		} else {
+			m.lastRenewalErr = ""
+			m.consecutiveFails = 0
+		}
+		m.mu.Unlock()
 	}
 
 	if renewedAny {
@@ -510,7 +558,7 @@ func (m *Manager) RenewDueCertificates(ctx context.Context, onRenewed func()) bo
 			}, "", false)
 		}
 	}
-	return renewedAny
+	return renewedAny, lastErr != nil
 }
 
 func (m *Manager) loadPair(cacheID, certPath, keyPath, certPEM, keyPEM string) (*tls.Certificate, error) {
